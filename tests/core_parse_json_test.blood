@@ -1,0 +1,575 @@
+namespace pgclot_core_parse_json_test
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 {
+        -d < 0.000001
+    } else {
+        d < 0.000001
+    }
+}
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn count_nodes(n: pgclot_core.model.RawNode) -> u32 {
+    let c = 1u32
+    for ch in n.plans {
+        c += count_nodes(ch)
+    }
+    c
+}
+
+priv fn max_depth_of(n: pgclot_core.model.RawNode, d: u32) -> u32 {
+    let m = d
+    for ch in n.plans {
+        let cm = max_depth_of(ch, d + 1u32)
+        if cm > m {
+            m = cm
+        }
+    }
+    m
+}
+
+priv fn depth_plan_json(nodes: u32) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[{\"Plan\":")
+    let i = 0u32
+    while i < nodes {
+        b.push_str("{\"Node Type\":\"Result\",\"Startup Cost\":0.0,\"Total Cost\":1.0,\"Plan Rows\":1.0,\"Plan Width\":0")
+        if i + 1u32 < nodes {
+            b.push_str(",\"Plans\":[")
+        } else {
+            b.push_str("}")
+        }
+        i += 1u32
+    }
+    let j = 0u32
+    while j + 1u32 < nodes {
+        b.push_str("]}")
+        j += 1u32
+    }
+    b.push_str("}]")
+    b.finish()
+}
+
+priv fn flat_plan_json(total_nodes: u32) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[{\"Plan\":{\"Node Type\":\"Append\",\"Plans\":[")
+    let children = total_nodes - 1u32
+    let i = 0u32
+    while i < children {
+        if i > 0u32 {
+            b.push_str(",")
+        }
+        b.push_str("{\"Node Type\":\"Result\"}")
+        i += 1u32
+    }
+    b.push_str("]}}]")
+    b.finish()
+}
+
+test "pure array and single object JSON parse identically" {
+    provide { std.sys.Host } {
+        let s = read_fixture("01_simple_seq_vs_idx.json")?
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let arr_root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+        let trimmed = s.trim()
+        let inner: str = trimmed[1..(trimmed.len() - 1u64)].clone()
+        let obj_root = pgclot_core.parse_json.parse_explain_json(inner, opts)?
+        assert arr_root.plan.node_type == obj_root.plan.node_type
+        assert arr_root.plan.total_cost == obj_root.plan.total_cost
+        assert arr_root.plan.actual_rows == obj_root.plan.actual_rows
+        assert arr_root.plan.plans.len() == obj_root.plan.plans.len()
+        assert arr_root.has_buffers == obj_root.has_buffers
+        assert arr_root.execution_time_ms == obj_root.execution_time_ms
+        assert arr_root.plan.node_type == "Limit"
+        assert arr_root.plan.plans.len() == 1u64
+        assert arr_root.plan.plans[0].node_type == "Sort"
+    }
+}
+
+test "estimate only plan leaves actuals empty and serialization none" {
+    provide { std.sys.Host } {
+        let s = read_fixture("02_estimate_only.json")?
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+        assert root.plan.actual_loops == .None
+        assert root.plan.actual_rows == .None
+        assert root.plan.plans[0].actual_loops == .None
+        assert !root.has_buffers
+        assert root.plan.total_cost > 0.0
+        assert root.serialization.is_none()
+    }
+}
+
+test "pg17 and pg18 fields include lossless query identifier" {
+    provide { std.sys.Host } {
+        let s = read_fixture("09_pg17_pg18_features.json")?
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+        assert root.plan.node_type == "Sort"
+        assert match root.plan.actual_rows {
+            .Some(v) => approx(v, 12.75),
+            .None => false,
+        }
+        assert match root.planning_memory_used_kb {
+            .Some(v) => approx(v, 5120.0),
+            .None => false,
+        }
+        assert match root.planning_memory_allocated_kb {
+            .Some(v) => approx(v, 8192.0),
+            .None => false,
+        }
+        assert root.serialization.is_some()
+        let ser = match root.serialization {
+            .Some(v) => v,
+            .None => fail pgclot_core.model.CoreError.EmptyInput,
+        }
+        assert ser.format == "text"
+        assert approx(ser.time_ms, 25.0)
+        assert ser.output_volume_kb == 2048u64
+        assert root.has_buffers
+        assert root.has_io_timing
+        assert !root.plan.io_timing.io_legacy_combined
+        assert root.plan.wal.records == 45u64
+        assert root.plan.wal.fpi == 3u64
+        assert root.plan.wal.bytes == 18432u64
+        assert root.jit.is_some()
+        let jit = match root.jit {
+            .Some(v) => v,
+            .None => fail pgclot_core.model.CoreError.EmptyInput,
+        }
+        assert jit.functions == 18u64
+        assert jit.inlining && jit.optimization && jit.expressions && jit.deforming
+        assert approx(jit.timing_total_ms, 16.5)
+        assert root.triggers.len() == 1u64
+        assert root.triggers[0].trigger_name == "trg_audit_orders"
+        assert root.triggers[0].relation == "orders"
+        assert root.triggers[0].constraint_name.is_none()
+        assert root.triggers[0].called == 10u64
+        assert root.settings.len() == 2u64
+        assert root.settings[0].0 == "effective_cache_size"
+        assert root.settings[0].1 == "4GB"
+        assert root.settings[1].0 == "work_mem"
+        assert root.settings[1].1 == "16MB"
+        assert match root.query_identifier {
+            .Some(q) => q == "-5093509354952238597",
+            .None => false,
+        }
+    }
+}
+
+test "pg15 legacy io timing flags combined fields" {
+    provide { std.sys.Host } {
+        let s = read_fixture("09b_pg15_legacy_io.json")?
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+        assert root.plan.io_timing.io_legacy_combined
+        assert approx(root.plan.io_timing.shared_read, 14.5)
+        assert approx(root.plan.io_timing.shared_write, 2.1)
+        assert root.plan.io_timing.local_read == 0.0
+        assert root.plan.io_timing.local_write == 0.0
+        assert approx(root.plan.io_timing.temp_read, 3.4)
+        assert approx(root.plan.io_timing.temp_write, 1.2)
+        assert root.has_io_timing
+    }
+}
+
+test "parallel workers and edge cases parse" {
+    provide { std.sys.Host } {
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let s03 = read_fixture("03_parallel_gather.json")?
+        let r03 = pgclot_core.parse_json.parse_explain_json(s03, opts)?
+        assert r03.plan.node_type == "Append"
+        let gather_a = r03.plan.plans[0]
+        assert gather_a.node_type == "Gather"
+        assert gather_a.workers_planned == 2u32
+        assert gather_a.workers_launched == 2u32
+        let scan = gather_a.plans[0]
+        assert scan.node_type == "Seq Scan"
+        assert scan.parallel_aware
+        assert scan.workers.len() == 2u64
+        assert scan.workers[0].worker_number == 0u32
+        assert scan.workers[1].worker_number == 1u32
+        assert match scan.workers[0].actual_rows {
+            .Some(v) => approx(v, 1000.0),
+            .None => false,
+        }
+
+        let s04 = read_fixture("04_parallel_edge_cases.json")?
+        let r04 = pgclot_core.parse_json.parse_explain_json(s04, opts)?
+        assert r04.plan.plans.len() == 3u64
+        assert r04.plan.plans[0].workers_launched == 0u32
+        assert r04.plan.plans[0].workers.len() == 0u64
+        let g_mid = r04.plan.plans[1]
+        assert g_mid.workers_launched == 2u32
+        let nl = g_mid.plans[0]
+        assert nl.node_type == "Nested Loop"
+        assert nl.workers.len() == 2u64
+        let g_single = r04.plan.plans[2]
+        assert g_single.single_copy
+        assert g_single.plans[0].node_type == "Seq Scan"
+        assert g_single.plans[0].parallel_aware
+    }
+}
+
+test "details are the single source of truth for join type and subplans removed" {
+    provide { std.sys.Host } {
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let sj = read_fixture("11_diff_pairs/03_join_reordered_a.json")?
+        let rj = pgclot_core.parse_json.parse_explain_json(sj, opts)?
+        assert rj.plan.node_type == "Hash Join"
+        assert rj.plan.details.join_type == .Some("Inner")
+
+        let s07 = read_fixture("07_partitions_250_nodes.json")?
+        let r07 = pgclot_core.parse_json.parse_explain_json(s07, opts)?
+        assert r07.plan.node_type == "Aggregate"
+        assert r07.plan.plans.len() == 1u64
+        let append = r07.plan.plans[0]
+        assert append.node_type == "Append"
+        assert append.details.subplans_removed == .Some(12u64)
+        assert count_nodes(r07.plan) == 250u32
+    }
+}
+
+test "psql wrapper is stripped and oversized input fails" {
+    provide { std.sys.Host } {
+        let s = read_fixture("10_psql_wrapped_json.txt")?
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+        assert root.plan.node_type == "Limit"
+        assert match root.plan.actual_rows {
+            .Some(v) => approx(v, 120.0),
+            .None => false,
+        }
+        assert root.plan.actual_loops == .Some(1u64)
+        assert root.plan.plans.len() == 0u64
+        assert match root.execution_time_ms {
+            .Some(v) => approx(v, 14.82),
+            .None => false,
+        }
+        assert !root.has_buffers
+
+        let big = std.text.repeat("x", 2048u64)
+        let oversized = try {
+            let _ = pgclot_core.parse_json.strip_psql_wrapper(big, 1024u64)?
+            false
+        } catch {
+            pgclot_core.model.CoreError.InputTooLarge { size_bytes, limit_bytes } => {
+                size_bytes == 2048u64 && limit_bytes == 1024u64
+            },
+            other => fail other,
+        }
+        assert oversized
+    }
+}
+
+test "plain text explain is rejected with exit code 2" {
+    provide { std.sys.Host } {
+        let s = read_fixture("10b_plain_text_rejected.txt")?
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        let rejected = try {
+            let _ = pgclot_core.parse_json.parse_explain_json(s, opts)?
+            false
+        } catch {
+            e => e.exit_code() == 2 && e.display().contains("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)"),
+        }
+        assert rejected
+    }
+}
+
+test "empty and broken json plus input size limit" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let empty = try {
+        let _ = pgclot_core.parse_json.parse_explain_json("", opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.EmptyInput => true,
+        other => fail other,
+    }
+    assert empty
+
+    let broken = try {
+        let _ = pgclot_core.parse_json.parse_explain_json("{\"Plan\": [bad]}", opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.InvalidJson { line, byte, message } => {
+            line > 0u32 && byte > 0u64 && message.len() > 0u64
+        },
+        other => fail other,
+    }
+    assert broken
+
+    let small_opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 5u64 }
+    let too_big = try {
+        let _ = pgclot_core.parse_json.parse_explain_json("[{\"Plan\":{}}]", small_opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.InputTooLarge { size_bytes, limit_bytes } => {
+            size_bytes > 5u64 && limit_bytes == 5u64
+        },
+        other => fail other,
+    }
+    assert too_big
+}
+
+test "depth 128 passes and depth 129 fails" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let json128 = depth_plan_json(128u32)
+    let root128 = pgclot_core.parse_json.parse_explain_json(json128, opts)?
+    assert count_nodes(root128.plan) == 128u32
+    assert max_depth_of(root128.plan, 0u32) == 127u32
+
+    let json129 = depth_plan_json(129u32)
+    let rejected = try {
+        let _ = pgclot_core.parse_json.parse_explain_json(json129, opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.DepthLimitExceeded { max_depth } => max_depth == 128u32,
+        other => fail other,
+    }
+    assert rejected
+}
+
+test "deep array payload fails fast without stack overflow" {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < 10_000u64 {
+        b.push_str("[")
+        i += 1
+    }
+    let j = 0u64
+    while j < 10_000u64 {
+        b.push_str("]")
+        j += 1
+    }
+    let payload = b.finish()
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let rejected = try {
+        let _ = pgclot_core.parse_json.parse_explain_json(payload, opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.DepthLimitExceeded { max_depth } => max_depth == 300u32,
+        other => fail other,
+    }
+    assert rejected
+}
+
+test "dom amplification is rejected before materialization" {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    let i = 0u64
+    while i < 299_999u64 {
+        b.push_str("{},")
+        i += 1
+    }
+    b.push_str("{}]")
+    let payload = b.finish()
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let rejected = try {
+        let _ = pgclot_core.parse_json.parse_explain_json(payload, opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes } => max_nodes == 20_000u32,
+        other => fail other,
+    }
+    assert rejected
+}
+
+test "20001 plan nodes are rejected while 250 nodes pass" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let payload = flat_plan_json(20_001u32)
+    let rejected = try {
+        let _ = pgclot_core.parse_json.parse_explain_json(payload, opts)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes } => max_nodes == 20_000u32,
+        other => fail other,
+    }
+    assert rejected
+}
+
+test "all stage zero json fixtures parse" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = [
+            "01_simple_seq_vs_idx.json",
+            "01_simple_seq_vs_idx_after.json",
+            "02_estimate_only.json",
+            "03_parallel_gather.json",
+            "04_parallel_edge_cases.json",
+            "05_nested_loop_and_parallel_nl.json",
+            "06_cte_initplan_subplan.json",
+            "07_partitions_250_nodes.json",
+            "08_disk_spill_and_lossy.json",
+            "09_pg17_pg18_features.json",
+            "09b_pg15_legacy_io.json",
+        ]
+        let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+        for name in names {
+            let s = read_fixture(name)?
+            let root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+            assert count_nodes(root.plan) >= 1u32
+        }
+        let pair_names: Vec<str> = [
+            "11_diff_pairs/01_seq_to_idx_a.json",
+            "11_diff_pairs/01_seq_to_idx_b.json",
+            "11_diff_pairs/02_added_sort_memoize_a.json",
+            "11_diff_pairs/02_added_sort_memoize_b.json",
+            "11_diff_pairs/03_join_reordered_a.json",
+            "11_diff_pairs/03_join_reordered_b.json",
+            "11_diff_pairs/04_spill_regression_a.json",
+            "11_diff_pairs/04_spill_regression_b.json",
+            "11_diff_pairs/05_warn_to_critical_a.json",
+            "11_diff_pairs/05_warn_to_critical_b.json",
+            "11_diff_pairs/06_mixed_verdict_a.json",
+            "11_diff_pairs/06_mixed_verdict_b.json",
+            "11_diff_pairs/07_zero_baseline_and_noise_a.json",
+            "11_diff_pairs/07_zero_baseline_and_noise_b.json",
+        ]
+        for name in pair_names {
+            let s = read_fixture(name)?
+            let root = pgclot_core.parse_json.parse_explain_json(s, opts)?
+            assert count_nodes(root.plan) >= 1u32
+        }
+    }
+}
+
+test "psql tuples-only continuations and footer-bearing json are cleaned" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let tuples_only = " [   +\n   {\"Plan\": {\"Node Type\": \"Result\"}}+\n ]\n"
+    let r1 = pgclot_core.parse_json.parse_explain_json(tuples_only, opts)?
+    assert r1.plan.node_type == "Result"
+
+    let with_footer = "[{\"Plan\": {\"Node Type\": \"Result\"}}]\n(1 row)\n\nTime: 0.420 ms\n"
+    let r2 = pgclot_core.parse_json.parse_explain_json(with_footer, opts)?
+    assert r2.plan.node_type == "Result"
+}
+
+test "query identifier is only taken from the first root array element" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let payload = "[{\"Plan\": {\"Node Type\": \"Result\"}}, {\"Query Identifier\": 999}]"
+    let root = pgclot_core.parse_json.parse_explain_json(payload, opts)?
+    assert root.plan.node_type == "Result"
+    assert root.query_identifier.is_none()
+    let prescanned = pgclot_core.parse_json.prescan_json_limits(payload)?
+    assert prescanned.is_none()
+}
+
+test "HIGH-10: auto_explain JSON logs parse as json and broken auto_explain JSON fails InvalidJson" {
+    let ae_json = "[2026-01-01 12:00:00] LOG:  duration: 12.345 ms  plan:\n{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1},\"Execution Time\":12.345}"
+    let res = pgclot_core.analyze_input(ae_json, pgclot_core.AnalyzeOptions.default())?
+    assert res.input_format == "json"
+    assert res.nodes.len() == 1u64
+    assert res.nodes[0].node_type == "Result"
+
+    let ae_broken = "[2026-01-01 12:00:00] LOG:  duration: 12.345 ms  plan:\n{\"Plan\": [broken]}"
+    let got_inv = try {
+        let _ = pgclot_core.analyze_input(ae_broken, pgclot_core.AnalyzeOptions.default())?
+        false
+    } catch {
+        pgclot_core.model.CoreError.InvalidJson { .. } => true,
+        other => fail other,
+    }
+    assert got_inv
+}
+
+test "HIGH-11: float loops, u32 clamp, QID unescape/float rejection, negative timings" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let js = r#"[{"Plan":{"Node Type":"Gather","Workers Planned":4294967296,"Actual Loops":1.0,"Actual Rows":5.0,"Actual Total Time":10.0,"Shared I/O Read Time":-5.0},"Query Identifier":"abc\u0020\"def\"","Execution Time":-2.0}]"#
+    let r = pgclot_core.parse_json.parse_explain_json(js, opts)?
+    assert r.plan.actual_loops == .Some(1u64)
+    assert r.plan.workers_planned == std.u32.MAX
+    assert r.query_identifier == .Some("abc \"def\"")
+    assert approx(r.plan.io_timing.shared_read, 0.0)
+    assert approx(r.execution_time_ms ?? -1.0, 0.0)
+
+    let float_qid = r#"[{"Plan":{"Node Type":"Result"},"Query Identifier":123.45}]"#
+    let rq = pgclot_core.parse_json.parse_explain_json(float_qid, opts)?
+    assert rq.query_identifier == .None
+}
+
+test "Medium #1, #4 & Low #8, #9: Incremental Sort spill, null buffer keys, ellipsis wrap, WAL and Planning IO" {
+    let inc = r#"[{"Plan":{"Node Type":"Incremental Sort","Sort Key":["a","b"],"Actual Total Time":15.0,"Actual Rows":100,"Actual Loops":1,"Full-sort Groups":{"Group Count":10,"Sort Methods Used":["quicksort"],"Sort Space Memory":{"Average Sort Space Used":25,"Peak Sort Space Used":32}},"Pre-sorted Groups":{"Group Count":5,"Sort Methods Used":["quicksort","external merge"],"Sort Space Disk":{"Average Sort Space Used":512,"Peak Sort Space Used":2048}}},"Execution Time":15.0}]"#
+    let a = pgclot_core.analyze_input(inc, pgclot_core.AnalyzeOptions.default())?
+    assert a.nodes[0].details.sort_space_type == .Some("Disk")
+    assert a.nodes[0].details.sort_space_kb == .Some(2048u64)
+    assert a.nodes[0].details.sort_method == .Some("external merge")
+    assert a.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
+
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let null_bufs = r#"[{"Plan":{"Node Type":"Result","Shared Hit Blocks":null,"Shared I/O Read Time":null}}]"#
+    let rn = pgclot_core.parse_json.parse_explain_json(null_bufs, opts)?
+    assert !rn.has_buffers
+    assert !rn.has_io_timing
+
+    // Ellipsis soft-wrap stripping in psql wrapped JSON
+    let wrapped = "QUERY PLAN\n----------\n[{\"Plan\":{\"Node …\n…Type\":\"Result\"}}]\n(1 row)\n"
+    let rw = pgclot_core.parse_json.parse_explain_json(wrapped, opts)?
+    assert rw.plan.node_type == "Result"
+
+    // Low #8: Plan-level WAL is preserved over root-level WAL
+    let wal_both = r#"[{"Plan":{"Node Type":"Result","WAL Records":10,"WAL FPI":1,"WAL Bytes":500},"WAL Records":99,"WAL FPI":9,"WAL Bytes":9999}]"#
+    let rwal = pgclot_core.parse_json.parse_explain_json(wal_both, opts)?
+    assert rwal.plan.wal.records == 10u64
+    assert rwal.plan.wal.bytes == 500u64
+
+    // Low #9: Planning/Serialization I/O sets has_io_timing
+    let plan_io = r#"[{"Plan":{"Node Type":"Result"},"Planning":{"Shared I/O Read Time":1.5}}]"#
+    let rpio = pgclot_core.parse_json.parse_explain_json(plan_io, opts)?
+    assert rpio.has_io_timing
+    let ser_io = r#"[{"Plan":{"Node Type":"Result"},"Serialization":{"Format":"text","Time":1.0,"Output Volume":1,"Shared I/O Read Time":0.5}}]"#
+    let rsio = pgclot_core.parse_json.parse_explain_json(ser_io, opts)?
+    assert rsio.has_io_timing
+}
+
+test "Parallel Seq Scan JSON normalizes to match plain-text zero-churn diff" {
+    let j = r#"[{"Plan":{"Node Type":"Gather","Workers Planned":2,"Workers Launched":2,"Actual Total Time":10.0,"Actual Rows":100,"Actual Loops":1,"Plans":[{"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Parallel Aware":false,"Relation Name":"events","Schema":"public","Alias":"events","Actual Total Time":8.0,"Actual Rows":100,"Actual Loops":3}]},"Execution Time":10.0}]"#
+    let t = "Gather  (cost=0.00..10.00 rows=100 width=8) (actual time=0.00..10.00 rows=100 loops=1)\n  Workers Planned: 2\n  Workers Launched: 2\n  ->  Parallel Seq Scan on public.events  (cost=0.00..8.00 rows=100 width=8) (actual time=0.00..8.00 rows=100 loops=3)\nExecution Time: 10.000 ms"
+    let pj = pgclot_core.analyze_input(j, pgclot_core.AnalyzeOptions.default())?
+    let pt = pgclot_core.analyze_input(t, pgclot_core.AnalyzeOptions.default())?
+    assert pj.nodes[1].node_type == "Seq Scan"
+    assert pj.nodes[1].parallel_aware
+    let d = pgclot_core.diff_analyses(
+        pj,
+        pt,
+        pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+    )
+    assert d.shape_changes.len() == 0u64
+}
+
+test "P2 #2 & #3c: trailing spaces after +/↵ in psql wrapper and parallel Incremental Sort worker disk spills" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+
+    // P2 #2: '+' and '↵' followed by trailing spaces
+    let plus_spaces = "[   + \n  {\"Plan\":{\"Node Type\":\"Result\"}}\n]\n"
+    let r1 = pgclot_core.parse_json.parse_explain_json(plus_spaces, opts)?
+    assert r1.plan.node_type == "Result"
+
+    let utf8_spaces = "[   ↵   \n  {\"Plan\":{\"Node Type\":\"Result\"}}\n]\n"
+    let r2 = pgclot_core.parse_json.parse_explain_json(utf8_spaces, opts)?
+    assert r2.plan.node_type == "Result"
+
+    // P2 #3c: parallel Incremental Sort worker disk spill matches parse_text and triggers TEMP_DISK_SPILL
+    let par_inc_json = r#"[{"Plan":{"Node Type":"Gather Merge","Workers Planned":2,"Workers Launched":2,"Actual Total Time":15.0,"Actual Rows":1000,"Actual Loops":1,"Plans":[{"Node Type":"Incremental Sort","Parent Relationship":"Outer","Sort Key":["a","b"],"Actual Total Time":12.0,"Actual Rows":1000,"Actual Loops":3,"Full-sort Groups":{"Group Count":10,"Sort Methods Used":["quicksort"],"Sort Space Memory":{"Average Sort Space Used":25,"Peak Sort Space Used":32}},"Workers":[{"Worker Number":0,"Pre-sorted Groups":{"Group Count":5,"Sort Methods Used":["quicksort","external merge"],"Sort Space Disk":{"Average Sort Space Used":1024,"Peak Sort Space Used":4096}}},{"Worker Number":1,"Pre-sorted Groups":{"Group Count":8,"Sort Methods Used":["quicksort","external merge"],"Sort Space Disk":{"Average Sort Space Used":2048,"Peak Sort Space Used":8192}}}]}]},"Execution Time":16.0}]"#
+    let a = pgclot_core.analyze_input(par_inc_json, pgclot_core.AnalyzeOptions.default())?
+    assert a.nodes[1].details.sort_space_type == .Some("Disk")
+    assert a.nodes[1].details.sort_space_kb == .Some(8192u64)
+    assert a.nodes[1].details.sort_method == .Some("external merge")
+    assert a.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
+
+    // Flat Sort Space Type: "Disk" inside worker Full-sort Groups also triggers TEMP_DISK_SPILL
+    let flat_worker_disk = r#"[{"Plan":{"Node Type":"Incremental Sort","Actual Total Time":10.0,"Actual Rows":100,"Actual Loops":1,"Workers":[{"Worker Number":0,"Full-sort Groups":{"Sort Methods Used":["external merge"],"Sort Space Type":"Disk","Sort Space Used":4096}}]},"Execution Time":10.0}]"#
+    let af = pgclot_core.analyze_input(flat_worker_disk, pgclot_core.AnalyzeOptions.default())?
+    assert af.nodes[0].details.sort_space_type == .Some("Disk")
+    assert af.nodes[0].details.sort_space_kb == .Some(4096u64)
+    assert af.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
+
+    // Leader Disk spill is preserved when workers stay in Memory
+    let leader_disk_worker_mem = r#"[{"Plan":{"Node Type":"Incremental Sort","Actual Total Time":10.0,"Actual Rows":100,"Actual Loops":1,"Full-sort Groups":{"Sort Methods Used":["external merge"],"Sort Space Disk":{"Peak Sort Space Used":6000}},"Workers":[{"Worker Number":0,"Full-sort Groups":{"Sort Methods Used":["quicksort"],"Sort Space Memory":{"Peak Sort Space Used":64}}}]},"Execution Time":10.0}]"#
+    let al = pgclot_core.analyze_input(leader_disk_worker_mem, pgclot_core.AnalyzeOptions.default())?
+    assert al.nodes[0].details.sort_space_type == .Some("Disk")
+    assert al.nodes[0].details.sort_space_kb == .Some(6000u64)
+    assert al.nodes[0].details.sort_method == .Some("external merge")
+}

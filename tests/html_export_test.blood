@@ -1,0 +1,272 @@
+namespace pgclot_html_export_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze_raw(raw: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+}
+
+priv fn analyze_fx(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    analyze_raw(read_fixture(name)?)?
+}
+
+priv fn data_section(html: str) -> str {
+    let open_tag = "<script id=\"pgclot-data\" type=\"application/json\">"
+    let after = std.text.split_once(html, open_tag) ?? std.text.Pair { before: "", after: "" }
+    let inner = std.text.split_once(after.after, "</script>") ?? std.text.Pair { before: "", after: "" }
+    inner.before
+}
+
+priv fn assert_valid_json(s: str) fails { std.json.Bad } {
+    let _ = std.json.Doc.parse(s)?
+}
+
+priv fn opener_name() -> str {
+    match std.os.target() {
+        .MacOs => "open",
+        _ => "xdg-open",
+    }
+}
+
+priv fn write_stub(dir: str, body: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/${opener_name()}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755u32)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    std.sys.Fs.close(move fd)?
+    if write_err is .Some(e) { fail e }
+    path
+}
+
+priv fn is_private_readable(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    (st.mode & 0o077u16) == 0u16 && (st.mode & 0o400u16) != 0u16
+}
+
+test "VIEWER_HTML is byte-for-byte identical to assets/viewer.html" {
+    provide { std.sys.Host } {
+        let disk = std.sys.Fs.read_text("assets/viewer.html")?
+        assert pgclot.adapters.html_export.VIEWER_HTML == disk
+        assert disk.len() <= 98304u64
+        assert std.text.contains(disk, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
+        assert !std.text.contains(disk, "https://")
+        assert !std.text.contains(disk, "http://")
+        assert !std.text.contains(disk, "innerHTML")
+        assert !std.text.contains(disk, "outerHTML")
+        assert !std.text.contains(disk, "insertAdjacentHTML")
+        assert !std.text.contains(disk, "document.write")
+        assert !std.text.contains(disk, "eval(")
+    }
+}
+
+test "escape_json_for_script_tag replaces dangerous characters in single pass and keeps valid JSON" {
+    let s2028 = std.text.from_scalar(0x2028u32)
+    let s2029 = std.text.from_scalar(0x2029u32)
+    let raw = "{\"a\":\"</script><!-- --> & \\\\ \\\" \\n \\u0041 ${s2028}${s2029} заказ — € 🚀\"}"
+    let esc = pgclot.adapters.html_export.escape_json_for_script_tag(raw)
+    assert !std.text.contains(esc, "<")
+    assert !std.text.contains(esc, ">")
+    assert !std.text.contains(esc, "&")
+    assert !std.text.contains(esc, s2028)
+    assert !std.text.contains(esc, s2029)
+    assert std.text.contains(esc, "\\u003c/script\\u003e\\u003c!-- --\\u003e \\u0026 ")
+    assert std.text.contains(esc, "\\u2028\\u2029")
+    // pre-existing escapes and multibyte text (including other 0xE2 UTF-8 chars like — and €) survive untouched
+    assert std.text.contains(esc, "\\\\ \\\" \\n \\u0041")
+    assert std.text.contains(esc, "заказ — € 🚀")
+    assert_valid_json(esc)?
+    assert std.json.Value.parse(esc)? == std.json.Value.parse(raw)?
+    assert pgclot.adapters.html_export.escape_json_for_script_tag("") == ""
+}
+
+test "render_plan_html embeds an XSS-safe AnalysisResult" {
+    provide { std.sys.Host } {
+        let s2028 = std.text.from_scalar(0x2028u32)
+        let s2029 = std.text.from_scalar(0x2029u32)
+        let flt = "x = '</script><script>alert(1)</script><!-- --> & test${s2028}${s2029}' AND y = 'заказ'"
+        let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1,\"Plan Width\":4,\"Filter\":\"${flt}\"}}]"
+        let plan = analyze_raw(raw)?
+        let html = pgclot.adapters.html_export.render_plan_html(plan)?
+        let data = data_section(html)
+        assert !std.text.contains(data, "</script>")
+        assert !std.text.contains(data, "</SCRIPT>")
+        assert !std.text.contains(data, "<!--")
+        assert !std.text.contains(data, "-->")
+        assert !std.text.contains(data, "<")
+        assert !std.text.contains(data, ">")
+        assert !std.text.contains(data, "&")
+        assert !std.text.contains(data, s2028)
+        assert !std.text.contains(data, s2029)
+        assert std.text.contains(data, "\\u003c")
+        assert std.text.contains(data, "\\u003e")
+        assert std.text.contains(data, "\\u0026")
+        assert std.text.contains(data, "\\u2028")
+        assert std.text.contains(data, "\\u2029")
+        assert std.text.contains(data, "заказ")
+        assert_valid_json(data)?
+        // the escaped JSON decodes to exactly the serialized core result
+        let core_json = pgclot_core.format_analysis_json(plan, .None)?
+        assert std.json.Value.parse(data)? == std.json.Value.parse(core_json)?
+    }
+}
+
+test "render_plan_html on fixture 01 injects the plan and drops the placeholder" {
+    provide { std.sys.Host } {
+        let plan = analyze_fx("01_simple_seq_vs_idx.json")?
+        let html = pgclot.adapters.html_export.render_plan_html(plan)?
+        assert !std.text.contains(html, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
+        assert !std.text.contains(html, "__PGCLOT_DATA__</script>")
+        assert std.text.contains(html, "<canvas")
+        assert std.text.contains(html, "\"schema_version\":\"1.0\"")
+        assert std.text.contains(html, "\"kind\":\"plan\"")
+        assert !std.text.contains(html, "http://")
+        assert !std.text.contains(html, "https://")
+    }
+}
+
+test "render_diff_html on a diff pair embeds both node lists" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/01_seq_to_idx_a.json")?
+        let b = analyze_fx("11_diff_pairs/01_seq_to_idx_b.json")?
+        let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
+        let html = pgclot.adapters.html_export.render_diff_html(d)?
+        assert !std.text.contains(html, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
+        assert std.text.contains(html, "\"kind\":\"diff\"")
+        assert std.text.contains(html, "plan_a_nodes")
+        assert std.text.contains(html, "plan_b_nodes")
+        assert std.text.contains(html, "diff_summary")
+        assert std.text.contains(html, "advice_added")
+        assert std.text.contains(html, "advice_resolved")
+        assert !std.text.contains(html, "http://")
+        assert !std.text.contains(html, "https://")
+        assert_valid_json(data_section(html))?
+    }
+}
+
+test "sanitize_tmpdir accepts only non-root absolute directories" {
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.None) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("")) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("-e")) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("relative/dir")) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("file:///x")) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("/")) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("///")) == "/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("/var/tmp")) == "/var/tmp"
+    assert pgclot.adapters.html_export.sanitize_tmpdir(.Some("/var/tmp///")) == "/var/tmp"
+}
+
+test "create_web_temp_html writes a private unique file and honors TMPDIR" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("pgclot-html-tmp-")?
+        defer td.close_quiet()
+        let dir = td.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", "${dir}/")
+            let p1 = pgclot.adapters.html_export.create_web_temp_html("<html>one</html>")?
+            let p2 = pgclot.adapters.html_export.create_web_temp_html("<html>two</html>")?
+            assert p1 != p2
+            assert std.text.starts_with(p1, "${dir}/pgclot-")
+            assert std.text.ends_with(p1, ".html")
+            assert is_private_readable(p1)?
+            assert is_private_readable(p2)?
+            assert std.sys.Fs.read_text(p1)? == "<html>one</html>"
+            assert std.sys.Fs.read_text(p2)? == "<html>two</html>"
+        }
+    }
+}
+
+test "create_web_temp_html falls back to /tmp for a hostile or root TMPDIR" {
+    provide { std.sys.Host } {
+        let made: Vec<str> = []
+        provide { std.sys.Env.Test } {
+            let bad: Vec<str> = ["-e", "relative/dir", "/"]
+            for v in bad {
+                std.sys.Env.Test.set("TMPDIR", v)
+                let p = pgclot.adapters.html_export.create_web_temp_html("<html>x</html>")?
+                assert std.text.starts_with(p, "/tmp/pgclot-")
+                assert !std.text.starts_with(p, "//")
+                assert is_private_readable(p)?
+                made.push(p)
+            }
+        }
+        for p in made {
+            std.sys.Fs.remove(p)?
+        }
+    }
+}
+
+test "open_in_browser runs the resolved opener with exactly one path argument" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("pgclot-html-ok-")?
+        defer td.close_quiet()
+        let dir = td.path()
+        let marker = "${dir}/marker.txt"
+        let _ = write_stub(dir, "#!/bin/sh\nprintf '%s\\n' \"$@\" > '${marker}'\nexit 0\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", dir)
+            std.sys.Env.Test.set("PATH", dir)
+            let p = pgclot.adapters.html_export.open_in_browser("<html>web</html>")?
+            assert std.text.starts_with(p, "${dir}/pgclot-")
+            assert is_private_readable(p)?
+            assert std.sys.Fs.read_text(p)? == "<html>web</html>"
+            assert std.sys.Fs.read_text(marker)? == "${p}\n"
+        }
+    }
+}
+
+test "open_in_browser keeps the temp path when the opener fails" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("pgclot-html-fail-")?
+        defer td.close_quiet()
+        let dir = td.path()
+        let _ = write_stub(dir, "#!/bin/sh\nexit 1\n")?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", dir)
+            std.sys.Env.Test.set("PATH", dir)
+            let got = try {
+                let _ = pgclot.adapters.html_export.open_in_browser("<html>x</html>")?
+                Option<str>.None
+            } catch {
+                pgclot.adapters.html_export.HtmlExportError.OpenerFailed { path, exit_code, .. } => {
+                    assert exit_code == .Some(1i32)
+                    Option<str>.Some(path)
+                },
+                e => fail e,
+            }
+            let path = got ?? ""
+            assert path != ""
+            assert std.text.starts_with(path, "${dir}/pgclot-")
+            assert std.sys.Fs.read_text(path)? == "<html>x</html>"
+        }
+    }
+}
+
+test "open_in_browser reports OpenerNotFound with the temp path" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("pgclot-html-nf-")?
+        defer td.close_quiet()
+        let dir = td.path()
+        let empty = "${dir}/empty-bin"
+        std.sys.Fs.create_dir_mode(empty, 0o700u32)?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TMPDIR", dir)
+            std.sys.Env.Test.set("PATH", empty)
+            let got = try {
+                let _ = pgclot.adapters.html_export.open_in_browser("<html>y</html>")?
+                Option<str>.None
+            } catch {
+                pgclot.adapters.html_export.HtmlExportError.OpenerNotFound { path, .. } => Option<str>.Some(path),
+                e => fail e,
+            }
+            let path = got ?? ""
+            assert path != ""
+            assert std.sys.Fs.read_text(path)? == "<html>y</html>"
+        }
+    }
+}

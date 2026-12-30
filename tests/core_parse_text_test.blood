@@ -1,0 +1,528 @@
+namespace pgclot_core_parse_text_test
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d < 0.01 } else { d < 0.01 }
+}
+
+priv fn analyze(input: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(input, pgclot_core.AnalyzeOptions.default())?
+}
+
+test "parse_text: JSON vs text semantic parity and zero-churn cross-format diff" {
+    let json_plan = r#"[
+      {
+        "Plan": {
+          "Node Type": "Hash Join",
+          "Join Type": "Left",
+          "Startup Cost": 12.50,
+          "Total Cost": 150.75,
+          "Plan Rows": 100,
+          "Plan Width": 48,
+          "Actual Startup Time": 1.250,
+          "Actual Total Time": 15.500,
+          "Actual Rows": 95,
+          "Actual Loops": 1,
+          "Hash Cond": "(o.user_id = u.id)",
+          "Shared Hit Blocks": 40,
+          "Shared Read Blocks": 10,
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parent Relationship": "Outer",
+              "Relation Name": "orders",
+              "Schema": "public",
+              "Alias": "o",
+              "Startup Cost": 0.00,
+              "Total Cost": 100.00,
+              "Plan Rows": 100,
+              "Plan Width": 32,
+              "Actual Startup Time": 0.010,
+              "Actual Total Time": 10.000,
+              "Actual Rows": 100,
+              "Actual Loops": 1,
+              "Filter": "(o.status = 'paid'::text)",
+              "Rows Removed by Filter": 20,
+              "Shared Hit Blocks": 30,
+              "Shared Read Blocks": 5
+            },
+            {
+              "Node Type": "Hash",
+              "Parent Relationship": "Inner",
+              "Startup Cost": 10.00,
+              "Total Cost": 10.00,
+              "Plan Rows": 50,
+              "Plan Width": 16,
+              "Actual Startup Time": 1.000,
+              "Actual Total Time": 1.000,
+              "Actual Rows": 50,
+              "Actual Loops": 1,
+              "Hash Buckets": 1024,
+              "Hash Batches": 1,
+              "Shared Hit Blocks": 10,
+              "Shared Read Blocks": 5,
+              "Plans": [
+                {
+                  "Node Type": "Index Scan",
+                  "Parent Relationship": "Outer",
+                  "Scan Direction": "Backward",
+                  "Index Name": "users_pkey",
+                  "Relation Name": "users",
+                  "Schema": "public",
+                  "Alias": "users",
+                  "Startup Cost": 0.15,
+                  "Total Cost": 10.00,
+                  "Plan Rows": 50,
+                  "Plan Width": 16,
+                  "Actual Startup Time": 0.020,
+                  "Actual Total Time": 0.800,
+                  "Actual Rows": 50,
+                  "Actual Loops": 1,
+                  "Shared Hit Blocks": 10,
+                  "Shared Read Blocks": 5
+                }
+              ]
+            }
+          ]
+        },
+        "Planning Time": 0.450,
+        "Execution Time": 16.200
+      }
+    ]"#
+
+    let text_plan = "Hash Left Join  (cost=12.50..150.75 rows=100 width=48) (actual time=1.250..15.500 rows=95 loops=1)\n  Hash Cond: (o.user_id = u.id)\n  Buffers: shared hit=40 read=10\n  ->  Seq Scan on public.orders o  (cost=0.00..100.00 rows=100 width=32) (actual time=0.010..10.000 rows=100 loops=1)\n        Filter: (o.status = 'paid'::text)\n        Rows Removed by Filter: 20\n        Buffers: shared hit=30 read=5\n  ->  Hash  (cost=10.00..10.00 rows=50 width=16) (actual time=1.000..1.000 rows=50 loops=1)\n        Buckets: 1024  Batches: 1  Memory Usage: 12kB\n        Buffers: shared hit=10 read=5\n        ->  Index Scan Backward using users_pkey on public.users  (cost=0.15..10.00 rows=50 width=16) (actual time=0.020..0.800 rows=50 loops=1)\n              Buffers: shared hit=10 read=5\nPlanning Time: 0.450 ms\nExecution Time: 16.200 ms"
+
+    let pj = analyze(json_plan)?
+    let pt = analyze(text_plan)?
+    assert pj.input_format == "json"
+    assert pt.input_format == "text"
+    assert pj.nodes.len() == pt.nodes.len()
+    assert pj.meta.query_fingerprint == pt.meta.query_fingerprint
+    assert approx(pj.summary.execution_ms, pt.summary.execution_ms)
+    assert approx(pj.summary.planning_ms, pt.summary.planning_ms)
+    assert pj.summary.buffers.shared_hit == pt.summary.buffers.shared_hit
+    assert pj.summary.buffers.shared_read == pt.summary.buffers.shared_read
+    assert pt.nodes[3u64].details.scan_direction == .Some("Backward")
+    assert pt.nodes[3u64].alias == .Some("users")
+
+    let d = pgclot_core.diff_analyses(
+        pj,
+        pt,
+        pgclot_core.DiffRequest {
+            ref_a: "a.json",
+            ref_b: "b.txt",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: .None,
+        },
+    )
+    assert d.verdict == .Neutral
+    assert d.shape_changes.len() == 0u64
+    assert d.advice_added.len() == 0u64
+    assert d.advice_resolved.len() == 0u64
+}
+
+test "parse_text: disk spill, HashAggregate batches, lossy heap blocks" {
+    let plan = "Sort  (cost=500.00..550.00 rows=2000 width=64) (actual time=20.0..25.0 rows=2000 loops=1)\n  Sort Key: created_at\n  Sort Method: external merge  Disk: 33600kB\n  ->  HashAggregate  (cost=300.00..350.00 rows=2000 width=64) (actual time=10.0..15.0 rows=2000 loops=1)\n        Group Key: user_id\n        Planned Partitions: 4  Batches: 16  Memory Usage: 4096kB  Disk Usage: 8192kB\n        ->  Bitmap Heap Scan on events  (cost=20.0..200.0 rows=5000 width=32) (actual time=1.0..5.0 rows=5000 loops=1)\n              Heap Blocks: exact=4200 lossy=18450\n              Buffers: shared hit=100 read=50\nPlanning Time: 0.200 ms\nExecution Time: 26.000 ms"
+
+    let p = analyze(plan)?
+    assert p.input_format == "text"
+    assert p.nodes[0u64].details.sort_method == .Some("external merge")
+    assert p.nodes[0u64].details.sort_space_type == .Some("Disk")
+    assert p.nodes[0u64].details.sort_space_kb == .Some(33600u64)
+    assert p.nodes[1u64].node_type == "Aggregate"
+    assert p.nodes[1u64].details.strategy == .Some("Hashed")
+    assert p.nodes[1u64].details.partial_mode == .Some("Simple")
+    assert p.nodes[1u64].details.hash_batches == .Some(16u64)
+    assert p.nodes[2u64].details.lossy_heap_blocks == .Some(18450u64)
+}
+
+test "parse_text: Custom Scan without costs, TIMING OFF, and never executed" {
+    let plan = "Custom Scan (Citus Adaptive)\n  ->  Seq Scan on t  (actual rows=10 loops=1)\n  ->  Seq Scan on u  (never executed)"
+    let p = analyze(plan)?
+    assert p.input_format == "text"
+    assert p.nodes.len() == 3u64
+    assert p.nodes[0u64].node_type == "Custom Scan"
+    assert p.nodes[1u64].rows.actual_per_loop == 10.0
+    assert p.nodes[2u64].rows.loops == 0u64
+}
+
+test "parse_text: Parallel worker upsert, worker buffers boundary, and worker JIT ignored" {
+    let plan = "Gather  (cost=1000.00..5000.00 rows=1000 width=16) (actual time=1.0..10.0 rows=1000 loops=1)\n  Workers Planned: 2\n  Workers Launched: 1\n  Buffers: shared hit=50\n  ->  Parallel Seq Scan on big  (cost=0.00..4000.00 rows=500 width=16) (actual time=0.1..8.0 rows=500 loops=2)\n        Worker 0:  Sort Method: quicksort  Memory: 128kB\n        Worker 0:  actual time=0.2..7.5 rows=480 loops=1\n          Buffers: shared hit=12 read=3\n          I/O Timings: shared read=1.200 write=0.100\n        Worker 0:  JIT:\n          Functions: 4\n          Timing: Generation 0.500 ms\n        Worker 1:  (never executed)\n        Buffers: shared hit=99 read=11\nExecution Time: 11.000 ms"
+    let p = analyze(plan)?
+    assert p.jit is .None
+    assert p.nodes[0u64].parallel.workers_planned == 2u32
+    assert p.nodes[0u64].parallel.workers_launched == 1u32
+    let scan = p.nodes[1u64]
+    assert scan.parallel_aware
+    assert scan.node_type == "Seq Scan"
+    assert scan.parallel.workers.len() == 2u64
+    assert scan.parallel.workers[0u64].buffers.shared_hit == 12u64
+    assert scan.parallel.workers[0u64].buffers.shared_read == 3u64
+    assert scan.parallel.workers[1u64].actual_loops == .Some(0u64)
+}
+
+test "parse_text: PG 14-18 I/O Timings, WAL, JIT Deform, Serialization, Settings, Triggers" {
+    let plan = "Seq Scan on items  (cost=0.00..10.00 rows=12.75 width=8) (actual time=0.01..1.00 rows=12.75 loops=1)\n  Buffers: shared hit=4 read=2\n  I/O Timings: shared/local read=2.500 write=0.500, temp read=1.000 write=0.250\n  WAL: records=45 fpi=3 bytes=18432 buffers full=2\nQuery Identifier: -1234567890\nPlanning:\n  Buffers: shared hit=8\n  Memory: used=100kB allocated=256kB\nPlanning Time: 0.300 ms\nSerialization: time=0.400 ms  output=12kB  format=binary\n  Buffers: shared hit=2\nSettings: work_mem = '16MB', search_path = 'public, extensions'\nJIT:\n  Functions: 7\n  Options: Inlining true, Optimization true, Expressions true, Deforming false\n  Timing: Generation 1.200 ms (Deform 0.500 ms), Inlining 2.000 ms, Optimization 3.000 ms, Emission 0.800 ms, Total 7.000 ms\nTrigger trg_audit on items: time=1.500 calls=3\nTrigger for constraint fk_user on items: time=0.250 calls=1\nExecution Time: 5.000 ms"
+
+    let p = analyze(plan)?
+    assert p.has_buffers
+    assert p.has_io_timing
+    assert p.meta.query_identifier == .Some("-1234567890")
+    assert approx(p.summary.planning_memory_used_kb, 100.0)
+    assert approx(p.summary.planning_memory_allocated_kb, 256.0)
+    assert p.summary.serialization.format == "binary"
+    assert p.summary.serialization.output_volume_kb == 12u64
+    assert p.nodes[0u64].wal.records == 45u64
+    assert p.nodes[0u64].wal.fpi == 3u64
+    assert p.nodes[0u64].wal.bytes == 18432u64
+    assert p.nodes[0u64].io_timing_inclusive_ms.io_legacy_combined
+    assert approx(p.nodes[0u64].io_timing_inclusive_ms.temp_read, 1.0)
+    assert p.meta.settings.len() == 2u64
+    assert p.meta.settings[0u64].0 == "search_path"
+    assert p.meta.settings[0u64].1 == "public, extensions"
+    assert p.meta.settings[1u64].0 == "work_mem"
+    assert p.meta.settings[1u64].1 == "16MB"
+    if p.jit is .Some(j) {
+        assert j.functions == 7u64
+        assert approx(j.timing_deform_ms, 0.5)
+        assert approx(j.timing_total_ms, 7.0)
+    } else {
+        assert false
+    }
+    assert p.triggers.len() == 2u64
+    assert p.triggers[0u64].trigger_name == "trg_audit"
+    assert p.triggers[0u64].relation == "items"
+    assert p.triggers[1u64].constraint_name == .Some("fk_user")
+}
+
+test "parse_text: SubPlan after regular child attaches to owner parent" {
+    let plan = "Nested Loop  (cost=0.00..20.00 rows=5 width=8) (actual time=0.1..1.0 rows=5 loops=1)\n  ->  Seq Scan on a  (cost=0.00..5.00 rows=5 width=4) (actual time=0.01..0.1 rows=5 loops=1)\n  ->  Seq Scan on b  (cost=0.00..5.00 rows=5 width=4) (actual time=0.01..0.1 rows=5 loops=1)\n  SubPlan 1\n    ->  Seq Scan on c  (cost=0.00..2.00 rows=1 width=4) (actual time=0.01..0.05 rows=1 loops=5)"
+    let p = analyze(plan)?
+    assert p.nodes.len() == 4u64
+    assert p.nodes[1u64].parent_rel == "Outer"
+    assert p.nodes[2u64].parent_rel == "Inner"
+    assert p.nodes[3u64].parent_id == .Some(0u32)
+    assert p.nodes[3u64].parent_rel == "SubPlan"
+    assert p.nodes[3u64].subplan_name == .Some("SubPlan 1")
+}
+
+test "parse_text: psql ASCII/Unicode wrappers and auto_explain preamble" {
+    let psql_uni = "\u{FEFF}┌────────────────────────────────────────────────────────────────────┐\n│                             QUERY PLAN                             │\n├────────────────────────────────────────────────────────────────────┤\n│ Seq Scan on orders  (cost=0.00..10.00 rows=5 width=8)↵│\n│   Filter: (email = 'a@b.com'::text)↵│\n└────────────────────────────────────────────────────────────────────┘\n(2 rows)\nTime: 1.234 ms\n"
+    let p1 = analyze(psql_uni)?
+    assert p1.input_format == "text"
+    assert p1.nodes.len() == 1u64
+    assert p1.nodes[0u64].details.filter is .Some(_)
+
+    let auto_exp = "[2026-01-01 12:00:00] LOG:  duration: 12.345 ms  plan:\n\tQuery Text: SELECT data -> 'id'\n\t  FROM users WHERE email = 'secret@example.com'\n\tQuery Parameters: $1 = 'tok_123'\n\tSeq Scan on users  (cost=0.00..10.00 rows=1 width=32) (actual time=0.01..1.20 rows=1 loops=1)\n\t  Filter: (email = 'secret@example.com'::text)\n\tBuffers: shared hit=5"
+    let p2 = analyze(auto_exp)?
+    assert p2.input_format == "text"
+    assert p2.nodes.len() == 1u64
+    assert p2.nodes[0u64].relation == .Some("users")
+    assert p2.summary.buffers.shared_hit == 5u64
+}
+
+test "parse_text: fail-closed text redaction and reloadability" {
+    let raw = "┌────────────────────────────────────────────────────────────────────┐\n│ Seq Scan on users  (cost=0.00..10.00 rows=5 width=8)↵│\n│   Filter: (email = 'alice@secret.test'::text)↵│\n│   Remote SQL: SELECT id FROM users WHERE token = 'sk-live-123'↵│\n│ Settings: work_mem = '16MB', search_path = 'tenant_private'↵│\n└────────────────────────────────────────────────────────────────────┘\n"
+    let redacted = pgclot_core.redact_raw_input_for_save(raw, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !redacted.contains("alice@secret.test")
+    assert !redacted.contains("sk-live-123")
+    assert !redacted.contains("tenant_private")
+    assert redacted.contains("'16MB'")
+
+    // Must re-parse cleanly (load_run parity)
+    let reloaded = analyze(redacted)?
+    assert reloaded.input_format == "text"
+    assert reloaded.nodes.len() == 1u64
+}
+
+test "parse_text: invalid input and broken JSON error preservation" {
+    let bad_text = try {
+        let _ = analyze("not a plan at all\nSELECT * FROM foo;")?
+        false
+    } catch {
+        e => match e {
+            pgclot_core.model.CoreError.InvalidInput { .. } => true,
+            _ => false,
+        },
+    }
+    assert bad_text
+
+    let bad_json = try {
+        let _ = analyze("[{ \"Plan\": ")?
+        false
+    } catch {
+        e => match e {
+            pgclot_core.model.CoreError.InvalidJson { .. } => true,
+            _ => false,
+        },
+    }
+    assert bad_json
+}
+
+test "parse_text review fixes: redact bypass, multiline quotes, worker sort, strict heads, trailing plus" {
+    // 1. Filter containing "(never executed)" must still be redacted.
+    let bypass_plan = "Seq Scan on audit_logs  (cost=0.00..10.00 rows=1 width=32) (actual time=0.01..0.10 rows=1 loops=1)\n  Filter: ((note = 'plan (never executed)'::text) AND (token = 'sk-live-secret-999'::text))"
+    let red1 = pgclot_core.redact_raw_input_for_save(bypass_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red1.contains("sk-live-secret-999")
+    assert !red1.contains("plan (never executed)")
+
+    // 2. Multi-line string literal containing key-colon/structural-looking lines must stay redacted.
+    let ml_plan = "Seq Scan on messages  (cost=0.00..10.00 rows=1 width=32) (actual time=0.01..0.10 rows=1 loops=1)\n  Filter: (body = 'Hello\nAuthorization: Bearer sk-live-token-abc\nMemory: secret-payload-xyz\nEnd'::text)"
+    let red2 = pgclot_core.redact_raw_input_for_save(ml_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red2.contains("sk-live-token-abc")
+    assert !red2.contains("secret-payload-xyz")
+    assert !red2.contains("Authorization:")
+
+    // 3. Worker N: Sort Method must not overwrite leader Disk spill stats.
+    let spill_plan = "Gather Merge  (cost=100.0..500.0 rows=1000 width=16) (actual time=1.0..10.0 rows=1000 loops=1)\n  Workers Planned: 1\n  Workers Launched: 1\n  ->  Sort  (cost=10.0..20.0 rows=1000 width=16) (actual time=1.0..5.0 rows=1000 loops=2)\n        Sort Key: id\n        Sort Method: external merge  Disk: 12000kB\n        Worker 0:  Sort Method: quicksort  Memory: 128kB\n        Buffers: shared hit=100\nExecution Time: 11.0 ms"
+    let ps = analyze(spill_plan)?
+    let sort_node = ps.nodes[1u64]
+    assert sort_node.details.sort_space_type == .Some("Disk")
+    assert sort_node.details.sort_space_kb == .Some(12000u64)
+    let found_spill = false
+    for a in ps.advices {
+        if a.code == "TEMP_DISK_SPILL" {
+            found_spill = true
+        }
+    }
+    assert found_spill
+
+    // 4. Unbounded prefixes rejected and auto_explain preamble skips Group By / Limit SQL lines.
+    let garbage_heads: Vec<str> = [
+        "Result: ok",
+        "Sort the list by date",
+        "Limit reached: 429",
+        "Group by user",
+        "Hash mismatch",
+    ]
+    for g in garbage_heads {
+        let rejected = try {
+            let _ = analyze(g)?
+            false
+        } catch {
+            e => match e {
+                pgclot_core.model.CoreError.InvalidInput { .. } => true,
+                _ => false,
+            },
+        }
+        assert rejected
+    }
+    let ae = "[2026-01-01 12:00:00] LOG:  duration: 5.0 ms  plan:\n\tQuery Text: SELECT user_id FROM orders\n\t  Group By user_id\n\t  Limit 10\n\tLimit  (cost=10.0..20.0 rows=10 width=8) (actual time=1.0..2.0 rows=10 loops=1)\n\t  ->  HashAggregate  (cost=10.0..20.0 rows=10 width=8) (actual time=1.0..2.0 rows=10 loops=1)\n\t        Group Key: user_id\n\t        ->  Seq Scan on orders  (cost=0.0..10.0 rows=100 width=8) (actual time=0.1..1.0 rows=100 loops=1)"
+    let pae = analyze(ae)?
+    assert pae.nodes.len() == 3u64
+    assert pae.nodes[0u64].node_type == "Limit"
+    assert pae.nodes[1u64].node_type == "Aggregate"
+    assert pae.nodes[2u64].node_type == "Seq Scan"
+
+    // 5. Trailing '+' in non-psql plain-text Filter expression is preserved.
+    let plus_plan = "Seq Scan on orders  (cost=0.00..10.00 rows=5 width=8)\n  Filter: (a +\n    b = 1)"
+    let pp = analyze(plus_plan)?
+    let f = pp.nodes[0u64].details.filter ?? ""
+    assert f.contains("+")
+}
+
+test "parse_text review round 2: inner joins, SetOp/Custom Scan heads, quoted idents and comments in redact" {
+    // 1. Inner Hash Join and Merge Join must not panic on slicing.
+    let hj = analyze("Hash Join  (cost=10.00..50.00 rows=100 width=32)\n")?
+    assert hj.nodes[0u64].node_type == "Hash Join"
+    assert hj.nodes[0u64].details.join_type == .Some("Inner")
+
+    let mj = analyze("Merge Join  (cost=10.00..50.00 rows=100 width=32)\n")?
+    assert mj.nodes[0u64].node_type == "Merge Join"
+    assert mj.nodes[0u64].details.join_type == .Some("Inner")
+
+    // 2. HashSetOp/SetOp command forms and Custom Scan variants must be accepted.
+    let valid_heads: Vec<str> = [
+        "HashSetOp Intersect  (cost=0.00..0.05 rows=1 width=4)",
+        "HashSetOp Except All  (cost=0.00..0.05 rows=1 width=4)",
+        "SetOp Intersect  (cost=0.00..0.05 rows=1 width=4)",
+        "SetOp Except  (cost=0.00..0.05 rows=1 width=4)",
+        "Custom Scan (ColumnarScan) on public.events e  (cost=0.00..100.00 rows=1000 width=32)",
+        "Custom Scan  (cost=0.00..10.00 rows=1 width=8)",
+    ]
+    for h in valid_heads {
+        let p = analyze(h)?
+        assert p.nodes.len() == 1u64
+    }
+
+    // 3. Apostrophes inside double-quoted identifiers or -- comments must not corrupt subsequent lines.
+    let dq_plan = "Seq Scan on a  (cost=0.00..20.00 rows=100 width=16) (actual time=0.1..5.0 rows=100 loops=1)\n  Filter: (\"user's_note\" = 'secret_val'::text)\n  Buffers: shared hit=30 read=5\nPlanning Time: 0.500 ms\nExecution Time: 11.000 ms"
+    let red_dq = pgclot_core.redact_raw_input_for_save(dq_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_dq.contains("secret_val")
+    assert red_dq.contains("Buffers: shared hit=30 read=5")
+    assert red_dq.contains("Planning Time: 0.500 ms")
+    assert red_dq.contains("Execution Time: 11.000 ms")
+    let reloaded_dq = analyze(red_dq)?
+    assert reloaded_dq.summary.buffers.shared_hit == 30u64
+    assert reloaded_dq.summary.buffers.shared_read == 5u64
+    assert approx(reloaded_dq.summary.execution_ms, 11.0)
+    assert approx(reloaded_dq.summary.planning_ms, 0.5)
+
+    let cmt_plan = "Seq Scan on a  (cost=0.00..20.00 rows=100 width=16) (actual time=0.1..5.0 rows=100 loops=1)\n  Remote SQL: SELECT id FROM remote_tbl -- don't fail\n  Buffers: shared hit=12 read=3\nExecution Time: 9.000 ms"
+    let red_cmt = pgclot_core.redact_raw_input_for_save(cmt_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert red_cmt.contains("Buffers: shared hit=12 read=3")
+    assert red_cmt.contains("Execution Time: 9.000 ms")
+    let reloaded_cmt = analyze(red_cmt)?
+    assert reloaded_cmt.summary.buffers.shared_hit == 12u64
+    assert approx(reloaded_cmt.summary.execution_ms, 9.0)
+}
+
+test "CRIT-1: non-ASCII UTF-8 quoted idents, settings, and CSV lines never trap" {
+    let plan = "\"Seq Scan on \"\"заказы\"\"  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..0.50 rows=1 loops=1)\"\nSettings: application_name = 'приложение'\nExecution Time: 0.600 ms"
+    let p = analyze(plan)?
+    assert p.nodes[0u64].relation == .Some("заказы")
+    assert p.meta.settings.len() == 1u64
+    assert p.meta.settings[0u64].0 == "application_name"
+    assert p.meta.settings[0u64].1 == "приложение"
+}
+
+test "CRIT-4 & HIGH-10: JSON operator -> and indented footers do not corrupt plan tree or footers" {
+    let plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..1.00 rows=1 loops=1)\n  Filter: (payload\n    -> 'secret_token_field' = 'sk-live-999'\n    AND note = 'Execution Time: 9999.0 ms\nSettings: work_mem = ''1GB'''\n    AND Execution Time: 8888.0 ms)\nExecution Time: 2.000 ms"
+    let p = analyze(plan)?
+    assert p.nodes.len() == 1u64
+    assert approx(p.summary.execution_ms, 2.0)
+    assert p.meta.settings.len() == 0u64
+    let flt = p.nodes[0u64].details.filter ?? ""
+    assert flt.contains("secret_token_field")
+
+    // Redacting the analyzed plan hides the secret under both --redact and --redact-all
+    let red_lit = pgclot_core.redact_analysis(p.clone(), .LiteralsOnly)
+    assert !((red_lit.nodes[0u64].details.filter ?? "").contains("sk-live-999"))
+    assert !((red_lit.nodes[0u64].details.filter ?? "").contains("secret_token_field"))
+    let red_all = pgclot_core.redact_analysis(move p, .All)
+    assert !((red_all.nodes[0u64].details.filter ?? "").contains("sk-live-999"))
+
+    // looks_like_text_explain must NOT hijack auto_explain JSON payloads
+    let ae_json = "[2026-01-01 12:00:00] LOG:  duration: 12.345 ms  plan:\n{\"Plan\":{\"Node Type\":\"Result\"}}"
+    assert !pgclot_core.parse_text.looks_like_text_explain(ae_json)
+
+    // is_known_plan_head accepts Custom Scan (...) using ... and rejects JSON operator lines
+    assert pgclot_core.parse_text.is_known_plan_head("Custom Scan (MyProvider) using idx_a on public.t")
+    assert !pgclot_core.parse_text.is_known_plan_head("'secret_token_field' = 'sk-live-999'")
+}
+
+test "HIGH-11: parse_f64_at handles 0e400, rejects 1e309, clamps negative timings" {
+    let p1 = analyze("Seq Scan on t  (cost=0.00..0e400 rows=1 width=4) (actual time=0.01..1.00 rows=1 loops=1)\nExecution Time: 1e309 ms")?
+    assert p1.summary.root_total_cost == 0.0
+    assert p1.summary.execution_ms == 1.0
+
+    let p2 = analyze("Seq Scan on t  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..1.00 rows=1 loops=1)\n  I/O Timings: shared read=-5.000\nExecution Time: -2.000 ms")?
+    assert p2.nodes[0u64].io_timing_inclusive_ms.shared_read == 0.0
+    assert p2.summary.io_wall_ms == 0.0
+}
+
+test "Medium #1, #2, #3: Incremental Sort spills, trigger+constraint, multiline keys, Custom Scan providers" {
+    let inc = "Incremental Sort  (cost=10.0..50.0 rows=100 width=16) (actual time=1.0..12.0 rows=100 loops=1)\n  Sort Key: a,\n    b DESC\n  Output: id,\n    (a + b)\n  Full-sort Groups: 10  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 32kB\n  Pre-sorted Groups: 5  Sort Methods: quicksort, external merge  Average Disk: 1024kB  Peak Disk: 4096kB\n  ->  GroupAggregate  (cost=1.0..5.0 rows=100 width=16) (actual time=0.1..2.0 rows=100 loops=1)\n        Group Key: a,\n          b\n        ->  Custom Scan (GpuScan on CUDA) on public.events e  (cost=0.0..2.0 rows=100 width=16) (actual time=0.0..1.0 rows=100 loops=1)\nTrigger RI_ConstraintTrigger_c_1 for constraint fk_orders_user on orders: time=1.250 calls=5\nExecution Time: 14.000 ms"
+    let p = analyze(inc)?
+    assert p.nodes[0u64].details.sort_space_type == .Some("Disk")
+    assert p.nodes[0u64].details.sort_space_kb == .Some(4096u64)
+    assert p.nodes[0u64].details.sort_method == .Some("external merge")
+    assert p.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
+
+    let sk = p.nodes[0u64].details.sort_key ?? []
+    assert sk.len() == 2u64
+    assert sk[0u64] == "a"
+    assert sk[1u64] == "b DESC"
+    let out = p.nodes[0u64].details.output ?? []
+    assert out.len() == 2u64
+    assert out[1u64] == "(a + b)"
+    let gk = p.nodes[1u64].details.group_key ?? []
+    assert gk.len() == 2u64
+    assert gk[1u64] == "b"
+
+    assert p.nodes[2u64].node_type == "Custom Scan"
+    assert p.nodes[2u64].schema == .Some("public")
+    assert p.nodes[2u64].relation == .Some("events")
+    assert p.nodes[2u64].alias == .Some("e")
+
+    assert p.triggers.len() == 1u64
+    assert p.triggers[0u64].trigger_name == "RI_ConstraintTrigger_c_1"
+    assert p.triggers[0u64].constraint_name == .Some("fk_orders_user")
+    assert p.triggers[0u64].relation == "orders"
+
+    let cs_using = analyze("Custom Scan (MyScan using gpu) using idx_ev on public.events ev  (cost=0.0..1.0 rows=1 width=4)")?
+    assert cs_using.nodes[0u64].node_type == "Custom Scan"
+    assert cs_using.nodes[0u64].index_name == .Some("idx_ev")
+    assert cs_using.nodes[0u64].relation == .Some("events")
+    assert cs_using.nodes[0u64].alias == .Some("ev")
+}
+
+test "Blocker #2, #3 & P2 #3: non-ASCII dollar tags, $-idents, comma split, soft-wrap spaces, worker inc sort" {
+    // Blocker #2: non-ASCII dollar-quote tags must keep multiline content inside Filter
+    let nadq = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..1.00 rows=1 loops=1)\n  Filter: (note = $$é$$\n    ->  Seq Scan on fake_tbl  (cost=0.00..1.00 rows=1 width=4)\n    Buffers: shared hit=999\n    Execution Time: 9999.000 ms\n    $$é$$ AND tag = $$тег$$\n    Execution Time: 8888.000 ms\n    $$тег$$)\n  Buffers: shared hit=5\nExecution Time: 2.500 ms"
+    let p_nadq = analyze(nadq)?
+    assert p_nadq.nodes.len() == 1u64
+    assert p_nadq.summary.buffers.shared_hit == 5u64
+    assert approx(p_nadq.summary.execution_ms, 2.5)
+
+    // Blocker #3: unquoted identifier with $ (price$usd$) must not swallow child nodes or Execution Time
+    let dollar_ident = "Hash Join  (cost=0.00..20.00 rows=10 width=8) (actual time=0.1..4.0 rows=10 loops=1)\n  Join Filter: (price$$usd$$ > 100 AND col1$$eur$$ < 200)\n  ->  Seq Scan on orders  (cost=0.00..10.00 rows=10 width=8) (actual time=0.05..2.0 rows=10 loops=1)\nExecution Time: 4.500 ms"
+    let p_di = analyze(dollar_ident)?
+    assert p_di.nodes.len() == 2u64
+    assert p_di.nodes[1u64].node_type == "Seq Scan"
+    assert p_di.nodes[1u64].relation == .Some("orders")
+    assert approx(p_di.summary.execution_ms, 4.5)
+
+    // P2 #3a: split_top_level_commas respects [...], E'...' escapes, $$...$$, $tag$...$tag$, non-ASCII tags, and $-idents
+    let comma_plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Output: ARRAY[1, 2], arr[1, 2], E'a\\', b', $$$$c, d$$$$, $$tag$$e, f$$tag$$, $$é$$g, h$$é$$, price$$usd$$, plain_col"
+    let p_comma = analyze(comma_plan)?
+    let outs = p_comma.nodes[0u64].details.output ?? []
+    assert outs.len() == 8u64
+    assert outs[0u64] == "ARRAY[1, 2]"
+    assert outs[1u64] == "arr[1, 2]"
+    assert outs[2u64] == r"E'a\', b'"
+    assert outs[3u64] == r"$$c, d$$"
+    assert outs[4u64] == r"$tag$e, f$tag$"
+    assert outs[5u64] == r"$é$g, h$é$"
+    assert outs[6u64] == r"price$usd$"
+    assert outs[7u64] == "plain_col"
+
+    // P2 #3b: multi-line unbordered soft-wrap with trailing spaces after …
+    let wrapped3 = "Seq Scan on orders  (cost=0.00..10.00…  \n… rows=50 width=8) (actual tim…   \n…e=0.10..2.50 rows=50 loops=1)\nExecution Time: 3.000 ms"
+    let p_wrap = analyze(wrapped3)?
+    assert p_wrap.nodes.len() == 1u64
+    assert p_wrap.nodes[0u64].relation == .Some("orders")
+    assert p_wrap.nodes[0u64].rows.loops == 1u64
+    assert approx(p_wrap.nodes[0u64].rows.actual_per_loop, 50.0)
+    assert approx(p_wrap.nodes[0u64].time.total_per_loop_ms, 2.5)
+
+    // P2 #3c: parallel Incremental Sort worker disk spill triggers TEMP_DISK_SPILL and takes max peak Disk KB
+    let par_inc = "Gather Merge  (cost=100.0..500.0 rows=1000 width=16) (actual time=1.0..15.0 rows=1000 loops=1)\n  Workers Planned: 2\n  Workers Launched: 2\n  ->  Incremental Sort  (cost=10.0..200.0 rows=1000 width=16) (actual time=1.0..12.0 rows=1000 loops=3)\n        Sort Key: a, b\n        Full-sort Groups: 10  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 32kB\n        Worker 0:  Pre-sorted Groups: 5  Sort Methods: quicksort, external merge  Average Disk: 1024kB  Peak Disk: 4096kB\n        Worker 1:  Pre-sorted Groups: 8  Sort Methods: quicksort, external merge  Average Disk: 2048kB  Peak Disk: 8192kB\nExecution Time: 16.000 ms"
+    let p_inc = analyze(par_inc)?
+    assert p_inc.nodes[1u64].details.sort_space_type == .Some("Disk")
+    assert p_inc.nodes[1u64].details.sort_space_kb == .Some(8192u64)
+    assert p_inc.nodes[1u64].details.sort_method == .Some("external merge")
+    assert p_inc.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
+}
+
+test "parse_text: multi-worker parallel Sort Disk peak KB and JSON parity" {
+    // 1. Leader Memory (larger KB than W0 Disk) + Worker 0 Disk 500kB + Worker 1 Disk 800kB + Worker 2 Disk 300kB
+    // Must upgrade Memory -> Disk, take max Disk KB (800kB), and match JSON parser exactly.
+    let txt_multi = "Gather Merge  (cost=100.0..500.0 rows=1000 width=16) (actual time=1.0..15.0 rows=1000 loops=1)\n  Workers Planned: 3\n  Workers Launched: 3\n  ->  Sort  (cost=10.0..200.0 rows=1000 width=16) (actual time=1.0..12.0 rows=1000 loops=4)\n        Sort Key: a\n        Sort Method: quicksort  Memory: 1000kB\n        Worker 0:  Sort Method: external merge  Disk: 500kB\n        Worker 1:  Sort Method: external merge  Disk: 800kB\n        Worker 2:  Sort Method: external merge  Disk: 300kB\nExecution Time: 16.000 ms"
+    let json_multi = r#"[{"Plan":{"Node Type":"Gather Merge","Workers Planned":3,"Workers Launched":3,"Actual Startup Time":1.0,"Actual Total Time":15.0,"Actual Rows":1000,"Actual Loops":1,"Startup Cost":100.0,"Total Cost":500.0,"Plan Rows":1000,"Plan Width":16,"Plans":[{"Node Type":"Sort","Parent Relationship":"Outer","Sort Key":["a"],"Sort Method":"quicksort","Sort Space Type":"Memory","Sort Space Used":1000,"Actual Startup Time":1.0,"Actual Total Time":12.0,"Actual Rows":1000,"Actual Loops":4,"Startup Cost":10.0,"Total Cost":200.0,"Plan Rows":1000,"Plan Width":16,"Workers":[{"Worker Number":0,"Sort Method":"external merge","Sort Space Type":"Disk","Sort Space Used":500},{"Worker Number":1,"Sort Method":"external merge","Sort Space Type":"Disk","Sort Space Used":800},{"Worker Number":2,"Sort Method":"external merge","Sort Space Type":"Disk","Sort Space Used":300}]}]},"Execution Time":16.0}]"#
+    let pt = analyze(txt_multi)?
+    let pj = analyze(json_multi)?
+    assert pt.nodes[1u64].details.sort_space_type == .Some("Disk")
+    assert pt.nodes[1u64].details.sort_space_kb == .Some(800u64)
+    assert pt.nodes[1u64].details.sort_method == .Some("external merge")
+    assert pt.nodes[1u64].details.sort_space_type == pj.nodes[1u64].details.sort_space_type
+    assert pt.nodes[1u64].details.sort_space_kb == pj.nodes[1u64].details.sort_space_kb
+    assert pt.nodes[1u64].details.sort_method == pj.nodes[1u64].details.sort_method
+    assert pt.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
+
+    // 2. Leader Disk 500kB + Worker 0 Disk 800kB -> takes max across leader and workers (800kB)
+    let txt_leader_disk = "Gather Merge  (cost=100.0..500.0 rows=1000 width=16) (actual time=1.0..15.0 rows=1000 loops=1)\n  Workers Planned: 1\n  Workers Launched: 1\n  ->  Sort  (cost=10.0..200.0 rows=1000 width=16) (actual time=1.0..12.0 rows=1000 loops=2)\n        Sort Key: a\n        Sort Method: external merge  Disk: 500kB\n        Worker 0:  Sort Method: external merge  Disk: 800kB\nExecution Time: 16.000 ms"
+    let pld = analyze(txt_leader_disk)?
+    assert pld.nodes[1u64].details.sort_space_type == .Some("Disk")
+    assert pld.nodes[1u64].details.sort_space_kb == .Some(800u64)
+    assert pld.nodes[1u64].details.sort_method == .Some("external merge")
+
+    // 3. Leader Memory 128kB + Worker 0 Memory 512kB -> exact JSON/text parity (keeps leader 128kB)
+    let txt_mem = "Gather Merge  (cost=100.0..500.0 rows=1000 width=16) (actual time=1.0..15.0 rows=1000 loops=1)\n  Workers Planned: 1\n  Workers Launched: 1\n  ->  Sort  (cost=10.0..200.0 rows=1000 width=16) (actual time=1.0..12.0 rows=1000 loops=2)\n        Sort Key: a\n        Sort Method: quicksort  Memory: 128kB\n        Worker 0:  Sort Method: quicksort  Memory: 512kB\nExecution Time: 16.000 ms"
+    let json_mem = r#"[{"Plan":{"Node Type":"Gather Merge","Workers Planned":1,"Workers Launched":1,"Actual Startup Time":1.0,"Actual Total Time":15.0,"Actual Rows":1000,"Actual Loops":1,"Plans":[{"Node Type":"Sort","Parent Relationship":"Outer","Sort Key":["a"],"Sort Method":"quicksort","Sort Space Type":"Memory","Sort Space Used":128,"Actual Startup Time":1.0,"Actual Total Time":12.0,"Actual Rows":1000,"Actual Loops":2,"Workers":[{"Worker Number":0,"Sort Method":"quicksort","Sort Space Type":"Memory","Sort Space Used":512}]}]},"Execution Time":16.0}]"#
+    let ptm = analyze(txt_mem)?
+    let pjm = analyze(json_mem)?
+    assert ptm.nodes[1u64].details.sort_space_type == pjm.nodes[1u64].details.sort_space_type
+    assert ptm.nodes[1u64].details.sort_space_kb == pjm.nodes[1u64].details.sort_space_kb
+    assert ptm.nodes[1u64].details.sort_method == pjm.nodes[1u64].details.sort_method
+}

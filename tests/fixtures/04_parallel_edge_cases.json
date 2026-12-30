@@ -1,0 +1,261 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Append",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.0,
+      "Total Cost": 100.0,
+      "Plan Rows": 1000.0,
+      "Plan Width": 32,
+      "Actual Startup Time": 0.01,
+      "Actual Total Time": 16.5,
+      "Actual Rows": 1000.0,
+      "Actual Loops": 1,
+      "Output": [
+        "id"
+      ],
+      "Plans": [
+        {
+          "Node Type": "Gather",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.0,
+          "Total Cost": 100.0,
+          "Plan Rows": 1000.0,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 3.1,
+          "Actual Rows": 500.0,
+          "Actual Loops": 1,
+          "Parent Relationship": "Member",
+          "Workers Planned": 4,
+          "Workers Launched": 0,
+          "Output": [
+            "id"
+          ],
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parallel Aware": true,
+              "Async Capable": false,
+              "Startup Cost": 0.0,
+              "Total Cost": 100.0,
+              "Plan Rows": 1000.0,
+              "Plan Width": 32,
+              "Actual Startup Time": 0.01,
+              "Actual Total Time": 3.0,
+              "Actual Rows": 500.0,
+              "Actual Loops": 1,
+              "Parent Relationship": "Outer",
+              "Relation Name": "events",
+              "Schema": "public",
+              "Alias": "events",
+              "Shared Hit Blocks": 100,
+              "Shared Read Blocks": 20,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0
+            }
+          ],
+          "Shared Hit Blocks": 100,
+          "Shared Read Blocks": 20,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        {
+          "Node Type": "Gather",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.0,
+          "Total Cost": 100.0,
+          "Plan Rows": 1000.0,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 12.0,
+          "Actual Rows": 400.0,
+          "Actual Loops": 1,
+          "Parent Relationship": "Member",
+          "Workers Planned": 2,
+          "Workers Launched": 2,
+          "Output": [
+            "id"
+          ],
+          "Plans": [
+            {
+              "Node Type": "Nested Loop",
+              "Parallel Aware": false,
+              "Async Capable": false,
+              "Startup Cost": 0.0,
+              "Total Cost": 100.0,
+              "Plan Rows": 1000.0,
+              "Plan Width": 32,
+              "Actual Startup Time": 0.01,
+              "Actual Total Time": 0.05,
+              "Actual Rows": 200.0,
+              "Actual Loops": 200,
+              "Parent Relationship": "Outer",
+              "Workers": [
+                {
+                  "Worker Number": 0,
+                  "Actual Startup Time": 0.01,
+                  "Actual Total Time": 0.05,
+                  "Actual Rows": 200.0,
+                  "Actual Loops": 100
+                },
+                {
+                  "Worker Number": 1,
+                  "Actual Startup Time": 0.01,
+                  "Actual Total Time": 0.05,
+                  "Actual Rows": 200.0,
+                  "Actual Loops": 100
+                }
+              ],
+              "Plans": [
+                {
+                  "Node Type": "Index Scan",
+                  "Parallel Aware": false,
+                  "Async Capable": false,
+                  "Startup Cost": 0.0,
+                  "Total Cost": 100.0,
+                  "Plan Rows": 1000.0,
+                  "Plan Width": 32,
+                  "Actual Startup Time": 0.01,
+                  "Actual Total Time": 0.02,
+                  "Actual Rows": 1.0,
+                  "Actual Loops": 200,
+                  "Parent Relationship": "Inner",
+                  "Relation Name": "users",
+                  "Schema": "public",
+                  "Alias": "u",
+                  "Index Name": "users_pkey",
+                  "Index Cond": "(id = o.user_id)",
+                  "Workers": [
+                    {
+                      "Worker Number": 0,
+                      "Actual Startup Time": 0.01,
+                      "Actual Total Time": 0.02,
+                      "Actual Rows": 1.0,
+                      "Actual Loops": 100
+                    },
+                    {
+                      "Worker Number": 1,
+                      "Actual Startup Time": 0.01,
+                      "Actual Total Time": 0.02,
+                      "Actual Rows": 1.0,
+                      "Actual Loops": 100
+                    }
+                  ],
+                  "Shared Hit Blocks": 200,
+                  "Shared Read Blocks": 20,
+                  "Shared Dirtied Blocks": 0,
+                  "Shared Written Blocks": 0,
+                  "Local Hit Blocks": 0,
+                  "Local Read Blocks": 0,
+                  "Local Dirtied Blocks": 0,
+                  "Local Written Blocks": 0,
+                  "Temp Read Blocks": 0,
+                  "Temp Written Blocks": 0
+                }
+              ],
+              "Shared Hit Blocks": 200,
+              "Shared Read Blocks": 20,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0
+            }
+          ],
+          "Shared Hit Blocks": 200,
+          "Shared Read Blocks": 20,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        {
+          "Node Type": "Gather",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.0,
+          "Total Cost": 100.0,
+          "Plan Rows": 1000.0,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 2.1,
+          "Actual Rows": 100.0,
+          "Actual Loops": 1,
+          "Parent Relationship": "Member",
+          "Single Copy": true,
+          "Workers Planned": 2,
+          "Workers Launched": 2,
+          "Output": [
+            "id"
+          ],
+          "Plans": [
+            {
+              "Node Type": "Seq Scan",
+              "Parallel Aware": true,
+              "Async Capable": false,
+              "Startup Cost": 0.0,
+              "Total Cost": 100.0,
+              "Plan Rows": 1000.0,
+              "Plan Width": 32,
+              "Actual Startup Time": 0.01,
+              "Actual Total Time": 2.0,
+              "Actual Rows": 100.0,
+              "Actual Loops": 1,
+              "Parent Relationship": "Outer",
+              "Relation Name": "events_single",
+              "Schema": "public",
+              "Alias": "events_single",
+              "Shared Hit Blocks": 50,
+              "Shared Read Blocks": 5,
+              "Shared Dirtied Blocks": 0,
+              "Shared Written Blocks": 0,
+              "Local Hit Blocks": 0,
+              "Local Read Blocks": 0,
+              "Local Dirtied Blocks": 0,
+              "Local Written Blocks": 0,
+              "Temp Read Blocks": 0,
+              "Temp Written Blocks": 0
+            }
+          ],
+          "Shared Hit Blocks": 50,
+          "Shared Read Blocks": 5,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        }
+      ],
+      "Shared Read Blocks": 45,
+      "Shared Hit Blocks": 350
+    },
+    "Planning Time": 0.4,
+    "Execution Time": 18.0
+  }
+]

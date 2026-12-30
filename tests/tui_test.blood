@@ -1,0 +1,1545 @@
+namespace pgclot_tui_test
+
+// Headless TUI tests: `tui.TestApp` (constructed explicitly, never `TestApp.new()`, which enables the
+// mouse) plus pure state-machine checks on `TuiAppState`.
+
+priv fn analyze(s: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(s, pgclot_core.AnalyzeOptions.default())?
+}
+
+priv fn fixture(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    analyze(std.sys.Fs.read_text("tests/fixtures/${name}")?)?
+}
+
+priv fn default_opts(mouse: bool) -> pgclot.adapters.tui.app.TuiLaunchOptions {
+    pgclot.adapters.tui.app.TuiLaunchOptions {
+        mouse,
+        redact_mode: pgclot_core.redact.RedactMode.None,
+        db_path: Option.None,
+        fp_filter: Option.None,
+        ascii: false,
+        no_color: false,
+    }
+}
+
+priv fn test_app(cols: u16, rows: u16, cfg: tui.RunConfig) -> tui.TestApp<pgclot.adapters.tui.text.UiMsg> {
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    let rt = tui.Runtime.new<pgclot.adapters.tui.text.UiMsg>(cols, rows, ui.tokens.Theme.Dark, caps, cfg)
+    tui.TestApp<pgclot.adapters.tui.text.UiMsg> { rt, now_ns: 0u64 }
+}
+
+priv fn ev(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+/// Presses a plain key.
+priv fn press(mut st: pgclot.adapters.tui.views.TuiAppState, code: u32) -> pgclot.adapters.tui.views.ViewEffect {
+    st.handle_key(ev(code, 0u8))
+}
+
+priv fn press_all(mut st: pgclot.adapters.tui.views.TuiAppState, codes: Vec<u32>) {
+    for c in codes {
+        let _ = press(mut st, c)
+    }
+}
+
+priv fn type_text(mut st: pgclot.adapters.tui.views.TuiAppState, text: str) {
+    for ch in text.chars() {
+        let c: u32 = ch
+        let _ = press(mut st, c)
+    }
+}
+
+/// Renders one frame at `cols x rows` through a headless runtime and returns the screen text.
+priv fn frame(mut st: pgclot.adapters.tui.views.TuiAppState, cols: u16, rows: u16) -> str {
+    st.set_viewport(cols.to_u64(), rows.to_u64())
+    let app = test_app(cols, rows, tui.RunConfig { mouse: false })
+    let _ = app.draw { mut v => st.render(mut v, cols, rows) }
+    app.text()
+}
+
+priv fn line_text(l: pgclot.adapters.tui.text.Line) -> str {
+    let out: str = ""
+    for s in l.segs {
+        out.push(s.text)
+    }
+    out
+}
+
+priv fn lines_text(lines: Vec<pgclot.adapters.tui.text.Line>) -> str {
+    let out: str = ""
+    for l in lines {
+        out.push(line_text(l))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn is_none(e: pgclot.adapters.tui.views.ViewEffect) -> bool {
+    e is .None
+}
+
+priv fn kind(e: pgclot.adapters.tui.views.ViewEffect) -> str {
+    match e {
+        .None => "none",
+        .Quit => "quit",
+        .CopyMarkdown { .. } => "copy",
+        .OpenWebPlan { .. } => "web_plan",
+        .OpenWebDiff { .. } => "web_diff",
+        .LoadHistoryList => "list",
+        .LoadHistoryPlan { .. } => "plan",
+        .LoadHistoryDiff { .. } => "diff",
+    }
+}
+
+priv fn pair_state(a: str, b: str) -> pgclot.adapters.tui.views.TuiAppState needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    let pa = fixture(a)?
+    let pb = fixture(b)?
+    let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
+    pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, move pb)
+}
+
+priv fn run_row(id: i64, fp: str, ts: i64, label: str, tags: Vec<str>) -> pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
+    pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
+        id,
+        query_fingerprint: fp.clone(),
+        fp_source: pgclot_core.model.FpSource.Sql,
+        tags: tags.clone(),
+        label: label.clone(),
+        pg_version: "16.2",
+        git_rev: "abc123",
+        source: "analyze",
+        input_format: "json",
+        created_at_ns: ts,
+        is_analyzed: true,
+        execution_ms: 12.5,
+        planning_ms: 0.3,
+        total_buffers: 100i64,
+        shared_read_blocks: 5i64,
+        temp_written_blocks: 2i64,
+        max_row_skew: 1.0,
+        node_count: 4i64,
+        critical_advice_count: 1i64,
+    }
+}
+
+priv fn runs() -> Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> {
+    let out: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+    let t1: Vec<str> = ["baseline"]
+    let t2: Vec<str> = []
+    out.push(run_row(1i64, "aaaaaaaa", 100i64, "orders before", t1))
+    out.push(run_row(2i64, "bbbbbbbb", 300i64, "users lookup", t2))
+    out.push(run_row(3i64, "aaaaaaaa", 200i64, "orders after index", t2))
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. config (#10414) and wire-level mouse reports
+// ---------------------------------------------------------------------------------------------
+
+test "mouse is off by default in RunConfig and HostOptions; opt-in turns it on" {
+    assert pgclot.adapters.tui.app.build_run_config(default_opts(false)).mouse == false
+    assert pgclot.adapters.tui.app.build_host_options(default_opts(false)).mouse == false
+    assert pgclot.adapters.tui.app.build_run_config(default_opts(true)).mouse == true
+    assert pgclot.adapters.tui.app.build_host_options(default_opts(true)).mouse == true
+    assert pgclot.adapters.tui.app.build_run_config(default_opts(false)).tick_ms == 0u64
+}
+
+test "TestApp wire output has no mouse-tracking modes with the default config" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let cfg = pgclot.adapters.tui.app.build_run_config(default_opts(false))
+        let app = test_app(80u16, 24u16, cfg)
+        let _ = app.draw { mut v => st.render(mut v, 80u16, 24u16) }
+        let wire = app.ansi_str()
+        assert wire.len() > 0u64
+        assert !wire.contains("\x1b[?1000h")
+        assert !wire.contains("\x1b[?1002h")
+        assert !wire.contains("\x1b[?1003h")
+        assert !wire.contains("\x1b[?1006h")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2./3. tree navigation (EN and RU)
+// ---------------------------------------------------------------------------------------------
+
+test "tree: j/k/g/G/h/l/Space on the simple plan" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let total = st.tree.visible_count()
+        assert total >= 3u64
+        assert st.tree.selected_idx == 0u64
+        let _ = press(mut st, 106u32)
+        assert st.tree.selected_idx == 1u64
+        let _ = press(mut st, 107u32)
+        assert st.tree.selected_idx == 0u64
+        let _ = press(mut st, 107u32)
+        assert st.tree.selected_idx == 0u64
+        let _ = press(mut st, 71u32)
+        assert st.tree.selected_idx == total - 1u64
+        let _ = press(mut st, 103u32)
+        assert st.tree.selected_idx == 0u64
+        // collapse root, then expand again
+        let _ = press(mut st, 104u32)
+        assert st.tree.visible_count() == 1u64
+        let _ = press(mut st, 108u32)
+        assert st.tree.visible_count() == total
+        let _ = press(mut st, 32u32)
+        assert st.tree.visible_count() == 1u64
+        let _ = press(mut st, 32u32)
+        assert st.tree.visible_count() == total
+        let f = frame(mut st, 100u16, 30u16)
+        assert f.contains("[1] Tree")
+        assert f.contains("Limit")
+    }
+}
+
+test "tree: J/K scroll the inspector and moving resets it" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        // small body so the inspector overflows
+        let _ = frame(mut st, 100u16, 12u16)
+        assert st.tree.inspector_max > 0u64
+        let _ = press(mut st, 74u32)
+        let _ = press(mut st, 74u32)
+        assert st.tree.inspector_scroll == 2u64
+        let _ = press(mut st, 75u32)
+        assert st.tree.inspector_scroll == 1u64
+        let _ = press(mut st, terminal.KEY_PAGE_DOWN)
+        assert st.tree.inspector_scroll == 2u64
+        let _ = press(mut st, terminal.KEY_PAGE_UP)
+        assert st.tree.inspector_scroll == 1u64
+        let _ = press(mut st, 106u32)
+        assert st.tree.inspector_scroll == 0u64
+        // clamps at both ends
+        let k = 0u64
+        while k < 200u64 {
+            let _ = press(mut st, 74u32)
+            k += 1u64
+        }
+        let _ = frame(mut st, 100u16, 12u16)
+        assert st.tree.inspector_scroll <= st.tree.inspector_max
+    }
+}
+
+test "tree: 250-node partition plan navigates, collapses and scrolls the list" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("07_partitions_250_nodes.json")?)
+        let total = st.tree.visible_count()
+        assert total > 100u64
+        let _ = frame(mut st, 80u16, 24u16)
+        let _ = press(mut st, 71u32)
+        let _ = frame(mut st, 80u16, 24u16)
+        assert st.tree.selected_idx == total - 1u64
+        assert st.tree.scroll_offset > 0u64
+        let _ = press(mut st, 103u32)
+        let _ = frame(mut st, 80u16, 24u16)
+        assert st.tree.scroll_offset == 0u64
+        let _ = press(mut st, 104u32)
+        assert st.tree.visible_count() < total
+    }
+}
+
+test "tree: Russian layout keys behave like their EN twins" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let total = st.tree.visible_count()
+        let _ = press(mut st, 1086u32) // о -> j
+        assert st.tree.selected_idx == 1u64
+        let _ = press(mut st, 1083u32) // л -> k
+        assert st.tree.selected_idx == 0u64
+        let _ = press(mut st, 1055u32) // П -> G
+        assert st.tree.selected_idx == total - 1u64
+        let _ = press(mut st, 1087u32) // п -> g
+        assert st.tree.selected_idx == 0u64
+        let _ = press(mut st, 1088u32) // р -> h
+        assert st.tree.visible_count() == 1u64
+        let _ = press(mut st, 1076u32) // д -> l
+        assert st.tree.visible_count() == total
+        let m0 = st.tree.metric
+        let _ = press(mut st, 1100u32) // ь -> m
+        assert st.tree.metric != m0
+        let _ = press(mut st, 46u32) // . -> /
+        assert st.filter_active
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        assert !st.filter_active
+        let e = press(mut st, 1081u32) // й -> q
+        assert e is .Quit
+    }
+}
+
+test "tree: metric cycles Time -> Buffers -> Rows -> Cost; estimate plans start on Cost" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        assert st.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Time
+        let _ = press(mut st, 109u32)
+        assert st.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Buffers
+        let _ = press(mut st, 109u32)
+        assert st.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Rows
+        let _ = press(mut st, 109u32)
+        assert st.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Cost
+        let _ = press(mut st, 109u32)
+        assert st.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Time
+        let est = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("02_estimate_only.json")?)
+        assert est.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Cost
+        let f = frame(mut est, 100u16, 30u16)
+        assert f.contains("ESTIMATE ONLY")
+        let k = 0u64
+        while k < 4u64 {
+            let _ = press(mut est, 109u32)
+            let g = frame(mut est, 100u16, 30u16)
+            assert !g.contains("NaN")
+            k += 1u64
+        }
+        let _ = press(mut est, 51u32)
+        let _ = press(mut est, 109u32)
+        let a = frame(mut est, 100u16, 30u16)
+        assert a.contains("Top-10")
+        assert !a.contains("NaN")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. screens and cross-screen jumps
+// ---------------------------------------------------------------------------------------------
+
+test "all four screens render their captions" {
+    provide { std.sys.Host } {
+        let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
+        assert st.screen == pgclot.adapters.tui.views.Screen.Diff
+        let d = frame(mut st, 120u16, 30u16)
+        assert d.contains("Verdict")
+        assert d.contains("A:")
+        let _ = press(mut st, 49u32)
+        let t = frame(mut st, 120u16, 30u16)
+        assert t.contains("Exec")
+        let _ = press(mut st, 51u32)
+        let a = frame(mut st, 120u16, 30u16)
+        assert a.contains("Advices (")
+        assert a.contains("Top-10 Bottlenecks")
+        let e = press(mut st, 52u32)
+        assert e is .LoadHistoryList
+        st.apply_history(runs())
+        let h = frame(mut st, 120u16, 30u16)
+        assert h.contains("History (3/3 runs)")
+        assert h.contains("fp:aaaaaaaa")
+    }
+}
+
+test "advice: Enter on a node advice focuses that node in the tree, expanding ancestors" {
+    provide { std.sys.Host } {
+        let plan = fixture("08_disk_spill_and_lossy.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan.clone())
+        // collapse the whole tree first
+        let _ = press(mut st, 104u32)
+        assert st.tree.visible_count() == 1u64
+        let _ = press(mut st, 51u32)
+        let _ = frame(mut st, 120u16, 40u16)
+        // find the first advice that points at a node
+        let target: Option<u32> = Option.None
+        let idx = 0u64
+        let i = 0u64
+        while i < st.advice.advices.len() {
+            if st.advice.advices[i].node_id.is_some() {
+                target = st.advice.advices[i].node_id
+                idx = i
+            }
+            i += 1u64
+        }
+        assert target.is_some()
+        let k = 0u64
+        while k < idx {
+            let _ = press(mut st, 106u32)
+            k += 1u64
+        }
+        let e = press(mut st, terminal.KEY_ENTER)
+        assert is_none(e)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Tree
+        assert st.tree.selected_node_id() == target
+        assert st.tree.visible_count() > 1u64
+        let f = frame(mut st, 120u16, 40u16)
+        assert f.contains("#${target.unwrap_or(0u32)}")
+    }
+}
+
+test "advice: Enter on a plan-level advice stays on the screen with a status" {
+    provide { std.sys.Host } {
+        let plan = fixture("09_pg17_pg18_features.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan)
+        let _ = press(mut st, 51u32)
+        let found = false
+        let i = 0u64
+        while i < st.advice.advices.len() {
+            if !found && st.advice.advices[i].node_id.is_none() {
+                found = true
+                st.advice.selected_index = i
+            }
+            i += 1u64
+        }
+        assert found
+        let e = press(mut st, terminal.KEY_ENTER)
+        assert is_none(e)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Advice
+        assert st.status_message == "Plan-level advice (no specific node)."
+        let f = frame(mut st, 100u16, 30u16)
+        assert f.contains("Plan-level advice")
+    }
+}
+
+test "advice: top-10 of the 250-node plan, m re-sorts, scrolling works at 80x24" {
+    provide { std.sys.Host } {
+        let plan = fixture("07_partitions_250_nodes.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan.clone())
+        let _ = press(mut st, 51u32)
+        assert st.advice.top_nodes.len() == 10u64
+        for r in st.advice.top_nodes {
+            assert r.exclusive_ms >= 0.0
+        }
+        for n in plan.nodes {
+            if n.rows.loops == 0u64 {
+                for r in st.advice.top_nodes {
+                    assert r.node_id != n.id
+                }
+            }
+        }
+        let first_time = st.advice.top_nodes[0u64].node_id
+        let _ = press(mut st, 109u32)
+        assert st.advice.sort_by == pgclot.adapters.tui.view_advice.AdviceSort.Buffers
+        assert st.advice.top_nodes.len() == 10u64
+        let _ = press(mut st, 109u32)
+        assert st.advice.sort_by == pgclot.adapters.tui.view_advice.AdviceSort.Time
+        assert st.advice.top_nodes[0u64].node_id == first_time
+        let _ = press(mut st, 71u32)
+        let f = frame(mut st, 80u16, 24u16)
+        assert st.advice.selected_index == st.advice.total_items() - 1u64
+        assert f.contains("Top-10")
+        assert st.advice.scroll_offset > 0u64 || st.advice.total_items() < 20u64
+        let _ = press(mut st, 103u32)
+        let _ = frame(mut st, 80u16, 24u16)
+        assert st.advice.scroll_offset == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// history
+// ---------------------------------------------------------------------------------------------
+
+test "history: grouping, fuzzy filter, a/j/b/d produces LoadHistoryDiff" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_history(runs())
+        assert st.screen == pgclot.adapters.tui.views.Screen.History
+        // groups by fingerprint, freshest group first: bbbbbbbb (ts 300), then aaaaaaaa (#3, #1)
+        assert st.history.filtered_indices.len() == 3u64
+        assert st.history.all_runs[st.history.filtered_indices[0u64]].id == 2i64
+        assert st.history.all_runs[st.history.filtered_indices[1u64]].id == 3i64
+        assert st.history.all_runs[st.history.filtered_indices[2u64]].id == 1i64
+        let f = frame(mut st, 100u16, 24u16)
+        assert f.contains("fp:bbbbbbbb")
+        assert f.contains("fp:aaaaaaaa")
+        // mark A on the first row, move, mark B, diff
+        let _ = press(mut st, 97u32)
+        assert st.history.marked_a_run_id == Option.Some(2i64)
+        let _ = press(mut st, 97u32)
+        assert st.history.marked_a_run_id.is_none()
+        let _ = press(mut st, 97u32)
+        let _ = press(mut st, 106u32)
+        let _ = press(mut st, 98u32)
+        assert st.history.marked_b_run_id == Option.Some(3i64)
+        let g = frame(mut st, 100u16, 24u16)
+        assert g.contains("[A]")
+        assert g.contains("[B]")
+        let e = press(mut st, 100u32)
+        assert kind(e) == "diff"
+        if e is .LoadHistoryDiff { id_a, id_b } {
+            assert id_a == 2i64
+            assert id_b == 3i64
+        }
+        // fuzzy filter
+        let _ = press(mut st, 47u32)
+        assert st.filter_active
+        type_text(mut st, "idx")
+        assert st.history.filtered_indices.len() == 1u64
+        assert st.history.all_runs[st.history.filtered_indices[0u64]].id == 3i64
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert !st.filter_active
+        assert st.history.filter_query == "idx"
+        // Esc clears the kept filter
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        assert st.history.filter_query == ""
+        assert st.history.filtered_indices.len() == 3u64
+        // Enter opens the selected run
+        let o = press(mut st, terminal.KEY_ENTER)
+        assert kind(o) == "plan"
+    }
+}
+
+test "history: d without both marks only shows a hint; empty history is safe" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_history(runs())
+        let e = press(mut st, 100u32)
+        assert is_none(e)
+        assert st.status_message == "Mark both [a] and [b] first, then press [d]"
+        let empty: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+        let es = pgclot.adapters.tui.views.TuiAppState.from_history(empty)
+        let codes: Vec<u32> = [106u32, 107u32, 97u32, 98u32, 100u32, terminal.KEY_ENTER, 71u32, 103u32, 47u32, terminal.KEY_ESCAPE]
+        press_all(mut es, codes)
+        let f = frame(mut es, 100u16, 24u16)
+        assert f.contains("History is empty")
+        assert es.screen == pgclot.adapters.tui.views.Screen.History
+    }
+}
+
+test "history: scrolling keeps the selection on screen at 80x24 with group headers" {
+    provide { std.sys.Host } {
+        let many: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+        let i = 0i64
+        while i < 60i64 {
+            let tags: Vec<str> = []
+            many.push(run_row(i + 1i64, "fp${i % 7i64}", i * 10i64, "run ${i}", tags))
+            i += 1i64
+        }
+        let st = pgclot.adapters.tui.views.TuiAppState.from_history(many)
+        let _ = frame(mut st, 80u16, 24u16)
+        let k = 0u64
+        while k < 59u64 {
+            let _ = press(mut st, 106u32)
+            let f = frame(mut st, 80u16, 24u16)
+            assert f.contains("\n") 
+            k += 1u64
+        }
+        let f = frame(mut st, 80u16, 24u16)
+        let sel_id = st.history.selected_run_id()
+        assert sel_id.is_some()
+        assert f.contains("#${sel_id.unwrap_or(0i64)}")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. filter and help
+// ---------------------------------------------------------------------------------------------
+
+test "tree filter: live, case-insensitive, keeps ancestors and does not mutate collapsed" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let total = st.tree.visible_count()
+        let _ = press(mut st, 104u32) // collapse root
+        assert st.tree.visible_count() == 1u64
+        let collapsed_before = st.tree.collapsed.len()
+        let _ = press(mut st, 47u32)
+        type_text(mut st, "ORDERS")
+        assert st.tree.visible_count() >= 2u64
+        assert st.tree.collapsed.len() == collapsed_before
+        let f = frame(mut st, 100u16, 30u16)
+        assert f.contains("Filter: /ORDERS")
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert !st.filter_active
+        assert st.tree.filter_query == "ORDERS"
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        assert st.tree.filter_query == ""
+        assert st.tree.visible_count() == 1u64
+        let _ = press(mut st, 108u32)
+        assert st.tree.visible_count() == total
+    }
+}
+
+test "tree filter: zero matches is safe; Cyrillic and dot are plain text while typing" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let _ = press(mut st, 47u32)
+        type_text(mut st, "zzz")
+        assert st.tree.visible_count() == 0u64
+        let f = frame(mut st, 80u16, 24u16)
+        assert f.contains("No nodes match filter '/zzz'.")
+        let codes: Vec<u32> = [106u32, 107u32, 71u32, 103u32, 104u32, 108u32, 32u32, terminal.KEY_ENTER]
+        // while typing, `j` etc. are text and Enter confirms
+        let _ = press(mut st, terminal.KEY_BACKSPACE)
+        let _ = press(mut st, terminal.KEY_BACKSPACE)
+        let _ = press(mut st, terminal.KEY_BACKSPACE)
+        assert st.tree.filter_query == ""
+        let _ = press(mut st, 1086u32) // о
+        let _ = press(mut st, 1081u32) // й
+        let _ = press(mut st, 46u32)   // .
+        let _ = press(mut st, 113u32)  // q (must not quit)
+        assert st.tree.filter_query == "ой.q"
+        assert st.filter_active
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert st.tree.visible_count() == 0u64
+        let _ = frame(mut st, 40u16, 12u16)
+        press_all(mut st, codes)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Tree
+    }
+}
+
+test "help: ? opens, q closes without quitting, Ctrl-C always quits" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let _ = press(mut st, 63u32)
+        assert st.help_open
+        let f = frame(mut st, 100u16, 30u16)
+        assert f.contains("keyboard help")
+        assert f.contains("J / PgDn")
+        let e = press(mut st, 113u32)
+        assert is_none(e)
+        assert !st.help_open
+        let _ = press(mut st, 63u32)
+        let c = st.handle_key(ev(99u32, terminal.MOD_CTRL))
+        assert c is .Quit
+        // Ctrl-C while filtering also quits
+        let st2 = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let _ = press(mut st2, 47u32)
+        let c2 = st2.handle_key(ev(1089u32, terminal.MOD_CTRL))
+        assert c2 is .Quit
+        // key release does nothing
+        let st3 = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let r = st3.handle_key(terminal.Event.Key { code: 106u32, mods: 0u8, kind: terminal.KEY_RELEASE })
+        assert is_none(r)
+        assert st3.tree.selected_idx == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. resize
+// ---------------------------------------------------------------------------------------------
+
+test "every screen renders without panics at 80x24, 40x12 and 160x50 (including parallel workers)" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = ["01_simple_seq_vs_idx.json", "03_parallel_gather.json", "02_estimate_only.json", "08_disk_spill_and_lossy.json"]
+        for name in names {
+            let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture(name)?)
+            let sizes: Vec<(u16, u16)> = [(80u16, 24u16), (40u16, 12u16), (160u16, 50u16), (20u16, 6u16)]
+            for sz in sizes {
+                let keys: Vec<u32> = [49u32, 106u32, 106u32, 74u32, 50u32, 51u32, 106u32, 52u32, 63u32, 113u32, 49u32]
+                for k in keys {
+                    let _ = press(mut st, k)
+                    let f = frame(mut st, sz.0, sz.1)
+                    assert f.len() > 0u64
+                    assert !f.contains("NaN")
+                }
+            }
+        }
+        let ds = pair_state("11_diff_pairs/03_join_reordered_a.json", "11_diff_pairs/03_join_reordered_b.json")?
+        let sizes2: Vec<(u16, u16)> = [(80u16, 24u16), (40u16, 12u16), (160u16, 50u16)]
+        for sz in sizes2 {
+            let _ = frame(mut ds, sz.0, sz.1)
+        }
+    }
+}
+
+test "inspector shows parallel worker tables" {
+    provide { std.sys.Host } {
+        let plan = fixture("03_parallel_gather.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan.clone())
+        let found = false
+        let i = 0u64
+        while i < plan.nodes.len() {
+            if !found && plan.nodes[i].parallel.workers.len() > 0u64 {
+                found = true
+                let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[i], 0u64)
+                let text = lines_text(lines)
+                assert text.contains("Parallel")
+                assert text.contains("Planned/Launched")
+                assert text.contains("W#")
+            }
+            i += 1u64
+        }
+        assert found
+        let _ = frame(mut st, 120u16, 40u16)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 7. boundary states
+// ---------------------------------------------------------------------------------------------
+
+test "history entry point: no plan or diff, every screen and c/w are safe" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_history(runs())
+        let keys: Vec<u32> = [49u32, 106u32, 107u32, 74u32, 104u32, 47u32, terminal.KEY_ESCAPE, 50u32, 102u32, 51u32, terminal.KEY_ENTER, 109u32]
+        press_all(mut st, keys)
+        let f = frame(mut st, 80u16, 24u16)
+        assert f.contains("No plan loaded")
+        let _ = press(mut st, 49u32)
+        let f1 = frame(mut st, 80u16, 24u16)
+        assert f1.contains("No plan loaded. Press 4 (History) and Enter to open a run.")
+        let ce = press(mut st, 99u32)
+        assert is_none(ce)
+        assert st.status_message.len() > 0u64
+        let we = press(mut st, 119u32)
+        assert is_none(we)
+        let _ = press(mut st, 50u32)
+        let f2 = frame(mut st, 80u16, 24u16)
+        assert f2.contains("No diff loaded. Press 4 (History), mark [a] and [b], then press [d].")
+        assert is_none(press(mut st, 99u32))
+        assert is_none(press(mut st, 119u32))
+        let _ = press(mut st, 52u32)
+        assert is_none(press(mut st, 99u32))
+        assert is_none(press(mut st, 119u32))
+    }
+}
+
+test "estimate diff: banner, n/a percentages, f keeps operator/join changes, zero rows is safe" {
+    provide { std.sys.Host } {
+        // estimate-only plans: cost only, zero baseline
+        let a = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":0.0}}]")?
+        let b = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Index Name\":\"t_idx\",\"Plan Rows\":1,\"Total Cost\":5.0}}]")?
+        let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        let f = frame(mut st, 120u16, 30u16)
+        assert f.contains("ESTIMATE DIFF")
+        assert !f.contains("NaN")
+        assert !f.contains("inf")
+        let _ = press(mut st, 102u32)
+        assert st.diff.filter_changed_only
+        let g = frame(mut st, 120u16, 30u16)
+        assert g.contains("Changed & Regressions only")
+        // identical plans: filtered list is empty
+        let p = fixture("01_simple_seq_vs_idx.json")?
+        let same = pgclot_core.diff.diff_plans(p, "A", p, "B", pgclot_core.model.DiffOptions.default())
+        let st2 = pgclot.adapters.tui.views.TuiAppState.from_diff(move same, p.clone(), move p)
+        let _ = press(mut st2, 102u32)
+        assert st2.diff.row_count() == 0u64
+        let h = frame(mut st2, 100u16, 24u16)
+        assert h.contains("No changed or regressed nodes.")
+        let codes: Vec<u32> = [106u32, 107u32, 71u32, 103u32, 102u32, 102u32]
+        press_all(mut st2, codes)
+        let _ = frame(mut st2, 40u16, 12u16)
+    }
+}
+
+test "the f predicate matches the HTML viewer rule" {
+    provide { std.sys.Host } {
+        let st = pair_state("11_diff_pairs/03_join_reordered_a.json", "11_diff_pairs/03_join_reordered_b.json")?
+        let all = st.diff.row_count()
+        let _ = press(mut st, 102u32)
+        let only = st.diff.row_count()
+        assert only <= all
+        if st.diff.diff is .Some(d) {
+            let n = 0u64
+            for nd in d.node_diffs {
+                if nd.status != pgclot_core.model.NodeDiffStatus.Unchanged
+                    || nd.match_kind == pgclot_core.model.MatchKind.OperatorChanged
+                    || nd.match_kind == pgclot_core.model.MatchKind.JoinReordered {
+                    n += 1u64
+                }
+            }
+            assert n == only
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 8. effects by active screen
+// ---------------------------------------------------------------------------------------------
+
+test "c and w act on the active screen" {
+    provide { std.sys.Host } {
+        let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
+        // Diff screen
+        let c = press(mut st, 99u32)
+        assert kind(c) == "copy"
+        if c is .CopyMarkdown { markdown } {
+            assert markdown.len() > 0u64
+            assert !markdown.contains("\x1b[")
+            assert markdown.contains("Verdict") || markdown.contains("verdict") || markdown.contains("regress") || markdown.contains("improve")
+        }
+        let w = press(mut st, 119u32)
+        assert kind(w) == "web_diff"
+        // Tree screen
+        let _ = press(mut st, 49u32)
+        let c2 = press(mut st, 99u32)
+        assert kind(c2) == "copy"
+        if c2 is .CopyMarkdown { markdown } {
+            assert !markdown.contains("\x1b[")
+        }
+        let w2 = press(mut st, 119u32)
+        assert kind(w2) == "web_plan"
+        // Advice screen uses the plan too
+        let _ = press(mut st, 51u32)
+        assert kind(press(mut st, 99u32)) == "copy"
+        assert kind(press(mut st, 119u32)) == "web_plan"
+        // History: no-op with a hint
+        let _ = press(mut st, 52u32)
+        st.apply_history(runs())
+        assert is_none(press(mut st, 99u32))
+        assert st.status_message.len() > 0u64
+        assert is_none(press(mut st, 119u32))
+    }
+}
+
+test "History -> open run and diff results update the screens" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_history(runs())
+        st.apply_plan(fixture("01_simple_seq_vs_idx.json")?)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Tree
+        assert st.tree.has_plan()
+        assert st.advice.is_loaded
+        let pa = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
+        let pb = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
+        let rd = pgclot_core.diff_analyses_with_plans(pa, pb, pgclot_core.DiffRequest {
+            ref_a: "#1",
+            ref_b: "#2",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: pgclot_core.redact.RedactMode.None,
+        })
+        st.apply_diff(move rd)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Diff
+        assert st.diff.has_diff()
+        let f = frame(mut st, 120u16, 30u16)
+        assert f.contains("A: #1")
+        assert f.contains("B: #2")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// review regressions
+// ---------------------------------------------------------------------------------------------
+
+test "non-action events (key release, focus) keep status messages" {
+    provide { std.sys.Host } {
+        let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
+        let _ = press(mut st, 47u32)
+        assert st.status_message == "Filter is available on Tree (1) and History (4)."
+        let r = st.handle_key(terminal.Event.Key { code: 47u32, mods: 0u8, kind: terminal.KEY_RELEASE })
+        assert is_none(r)
+        let f = st.handle_key(terminal.Event.Focus { gained: false })
+        assert is_none(f)
+        assert st.status_message == "Filter is available on Tree (1) and History (4)."
+        let h = pgclot.adapters.tui.views.TuiAppState.from_history(runs())
+        let _ = press(mut h, 100u32)
+        let _ = h.handle_key(terminal.Event.Focus { gained: true })
+        assert h.status_message == pgclot.adapters.tui.view_history.MARK_HINT
+        assert h.history.hint == ""
+    }
+}
+
+test "inspector spill counts written temp blocks only" {
+    provide { std.sys.Host } {
+        let plan = fixture("08_disk_spill_and_lossy.json")?
+        let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[0u64], 0u64)
+        let text = lines_text(lines)
+        let expect = pgclot.adapters.tui.text.fmt_bytes(plan.nodes[0u64].buffers_exclusive.temp_spill_bytes())
+        assert text.contains("Spill")
+        assert text.contains(expect)
+    }
+}
+
+test "newlines in identifiers never split a row" {
+    provide { std.sys.Host } {
+        let l = pgclot.adapters.tui.text.Line.new()
+        l.add("foo\nbar", pgclot.adapters.tui.text.C_DEF)
+        l.add_bold("x\ty", pgclot.adapters.tui.text.C_DEF)
+        assert !line_text(l).contains("\n")
+    }
+}
+
+test "estimate diff shows cost deltas, not 0.00 ms" {
+    provide { std.sys.Host } {
+        let a = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1500.0}}]")?
+        let b = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Index Name\":\"t_idx\",\"Plan Rows\":1,\"Total Cost\":8.5}}]")?
+        let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        let f = frame(mut st, 140u16, 30u16)
+        assert f.contains("Δ cost -1491.50")
+        assert !f.contains("0.00 ms")
+        let _ = press(mut st, 51u32)
+        let g = frame(mut st, 120u16, 30u16)
+        assert g.contains("Cost") && g.contains("Skew") && !g.contains("Excl ms")
+    }
+}
+
+test "pasted text goes into the active filter" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let _ = press(mut st, 47u32)
+        st.filter_paste("ord\ners")
+        assert st.tree.filter_query == "orders"
+    }
+}
+
+test "tree box-drawing guides and collapsed subtree count" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("06_cte_initplan_subplan.json")?)
+        let f1 = frame(mut st, 120u16, 30u16)
+        assert f1.contains("├─") || f1.contains("└─")
+        assert f1.contains("▎")
+        // Collapse root node #0
+        let _ = press(mut st, 104u32)
+        let f2 = frame(mut st, 120u16, 30u16)
+        assert f2.contains("▶ (+")
+    }
+}
+
+test "deep 60-level plan clamps visual depth safely at 80x24" {
+    provide { std.sys.Host } {
+        let deep: str = "[{\"Plan\":{\"Node Type\":\"Subquery Scan\",\"Alias\":\"r\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Plans\":["
+        let i = 1u64
+        while i < 60u64 {
+            deep.push("{\"Node Type\":\"Subquery Scan\",\"Alias\":\"s\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Plans\":[")
+            i += 1u64
+        }
+        deep.push("{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"leaf\",\"Alias\":\"leaf\",\"Plan Rows\":1,\"Total Cost\":1.0}")
+        let j = 1u64
+        while j < 60u64 {
+            deep.push("]}")
+            j += 1u64
+        }
+        deep.push("]}}]")
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(analyze(deep)?)
+        let _ = press(mut st, 71u32) // G -> bottom
+        let f = frame(mut st, 80u16, 24u16)
+        assert f.contains("»+")
+    }
+}
+
+test "inspector word-wraps long Filter expression at 80x24" {
+    provide { std.sys.Host } {
+        let long_expr = "((status = 'pending'::text) AND (region = 'eu-central-1'::text) AND (tier = 'enterprise'::text) AND (created_at >= '2026-01-01'::date) AND (payload_hash IS NOT NULL) AND (retry_count < 5))"
+        let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"events\",\"Alias\":\"events\",\"Plan Rows\":10,\"Total Cost\":50.0,\"Filter\":\"${long_expr}\"}}]"
+        let p = analyze(raw)?
+        let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(p, p.nodes[0], 31u64)
+        let found_wrap = false
+        for ln in lines {
+            if line_text(ln).contains("retry_count") { found_wrap = true }
+            assert ln.width() <= 31u64
+        }
+        assert found_wrap
+    }
+}
+
+test "tree inline active metric cycles with m" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let f1 = frame(mut st, 120u16, 30u16)
+        assert f1.contains("[metric: time]")
+        let _ = press(mut st, 109u32) // m
+        let f2 = frame(mut st, 120u16, 30u16)
+        assert f2.contains("[metric: buffers]") && f2.contains("buf")
+        let _ = press(mut st, 109u32) // m
+        let f3 = frame(mut st, 120u16, 30u16)
+        assert f3.contains("[metric: rows]") && f3.contains("rows")
+        let _ = press(mut st, 109u32) // m
+        let f4 = frame(mut st, 120u16, 30u16)
+        assert f4.contains("[metric: cost]") && f4.contains("cost")
+    }
+}
+
+test "help_lines fits 80x24 body without clipping" {
+    let hl = pgclot.adapters.tui.views.help_lines()
+    assert hl.len() <= 20u64
+    let joined = lines_text(hl)
+    assert joined.contains("keyboard help")
+    assert joined.contains("J / PgDn")
+    assert joined.contains("Home")
+    assert joined.contains("О=J Л=K")
+    assert joined.contains("Russian Layout")
+}
+
+test "diff Enter jumps to B node or inspects Removed node from retained plan_a" {
+    provide { std.sys.Host } {
+        let a = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":20.0,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":10.0}]}}]")?
+        let b = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":10.0}}]")?
+        let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        assert st.plan_a.is_some()
+        let saw_b_jump = false
+        let saw_removed_inspect = false
+        let i = 0u64
+        while i < st.diff.row_count() {
+            let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenDiff)
+            st.diff.selected_idx = i
+            let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.Select)
+            if st.screen == pgclot.adapters.tui.views.Screen.Tree {
+                if st.status_message.contains("Removed in B") {
+                    saw_removed_inspect = true
+                    // Inspecting Plan A focused on the removed Seq Scan node
+                    let f = frame(mut st, 100u16, 24u16)
+                    assert f.contains("Seq Scan")
+                } else {
+                    saw_b_jump = true
+                }
+            }
+            i += 1u64
+        }
+        assert saw_b_jump
+        assert saw_removed_inspect
+    }
+}
+
+test "diff Enter refuses stale tree after apply_plan" {
+    provide { std.sys.Host } {
+        let a = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":20.0}}]")?
+        let b = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":10.0}}]")?
+        let c = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"other\",\"Alias\":\"other\",\"Plan Rows\":1,\"Total Cost\":5.0}}]")?
+        let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        assert st.diff_tree_synced
+        st.apply_plan(move c)
+        assert !st.diff_tree_synced
+        let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenDiff)
+        let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.Select)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Diff
+        assert st.status_message.contains("another run")
+        // Empty Diff screen must not show the stale-tree message
+        let empty_st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let _ = empty_st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenDiff)
+        let _ = empty_st.handle_action(pgclot.adapters.tui.keys.TuiAction.Select)
+        assert empty_st.screen == pgclot.adapters.tui.views.Screen.Diff
+        assert empty_st.status_message == ""
+    }
+}
+
+test "advice bottleneck Share bar follows active sort metric" {
+    provide { std.sys.Host } {
+        let raw = "[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Actual Startup Time\":0.0,\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Plan Rows\":1,\"Total Cost\":100.0,\"Shared Hit Blocks\":1,\"Shared Read Blocks\":0,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"fast_buf\",\"Alias\":\"fast_buf\",\"Actual Startup Time\":0.0,\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Plan Rows\":1,\"Total Cost\":50.0,\"Shared Hit Blocks\":9000,\"Shared Read Blocks\":0},{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"slow_nobuf\",\"Alias\":\"slow_nobuf\",\"Actual Startup Time\":0.0,\"Actual Total Time\":99.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Plan Rows\":1,\"Total Cost\":50.0,\"Shared Hit Blocks\":10,\"Shared Read Blocks\":0}]}}]"
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(analyze(raw)?)
+        let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenAdvice)
+        let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.CycleMetric) // sort by exclusive buffers
+        let g = frame(mut st, 120u16, 30u16)
+        assert g.contains("fast_buf") && g.contains("█████")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audit Wave 1 regressions: Unicode width, sanitize, tiny terminals, filter collapse, workers,
+// palettes, Advice/History scrolling, Diff colors/deltas, number formatting & Inspector parity
+// ---------------------------------------------------------------------------------------------
+
+test "Unicode display width, grapheme clipping/wrapping, and CSI/OSC/BiDi sanitization" {
+    // CSI, OSC, and BiDi override stripping via terminal.push_sanitized
+    let csi = pgclot.adapters.tui.text.sanitize("\x1b[31mred\x1b[0m")
+    assert csi == "red"
+    let osc = pgclot.adapters.tui.text.sanitize("\x1b]0;pwned\x07safe")
+    assert osc == "safe"
+    let bidi = pgclot.adapters.tui.text.sanitize("abc\u{202e}def")
+    assert !bidi.contains("\u{202e}")
+    assert bidi.contains("abc") && bidi.contains("def")
+    // CJK (width 2), emoji (width 2), combining diacritic (width 0)
+    assert pgclot.adapters.tui.text.display_width("中文") == 4u64
+    assert pgclot.adapters.tui.text.display_width("🚀") == 2u64
+    assert pgclot.adapters.tui.text.display_width("e\u{0301}") == 1u64
+    assert pgclot.adapters.tui.text.clip("中文abc", 3u64) == "中"
+    assert pgclot.adapters.tui.text.clip("中文abc", 4u64) == "中文"
+    assert pgclot.adapters.tui.text.display_width(pgclot.adapters.tui.text.pad_end("中文", 6u64)) == 6u64
+    assert pgclot.adapters.tui.text.display_width(pgclot.adapters.tui.text.pad_end("🚀", 5u64)) == 5u64
+    // wrap_text respects display width and handles wide graphemes without infinite loops
+    let wrapped = pgclot.adapters.tui.text.wrap_text("中文测试 hello world", 6u64)
+    assert wrapped.len() >= 3u64
+    for w in wrapped {
+        assert pgclot.adapters.tui.text.display_width(w) <= 6u64
+    }
+    let w1 = pgclot.adapters.tui.text.wrap_text("中文", 1u64)
+    assert w1.len() == 2u64
+    // Line.fit aligns split-pane rows identically with CJK/emoji content
+    let l1 = pgclot.adapters.tui.text.Line.plain("中文🚀test")
+    assert l1.fit(12u64).width() == 12u64
+}
+
+test "tiny terminals (0x0..20x5) never panic, overflow rows, or show inverted 1..0/N" {
+    provide { std.sys.Host } {
+        let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
+        st.apply_history(runs())
+        let sizes: Vec<(u64, u64)> = [(0u64, 0u64), (1u64, 1u64), (5u64, 2u64), (10u64, 3u64), (20u64, 5u64)]
+        let screens: Vec<u32> = [49u32, 50u32, 51u32, 52u32]
+        for sz in sizes {
+            for sc in screens {
+                let _ = press(mut st, sc)
+                st.set_viewport(sz.0, sz.1)
+                let lines = st.frame_lines(sz.0, sz.1)
+                assert lines.len() == sz.1
+                let txt = lines_text(lines)
+                assert !txt.contains("1..0/")
+            }
+            // Help overlay at tiny height (also tests help scrolling)
+            let _ = press(mut st, 63u32)
+            st.set_viewport(sz.0, sz.1)
+            let _ = press(mut st, 106u32)
+            let hlines = st.frame_lines(sz.0, sz.1)
+            assert hlines.len() == sz.1
+            let _ = press(mut st, terminal.KEY_ESCAPE)
+        }
+    }
+}
+
+test "filter collapse guard (Space/Enter/l) and Esc clears filter during entry" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
+        let _ = press(mut st, 104u32) // collapse root #0
+        assert st.tree.collapsed.len() == 1u64
+        let _ = press(mut st, 47u32) // /
+        type_text(mut st, "limit")
+        let _ = press(mut st, terminal.KEY_ENTER) // keep filter
+        assert !st.filter_active
+        assert st.tree.filter_query == "limit"
+        // l, Space, Enter must NOT mutate collapsed while filtered
+        let _ = press(mut st, 108u32)
+        let _ = press(mut st, 32u32)
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert st.tree.collapsed.len() == 1u64
+        // Re-enter filter mode and press Esc: must clear filter_query too
+        let _ = press(mut st, 47u32)
+        type_text(mut st, "x")
+        assert st.tree.filter_query == "limitx"
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        assert !st.filter_active
+        assert st.tree.filter_query == ""
+    }
+}
+
+test "parallel worker >= 1M rows is never silently truncated or glued to Total ms" {
+    provide { std.sys.Host } {
+        let raw = "[{\"Plan\":{\"Node Type\":\"Gather\",\"Actual Startup Time\":0.5,\"Actual Total Time\":50.0,\"Actual Rows\":3000000,\"Actual Loops\":1,\"Plan Rows\":3000000,\"Total Cost\":1000.0,\"Workers Planned\":2,\"Workers Launched\":2,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"big\",\"Alias\":\"big\",\"Parallel Aware\":true,\"Actual Startup Time\":0.1,\"Actual Total Time\":42.5,\"Actual Rows\":1500000,\"Actual Loops\":1000,\"Plan Rows\":1500000,\"Total Cost\":900.0,\"Workers\":[{\"Worker Number\":0,\"Actual Startup Time\":0.1,\"Actual Total Time\":42.5,\"Actual Rows\":1500000,\"Actual Loops\":1000}]}]},\"Execution Time\":50.0}]"
+        let plan = analyze(raw)?
+        let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[1u64], 0u64)
+        let text = lines_text(lines)
+        assert text.contains("1.5M")
+        assert text.contains("42.50")
+        assert !text.contains("15000042.50")
+    }
+}
+
+test "palettes: Dark/Light Truecolor, C256, C16, and Mono (zero color escapes in Mono)" {
+    provide { std.sys.Host } {
+        let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
+        st.set_viewport(100u64, 24u64)
+        let cfg = tui.RunConfig { mouse: false }
+        let combos: Vec<(ui.tokens.Theme, std.sys.ColorDepth, bool)> = [
+            (ui.tokens.Theme.Dark, std.sys.ColorDepth.Truecolor, false),
+            (ui.tokens.Theme.Light, std.sys.ColorDepth.Truecolor, false),
+            (ui.tokens.Theme.Dark, std.sys.ColorDepth.C256, false),
+            (ui.tokens.Theme.Light, std.sys.ColorDepth.C256, false),
+            (ui.tokens.Theme.Dark, std.sys.ColorDepth.C16, false),
+            (ui.tokens.Theme.Dark, std.sys.ColorDepth.Mono, true),
+        ]
+        for combo in combos {
+            let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+            caps.color = combo.1
+            let rt = tui.Runtime.new<pgclot.adapters.tui.text.UiMsg>(100u16, 24u16, combo.0, caps, cfg)
+            let app = tui.TestApp<pgclot.adapters.tui.text.UiMsg> { rt, now_ns: 0u64 }
+            let _ = app.draw { mut v => st.render(mut v, 100u16, 24u16) }
+            let wire = app.ansi_str()
+            assert wire.len() > 0u64
+            if combo.2 {
+                assert !wire.contains("\x1b[38;")
+                assert !wire.contains("\x1b[48;")
+            }
+        }
+    }
+}
+
+test "advice detail lines stay visible when scrolling and G->g restores header" {
+    provide { std.sys.Host } {
+        let plan = fixture("08_disk_spill_and_lossy.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan)
+        let _ = press(mut st, 51u32)
+        st.set_viewport(80u64, 14u64)
+        let _ = press(mut st, 71u32) // G
+        assert st.advice.selected_index == st.advice.total_items() - 1u64
+        let _ = press(mut st, 103u32) // g
+        assert st.advice.scroll_offset == 0u64
+        let top_frame = frame(mut st, 80u16, 14u16)
+        assert top_frame.contains("Advices (")
+        // Verify selected advice detail lines are rendered inside the viewport
+        if st.advice.advices.len() > 0u64 && st.advice.advices[0u64].detail.len() > 0u64 {
+            assert top_frame.contains("│ ")
+        }
+    }
+}
+
+test "history: tri-state load error retryable with r, filtered FP column, and G->g header" {
+    provide { std.sys.Host } {
+        let st = pgclot.adapters.tui.views.TuiAppState.from_history_failed("SQLITE_BUSY")
+        assert st.history.load_status is .Failed { .. }
+        let ef = frame(mut st, 100u16, 20u16)
+        assert ef.contains("SQLITE_BUSY")
+        assert ef.contains("[r] to retry")
+        // Pressing r triggers reload
+        assert kind(press(mut st, 114u32)) == "list"
+        // Switching away and back also triggers reload while Failed
+        let _ = press(mut st, 49u32)
+        assert kind(press(mut st, 52u32)) == "list"
+        // Apply history runs -> Loaded
+        st.apply_history(runs())
+        assert st.history.load_status is .Loaded
+        // Filtered view adds FP column to rows
+        let _ = press(mut st, 47u32)
+        type_text(mut st, "orders")
+        let _ = press(mut st, terminal.KEY_ENTER)
+        let ff = frame(mut st, 120u16, 20u16)
+        assert ff.contains("FP")
+        assert ff.contains("aaaaaaaa")
+        // Clear filter and verify G -> g shows disp[0] group header
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        let many: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+        let i = 0i64
+        while i < 30i64 {
+            let tags: Vec<str> = []
+            many.push(run_row(i + 1i64, "fp${i % 4i64}", i * 10i64, "run ${i}", tags))
+            i += 1i64
+        }
+        st.apply_history(many)
+        st.set_viewport(100u64, 16u64)
+        let _ = press(mut st, 71u32) // G
+        let _ = press(mut st, 103u32) // g
+        assert st.history.scroll_offset == 0u64
+        let gf = frame(mut st, 100u16, 16u16)
+        assert gf.contains("── fp:")
+    }
+}
+
+test "diff: advice_added is C_RED, advice_resolved is C_GREEN, positive delta rows has +" {
+    provide { std.sys.Host } {
+        // B has worse Seq Scan (new advice) and more rows (+900), while A had a different advice or resolved
+        let a = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Index Name\":\"t_idx\",\"Actual Startup Time\":0.0,\"Actual Total Time\":1.0,\"Actual Rows\":100,\"Actual Loops\":1,\"Plan Rows\":100,\"Total Cost\":10.0,\"Shared Hit Blocks\":5,\"Shared Read Blocks\":0},\"Execution Time\":1.0}]")?
+        let b = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Actual Startup Time\":0.0,\"Actual Total Time\":800.0,\"Actual Rows\":100000,\"Actual Loops\":1,\"Plan Rows\":10,\"Total Cost\":5000.0,\"Shared Hit Blocks\":10,\"Shared Read Blocks\":5000,\"Filter\":\"(x = 1)\",\"Rows Removed by Filter\":500000},\"Execution Time\":800.0}]")?
+        let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+        assert d.advice_added.len() > 0u64
+        let d_rev = pgclot_core.diff.diff_plans(b, "B", a, "A", pgclot_core.model.DiffOptions.default())
+        assert d_rev.advice_resolved.len() > 0u64
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, b.clone())
+        let lines = st.diff.lines(140u64, 24u64)
+        let txt = lines_text(lines)
+        assert txt.contains("Δ rows +")
+        // Verify advice_added segment color is C_RED and resolved is C_GREEN (reverse diff)
+        let last = lines[lines.len() - 1u64]
+        let saw_red_added = false
+        for sg in last.segs {
+            if sg.text.contains("[CRIT]") || sg.text.contains("[WARN]") {
+                assert sg.fg == pgclot.adapters.tui.text.C_RED
+                saw_red_added = true
+            }
+        }
+        assert saw_red_added
+        let st_rev = pgclot.adapters.tui.views.TuiAppState.from_diff(move d_rev, b, move a)
+        let rlines = st_rev.diff.lines(140u64, 24u64)
+        let rlast = rlines[rlines.len() - 1u64]
+        let saw_green_res = false
+        for sg in rlast.segs {
+            if sg.text.contains("[CRIT]") || sg.text.contains("[WARN]") {
+                assert sg.fg == pgclot.adapters.tui.text.C_GREEN
+                saw_green_res = true
+            }
+        }
+        assert saw_green_res
+    }
+}
+
+test "number formatting edge cases and Inspector inclusive hit ratio / WAL / REDACTED" {
+    assert pgclot.adapters.tui.text.fmt_signed_ms(0.001) == "0.00 ms"
+    assert pgclot.adapters.tui.text.fmt_delta_pct(.Some(0.01)) == "0.0%"
+    assert pgclot.adapters.tui.text.fmt_signed_fixed(1.0 / 0.0, 2u8) == "n/a"
+    assert pgclot.adapters.tui.text.fmt_pct(0.0 / 0.0) == "n/a"
+    assert pgclot.adapters.tui.text.fmt_skew(0.0 / 0.0) == "-"
+    assert pgclot.adapters.tui.text.fmt_skew(12.34) == "12.3x"
+    assert pgclot.adapters.tui.text.fmt_compact_ms(99.96) == "100 ms"
+    assert pgclot.adapters.tui.text.fmt_compact_ms(1234.0) == "1.23 s"
+    assert pgclot.adapters.tui.text.fmt_compact_u64(999_999u64) == "1.0M"
+    provide { std.sys.Host } {
+        let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Actual Startup Time\":0.1,\"Actual Total Time\":25.0,\"Actual Rows\":1234,\"Actual Loops\":1,\"Plan Rows\":100,\"Total Cost\":50.0,\"Shared Hit Blocks\":90,\"Shared Read Blocks\":10,\"Shared Dirtied Blocks\":3,\"Shared Written Blocks\":1,\"WAL Records\":42,\"WAL FPI\":2,\"WAL Bytes\":4096},\"Execution Time\":25.0}]"
+        let opts = pgclot_core.AnalyzeOptions.default()
+        opts.redact = pgclot_core.redact.RedactMode.LiteralsOnly
+        let plan = pgclot_core.analyze_input(raw, opts)?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan.clone())
+        // J works BEFORE first frame (no render-time mutation needed!)
+        let _ = press(mut st, 74u32)
+        let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[0u64], 0u64)
+        let text = lines_text(lines)
+        assert text.contains("REDACTED")
+        assert text.contains("Hit ratio (incl.)")
+        assert text.contains("dirtied 3")
+        assert text.contains("written 1")
+        assert text.contains("WAL")
+        assert text.contains("rec 42")
+        assert text.contains("12.3x")
+        let f = frame(mut st, 120u16, 30u16)
+        assert f.contains("REDACTED")
+    }
+}
+
+test "TuiLaunchOptions no_color and ascii modes honor CLI flags" {
+    provide { std.sys.Host } {
+        let base_caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+        let opts = pgclot.adapters.tui.app.TuiLaunchOptions {
+            mouse: false,
+            redact_mode: pgclot_core.redact.RedactMode.None,
+            db_path: Option.None,
+            fp_filter: Option.None,
+            ascii: true,
+            no_color: true,
+        }
+        let applied = pgclot.adapters.tui.app.apply_launch_caps(move base_caps, opts)
+        assert applied.color is .Mono
+        assert applied.glyphs is .Ascii
+        assert applied.glyph_override
+
+        // Verify --no-color produces zero color SGR escapes (no 38; / 48; truecolor/256 escapes)
+        let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
+        st.set_ascii(true)
+        st.set_viewport(120u64, 30u64)
+        let rt = tui.Runtime.new<pgclot.adapters.tui.text.UiMsg>(120u16, 30u16, ui.tokens.Theme.Dark, applied, tui.RunConfig { mouse: false })
+        let app = tui.TestApp<pgclot.adapters.tui.text.UiMsg> { rt, now_ns: 0u64 }
+        let _ = app.draw { mut v => st.render(mut v, 120u16, 30u16) }
+        let ansi = app.ansi_str()
+        assert !ansi.contains("38;2;")
+        assert !ansi.contains("48;2;")
+        let txt = app.text()
+        assert !txt.contains("─")
+        assert !txt.contains("│")
+        assert !txt.contains("◆")
+        assert !txt.contains("Δ")
+        assert !txt.contains("●")
+        assert !txt.contains("✓")
+        assert txt.contains("pgclot.")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P2 review regressions (#6-#9)
+// ---------------------------------------------------------------------------------------------
+
+test "P2 #6: Line.fit breaks on wide-grapheme clipping instead of splicing later segments" {
+    let l = pgclot.adapters.tui.text.Line.new()
+    l.add("ab", pgclot.adapters.tui.text.C_DEF)
+    l.add("x中文", pgclot.adapters.tui.text.C_DEF)
+    l.add_bold("[CRIT]", pgclot.adapters.tui.text.C_RED)
+    let f4 = l.fit(4u64)
+    assert line_text(f4) == "abx "
+    assert f4.width() == 4u64
+
+    let f5 = l.fit(5u64)
+    assert line_text(f5) == "abx中"
+    assert f5.width() == 5u64
+
+    let l2 = pgclot.adapters.tui.text.Line.new()
+    l2.add("ab", pgclot.adapters.tui.text.C_DEF)
+    l2.add("中文", pgclot.adapters.tui.text.C_DEF)
+    l2.add("[CRIT]", pgclot.adapters.tui.text.C_RED)
+    let f3 = l2.fit(3u64)
+    assert line_text(f3) == "ab "
+    assert f3.width() == 3u64
+}
+
+test "P2 #7: inspecting Removed diff node restores Plan B on Advice, c/w, and Diff->Tree" {
+    provide { std.sys.Host } {
+        // Plan A: 2 nodes (#0 Limit -> #1 Seq Scan on t_old)
+        let a_raw = "[{\"Plan\":{\"Node Type\":\"Limit\",\"Actual Startup Time\":0.0,\"Actual Total Time\":5.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Plan Rows\":10,\"Total Cost\":20.0,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t_old\",\"Alias\":\"t_old\",\"Actual Startup Time\":0.0,\"Actual Total Time\":5.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Plan Rows\":10,\"Total Cost\":15.0}]},\"Execution Time\":5.0}]"
+        // Plan B: 3 nodes (#0 Limit -> #1 Sort -> #2 Seq Scan on t_new with heavy filter advice on #2)
+        let b_raw = "[{\"Plan\":{\"Node Type\":\"Limit\",\"Actual Startup Time\":0.0,\"Actual Total Time\":800.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Plan Rows\":10,\"Total Cost\":5020.0,\"Plans\":[{\"Node Type\":\"Sort\",\"Actual Startup Time\":0.0,\"Actual Total Time\":800.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Plan Rows\":10,\"Total Cost\":5010.0,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t_new\",\"Alias\":\"t_new\",\"Actual Startup Time\":0.0,\"Actual Total Time\":790.0,\"Actual Rows\":100000,\"Actual Loops\":1,\"Plan Rows\":10,\"Total Cost\":5000.0,\"Shared Hit Blocks\":10,\"Shared Read Blocks\":5000,\"Filter\":\"(x = 1)\",\"Rows Removed by Filter\":500000}]}]},\"Execution Time\":800.0}]"
+        let pa = analyze(a_raw)?
+        let pb = analyze(b_raw)?
+        assert pa.nodes.len() == 2u64
+        assert pb.nodes.len() == 3u64
+        let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, move pb)
+        st.set_viewport(120u64, 30u64)
+
+        // Find the Removed row (t_old only exists in Plan A)
+        let removed_row: Option<u64> = Option.None
+        let i = 0u64
+        while i < st.diff.row_count() {
+            st.diff.selected_idx = i
+            if st.diff.selected_node_diff() is .Some(nd) {
+                if nd.status == pgclot_core.model.NodeDiffStatus.Removed {
+                    removed_row = Option.Some(i)
+                }
+            }
+            i += 1u64
+        }
+        assert removed_row.is_some()
+
+        // Press Enter on Removed row -> inspects Plan A on Screen.Tree
+        st.diff.selected_idx = removed_row.unwrap_or(0u64)
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Tree
+        assert st.status_message.contains("Removed in B")
+        assert lines_text(st.frame_lines(120u64, 30u64)).contains("t_old")
+
+        // Switch to Screen.Advice (3) -> Plan B must be restored
+        let _ = press(mut st, 51u32)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Advice
+
+        // c and w on Screen.Advice must export Plan B (t_new), NOT Plan A (t_old)
+        let copy_eff = press(mut st, 99u32)
+        assert kind(copy_eff) == "copy"
+        if copy_eff is .CopyMarkdown { markdown } {
+            assert markdown.contains("t_new")
+            assert !markdown.contains("t_old")
+        }
+        let web_eff = press(mut st, 119u32)
+        assert kind(web_eff) == "web_plan"
+        if web_eff is .OpenWebPlan { plan } {
+            assert plan.nodes.len() == 3u64
+            assert plan.nodes[2u64].relation == Option.Some("t_new")
+        }
+
+        // Jump from Advice to Plan B node #2 (which does not exist in Plan A)
+        let adv_idx: Option<u64> = Option.None
+        let ai = 0u64
+        while ai < st.advice.advices.len() {
+            if st.advice.advices[ai].node_id == Option.Some(2u32) {
+                adv_idx = Option.Some(ai)
+            }
+            ai += 1u64
+        }
+        assert adv_idx.is_some()
+        st.advice.selected_index = adv_idx.unwrap_or(0u64)
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert st.screen == pgclot.adapters.tui.views.Screen.Tree
+        assert st.tree.selected_node_id() == Option.Some(2u32)
+        assert st.status_message == ""
+
+        // Inspect Removed row again, then go Diff (2) -> Tree (1): Plan B must be restored
+        let _ = press(mut st, 50u32) // 2 -> Diff
+        st.diff.selected_idx = removed_row.unwrap_or(0u64)
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert lines_text(st.frame_lines(120u64, 30u64)).contains("t_old")
+        let _ = press(mut st, 50u32) // 2 -> Diff
+        let _ = press(mut st, 49u32) // 1 -> Tree
+        let tree_txt = lines_text(st.frame_lines(120u64, 30u64))
+        assert tree_txt.contains("t_new")
+        assert !tree_txt.contains("t_old")
+    }
+}
+
+test "P2 #8: Tree / filter refreshes viewport_rows and inspector_max without resize" {
+    provide { std.sys.Host } {
+        let plan = fixture("01_simple_seq_vs_idx.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan.clone())
+        st.set_viewport(100u64, 12u64)
+        let rows0 = st.tree.viewport_rows
+        let max0 = st.tree.inspector_max
+        assert rows0 >= 2u64
+        assert max0 > 0u64
+
+        // Entering / filter mode shrinks tree body by 1 row immediately
+        let _ = press(mut st, 47u32) // /
+        assert st.filter_active
+        assert st.tree.viewport_rows == rows0 - 1u64
+        assert st.tree.inspector_max == max0 + 1u64
+
+        // Confirming a non-empty filter keeps the filter bar visible
+        type_text(mut st, "limit")
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert !st.filter_active
+        assert st.tree.filter_query == "limit"
+        assert st.tree.viewport_rows == rows0 - 1u64
+        assert st.tree.inspector_max == max0 + 1u64
+
+        // Scroll inspector to the bottom without any resize; bottom line must be reachable
+        let k = 0u64
+        while k < 200u64 {
+            let _ = press(mut st, 74u32) // J
+            k += 1u64
+        }
+        assert st.tree.inspector_scroll == st.tree.inspector_max
+        let rw = 100u64 - (100u64 * 60u64 / 100u64) - 1u64
+        let insp = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[0u64], rw)
+        let last_insp = std.text.trim(line_text(insp[insp.len() - 1u64]))
+        assert last_insp.len() > 0u64
+        let rendered = lines_text(st.frame_lines(100u64, 12u64))
+        assert rendered.contains(last_insp)
+
+        // Clearing kept filter with Esc restores viewport_rows and clamps inspector_scroll
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        assert st.tree.filter_query == ""
+        assert st.tree.viewport_rows == rows0
+        assert st.tree.inspector_max == max0
+        assert st.tree.inspector_scroll <= max0
+
+        // Entering / then pressing Enter with empty query restores viewport_rows
+        let _ = press(mut st, 47u32)
+        assert st.tree.viewport_rows == rows0 - 1u64
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert st.tree.viewport_rows == rows0
+    }
+}
+
+test "P2 #9: DiffViewState renders REDACTED badge when DiffResult.redacted is true" {
+    provide { std.sys.Host } {
+        let pa = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
+        let pb = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
+
+        // Analyzed diff with redaction enabled
+        let rd = pgclot_core.diff_analyses_with_plans(pa, pb, pgclot_core.DiffRequest {
+            ref_a: "#1",
+            ref_b: "#2",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: pgclot_core.redact.RedactMode.LiteralsOnly,
+        })
+        assert rd.diff.redacted
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(pa.clone())
+        st.apply_diff(move rd)
+        let f_red = frame(mut st, 120u16, 30u16)
+        assert f_red.contains("REDACTED")
+
+        // Estimate diff with redaction enabled
+        let ea = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":100.0,\"Filter\":\"(x = 'secret')\"}}]")?
+        let eb = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Index Name\":\"t_idx\",\"Plan Rows\":1,\"Total Cost\":5.0,\"Index Cond\":\"(x = 'secret')\"}}]")?
+        let rd_est = pgclot_core.diff_analyses_with_plans(ea, eb, pgclot_core.DiffRequest {
+            ref_a: "#1",
+            ref_b: "#2",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: pgclot_core.redact.RedactMode.LiteralsOnly,
+        })
+        assert rd_est.diff.redacted
+        st.apply_diff(move rd_est)
+        let f_est = frame(mut st, 120u16, 30u16)
+        assert f_est.contains("REDACTED")
+        assert f_est.contains("ESTIMATE DIFF")
+
+        // Non-redacted diff must not show REDACTED
+        let rd_plain = pgclot_core.diff_analyses_with_plans(pa, pb, pgclot_core.DiffRequest {
+            ref_a: "#1",
+            ref_b: "#2",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: pgclot_core.redact.RedactMode.None,
+        })
+        assert !rd_plain.diff.redacted
+        st.apply_diff(move rd_plain)
+        let f_plain = frame(mut st, 120u16, 30u16)
+        assert !f_plain.contains("REDACTED")
+    }
+}
+
+test "TUI cross-screen filter resize on History does not leave Tree filter_editing stuck" {
+    provide { std.sys.Host } {
+        let plan = fixture("01_simple_seq_vs_idx.json")?
+        let st = pgclot.adapters.tui.views.TuiAppState.from_plan(plan.clone())
+        st.set_viewport(100u64, 12u64)
+        let rows0 = st.tree.viewport_rows
+        let max0 = st.tree.inspector_max
+        assert rows0 >= 2u64
+        assert max0 > 0u64
+
+        // Switch to History, load runs, open / filter, then resize terminal
+        let _ = press(mut st, 52u32) // 4 -> History
+        st.apply_history(runs())
+        let _ = press(mut st, 47u32) // / -> filter_active on History
+        assert st.filter_active
+        assert st.screen == pgclot.adapters.tui.views.Screen.History
+
+        // Resize while History filter is active must NOT mark Tree as filter_editing
+        st.set_viewport(100u64, 12u64)
+        assert st.tree.viewport_rows == rows0
+        assert st.tree.inspector_max == max0
+
+        // Confirm filter with Enter on History and switch back to Tree (1)
+        let _ = press(mut st, terminal.KEY_ENTER)
+        assert !st.filter_active
+        let _ = press(mut st, 49u32) // 1 -> Tree
+        assert st.screen == pgclot.adapters.tui.views.Screen.Tree
+        assert st.tree.viewport_rows == rows0
+        assert st.tree.inspector_max == max0
+
+        // Also test resizing to a different height while History filter is active, cancelling with Esc, and returning to Tree
+        let _ = press(mut st, 52u32) // 4 -> History
+        let _ = press(mut st, 47u32) // /
+        st.set_viewport(100u64, 16u64)
+        let _ = press(mut st, terminal.KEY_ESCAPE)
+        let _ = press(mut st, 49u32) // 1 -> Tree
+        let clean = pgclot.adapters.tui.views.TuiAppState.from_plan(plan)
+        clean.set_viewport(100u64, 16u64)
+        assert st.tree.viewport_rows == clean.tree.viewport_rows
+        assert st.tree.inspector_max == clean.tree.inspector_max
+    }
+}

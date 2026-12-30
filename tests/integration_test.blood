@@ -1,0 +1,1393 @@
+namespace pgclot_integration_test
+
+// End-to-end integration and stress test suite against the built CLI binary.
+// Runs 100% offline with zero live PostgreSQL dependency.
+// Build first: `blood build --opt z --lto full`
+
+priv struct RunOut {
+    code: i32,
+    stdout: str,
+    stderr: str,
+    elapsed_ms: u64,
+}
+
+priv fn exit_code(x: std.sys.Exit) -> i32 {
+    match x {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128i32 + number.to_i32(),
+        _ => -1i32,
+    }
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => (st.mode & 0o111u16) != 0u16,
+        .Err(_) => false,
+    }
+}
+
+priv fn resolve_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match std.sys.Env.var_non_empty("PGCLOT_BIN") {
+        .Some(p) => {
+            if is_executable(p) { return p }
+            std.sys.Stdio.eprintln("PGCLOT_BIN is not an executable file: ${p}")
+            assert false
+            return ""
+        },
+        .None => {},
+    }
+    let cands: Vec<str> = ["./pgclot", "./target/pgclot"]
+    let i = 0u64
+    while i < cands.len() {
+        let p = cands[i]
+        if is_executable(p) {
+            return p.clone()
+        }
+        i += 1
+    }
+    std.sys.Stdio.eprintln("CLI binary not found (tried PGCLOT_BIN, ./pgclot, ./target/pgclot); run `blood build --opt z --lto full` first")
+    assert false
+    ""
+}
+
+priv fn run_cmd(bin: str, args: Vec<str>, env_vars: Option<Vec<str>>) -> RunOut
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.command(bin)
+    let i = 0u64
+    while i < args.len() {
+        std.sys.arg(mut cmd, args[i])
+        i += 1
+    }
+    if env_vars is .Some(ev) {
+        cmd.env = .Some(ev.clone())
+    }
+    let t0 = std.sys.Clock.now()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let out = std.sys.IoChild.close(move child)?
+    let t1 = std.sys.Clock.now()
+    let elapsed_ms = if t1 > t0 { (t1 - t0) / 1_000_000u64 } else { 0u64 }
+    RunOut {
+        code: exit_code(out.status),
+        stdout: out.stdout,
+        stderr: out.stderr,
+        elapsed_ms,
+    }
+}
+
+priv fn run_bin(args: Vec<str>) -> RunOut
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    run_cmd(resolve_bin(), args, .None)?
+}
+
+priv fn run_bin_env(args: Vec<str>, env_vars: Vec<str>) -> RunOut
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    run_cmd(resolve_bin(), args, .Some(env_vars.clone()))?
+}
+
+priv fn run_py(script: str, args: Vec<str>) -> RunOut
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let full: Vec<str> = ["-c", script.clone()]
+    let i = 0u64
+    while i < args.len() {
+        full.push(args[i].clone())
+        i += 1
+    }
+    run_cmd("python3", full, .None)?
+}
+
+priv fn mode_of(path: str) -> Option<u16> needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => .Some(st.mode & 0o777u16),
+        .Err(_) => .None,
+    }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(st) => st.len,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn write_file_mode(path: str, body: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())?
+}
+
+priv fn assert_valid_json(s: str) {
+    let ok = try {
+        let _ = std.json.Doc.parse(s)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok
+}
+
+priv fn patch_with_path(dir: str, out: str, extra: Vec<(str, str)>) -> Vec<str>
+    needs { std.sys.Env }
+{
+    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let env: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    let i = 0u64
+    while i < vars.len() {
+        let kv = vars[i]
+        let k = kv.0
+        let skip = k == "PATH" || k == "STUB_OUT" || k == "DATABASE_URL"
+            || k == "PGPASSWORD" || k == "PGHOST" || k == "PGUSER"
+        if !skip {
+            let j = 0u64
+            while j < extra.len() {
+                if extra[j].0 == k {
+                    skip = true
+                }
+                j += 1
+            }
+        }
+        if !skip {
+            env.push("${k}=${kv.1}")
+        }
+        i += 1
+    }
+    env.push("PATH=${dir}:${old_path}")
+    env.push("STUB_OUT=${out}")
+    let j = 0u64
+    while j < extra.len() {
+        let kv = extra[j]
+        env.push("${kv.0}=${kv.1}")
+        j += 1
+    }
+    env
+}
+
+priv fn write_padded_plan(path: str, pad_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(pad_bytes + 512u64)
+    b.push_str("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":10,\"Plan Width\":32,\"Actual Startup Time\":0.01,\"Actual Total Time\":1.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Shared Hit Blocks\":10,\"Shared Read Blocks\":2,\"Filter\":\"(payload = '")
+    let i = 0u64
+    while i < pad_bytes {
+        b.push_byte('x')
+        i += 1
+    }
+    b.push_str("'::text)\"},\"Planning Time\":0.1,\"Execution Time\":1.1}]\n")
+    write_file_mode(path, b.to_str()?, 0o600u32)?
+}
+
+priv fn data_section(html: str) -> str {
+    let open_tag = "<script id=\"pgclot-data\" type=\"application/json\">"
+    let after = std.text.split_once(html, open_tag) ?? std.text.Pair { before: "", after: "" }
+    let inner = std.text.split_once(after.after, "</script>") ?? std.text.Pair { before: "", after: "" }
+    inner.before
+}
+
+priv fn opener_name() -> str {
+    match std.os.target() {
+        .MacOs => "open",
+        _ => "xdg-open",
+    }
+}
+
+priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
+    let needle = "\"${key}\":\""
+    let pair = std.text.split_once(json, needle) ?? return .None
+    let v = std.text.split_once(pair.after, "\"") ?? return .None
+    .Some(v.before)
+}
+
+// =============================================================================================
+// Group A: pkg/bsqlite end-to-end
+// =============================================================================================
+
+test "int A1: permissions 0700/0600 including active -wal and -shm sidecars" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a1-")?
+        defer t.close_quiet()
+        let sub = "${t.path()}/sub"
+        let db = "${sub}/history.db"
+
+        let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
+        assert r1.code == 0i32
+        assert mode_of(sub) == .Some(0o700u16)
+        assert mode_of(db) == .Some(0o600u16)
+
+        // Hold an open WAL connection so -wal and -shm remain on disk during and after the 2nd save.
+        let held = bsqlite.Database.open_rw(db)?
+        defer bsqlite.Database.close(move held)
+        let _ = held.exec("PRAGMA journal_mode=WAL")?
+        let _ = held.query("SELECT 1")?
+
+        let r2 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
+        assert r2.code == 0i32
+        assert mode_of(db) == .Some(0o600u16)
+        assert mode_of("${db}-wal") == .Some(0o600u16)
+        assert mode_of("${db}-shm") == .Some(0o600u16)
+    }
+}
+
+test "int A2: no normalized_json column and on-the-fly hydration" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a2-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+
+        let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
+        assert r1.code == 0i32
+
+        let conn = bsqlite.Database.open_rw(db)?
+        defer bsqlite.Database.close(move conn)
+        let rs = pgclot.adapters.store_bsqlite.query_sql(mut conn, "PRAGMA table_info(runs)")?
+        let i = 0u64
+        while i < rs.len() {
+            let col_name = pgclot.adapters.store_bsqlite.cell_str(rs, i, 1u64)
+            assert col_name != "normalized_json"
+            i += 1
+        }
+
+        let rtag = run_bin(["history", "tag", "#1", "after-idx", "--db", db.clone()])?
+        assert rtag.code == 0i32
+
+        let rshow = run_bin(["history", "show", "#1", "--format", "json", "--db", db.clone()])?
+        assert rshow.code == 0i32
+        assert_valid_json(rshow.stdout)
+        assert std.text.contains(rshow.stdout, "\"tags\":[\"after-idx\"]")
+        assert std.text.contains(rshow.stdout, "\"run_id\":1")
+    }
+}
+
+test "int A3: concurrent writes from 2 parallel OS processes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a3-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+        let bin = resolve_bin()
+        let script_path = "${t.path()}/worker.sh"
+        let body = r##"#!/bin/sh
+set -e
+i=0
+while [ "$i" -lt 10 ]; do
+  "$1" analyze tests/fixtures/01_simple_seq_vs_idx.json --save --db "$2" --format json >/dev/null
+  i=$((i + 1))
+done
+"##
+        write_file_mode(script_path, body, 0o755u32)?
+
+        let c1_cmd = std.sys.command(script_path)
+        std.sys.arg(mut c1_cmd, bin)
+        std.sys.arg(mut c1_cmd, db)
+        let c2_cmd = std.sys.command(script_path)
+        std.sys.arg(mut c2_cmd, bin)
+        std.sys.arg(mut c2_cmd, db)
+
+        let c1 = std.sys.spawn_io(c1_cmd, std.sys.SpawnOptions.piped())?
+        let c2 = try {
+            std.sys.spawn_io(c2_cmd, std.sys.SpawnOptions.piped())?
+        } catch {
+            e => {
+                std.sys.IoChild.abort(move c1)
+                fail e
+            },
+        }
+        let o1 = try {
+            std.sys.IoChild.close(move c1)?
+        } catch {
+            e => {
+                std.sys.IoChild.abort(move c2)
+                fail e
+            },
+        }
+        let o2 = std.sys.IoChild.close(move c2)?
+        assert o1.status is std.sys.Exit.Code { code: 0u8 }
+        assert o2.status is std.sys.Exit.Code { code: 0u8 }
+
+        let rl = run_bin(["history", "list", "--format", "json", "--limit", "100", "--db", db])?
+        assert rl.code == 0i32
+        assert_valid_json(rl.stdout)
+        let doc = std.json.Doc.parse(rl.stdout)?
+        let root = doc.root()
+        assert root.is_array()
+        assert root.len() == 20u64
+    }
+}
+
+test "int A4: fail-fast on schema_version > 1" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a4-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+
+        let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
+        assert r1.code == 0i32
+
+        let conn = bsqlite.Database.open_rw(db)?
+        defer bsqlite.Database.close(move conn)
+        let _ = conn.exec("UPDATE schema_meta SET value = '99' WHERE key = 'schema_version'")?
+
+        let rl = run_bin(["history", "list", "--db", db.clone()])?
+        assert rl.code == 2i32
+        assert std.text.contains(rl.stderr, "schema version 99 is newer than supported v1")
+    }
+}
+
+test "int A5: tags, --force, and @<tag> ambiguity (sql vs relations)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a5-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+
+        let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--query", "SELECT * FROM orders WHERE id = 1", "--save", "--tag", "before", "--db", db.clone(), "--format", "json"])?
+        assert r1.code == 0i32
+        let fp1 = extract_json_str_field(r1.stdout, "query_fingerprint") ?? ""
+        assert fp1.len() > 0u64
+
+        let r2 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--tag", "before", "--db", db.clone(), "--format", "json"])?
+        assert r2.code == 0i32
+        let fp2 = extract_json_str_field(r2.stdout, "query_fingerprint") ?? ""
+        assert fp2.len() > 0u64
+        assert fp1 != fp2
+
+        let ramb = run_bin(["history", "show", "@before", "--db", db.clone()])?
+        assert ramb.code == 2i32
+        assert std.text.contains(ramb.stderr, "#1")
+        assert std.text.contains(ramb.stderr, "#2")
+        assert std.text.contains(ramb.stderr, fp1)
+        assert std.text.contains(ramb.stderr, fp2)
+        assert std.text.contains(ramb.stderr, "sql")
+        assert std.text.contains(ramb.stderr, "relations")
+        assert std.text.contains(ramb.stderr, "--fp")
+
+        let rq1 = run_bin(["history", "show", "@${fp1}:before", "--db", db.clone(), "--format", "json"])?
+        assert rq1.code == 0i32
+        let rq2 = run_bin(["history", "show", "@before", "--fp", fp2, "--db", db.clone(), "--format", "json"])?
+        assert rq2.code == 0i32
+
+        let r3 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--query", "SELECT * FROM orders WHERE id = 1", "--save", "--db", db.clone(), "--format", "json"])?
+        assert r3.code == 0i32
+
+        let rdup = run_bin(["history", "tag", "#3", "before", "--db", db.clone()])?
+        assert rdup.code == 2i32
+        let rfrc = run_bin(["history", "tag", "#3", "before", "--force", "--db", db.clone()])?
+        assert rfrc.code == 0i32
+    }
+}
+
+test "int A6: --max-db-mb live_bytes, >16 MiB save reclaim, prune --include-tagged, VACUUM" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a6-")?
+        defer t.close_quiet()
+
+        // Part 1: ~450 KiB plan, --max-db-mb 1 with 1 tagged run.
+        let db1 = "${t.path()}/limit.db"
+        let p450 = "${t.path()}/p450.json"
+        write_padded_plan(p450, 450_000u64)?
+        let r1 = run_bin(["analyze", p450.clone(), "--save", "--tag", "keepme", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
+        assert r1.code == 0i32
+        let r2 = run_bin(["analyze", p450.clone(), "--save", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
+        assert r2.code == 0i32
+        let r3 = run_bin(["analyze", p450.clone(), "--save", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
+        assert r3.code == 0i32
+        let rl1 = run_bin(["history", "list", "--format", "json", "--db", db1.clone()])?
+        assert rl1.code == 0i32
+        assert std.text.contains(rl1.stdout, "\"keepme\"")
+        let doc1 = std.json.Doc.parse(rl1.stdout)?
+        assert doc1.root().is_array()
+        assert doc1.root().len() == 2u64
+
+        // Part 2: > 16 MiB reclaim triggered automatically inside `save`.
+        let db2 = "${t.path()}/reclaim.db"
+        let p55 = "${t.path()}/p55.json"
+        write_padded_plan(p55, 5_500_000u64)?
+        let k = 0u64
+        while k < 4u64 {
+            let rk = run_bin(["analyze", p55.clone(), "--save", "--max-db-mb", "32", "--db", db2.clone(), "--format", "json"])?
+            assert rk.code == 0i32
+            k += 1
+        }
+        let before_reclaim = size_of(db2) + size_of("${db2}-wal")
+        assert before_reclaim > 16_777_216u64
+
+        let rdrop = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--max-db-mb", "1", "--db", db2.clone(), "--format", "json"])?
+        assert rdrop.code == 0i32
+        let after_reclaim = size_of(db2) + size_of("${db2}-wal")
+        assert after_reclaim < before_reclaim
+        assert mode_of(db2) == .Some(0o600u16)
+
+        // Part 3: prune --keep 0 --include-tagged clears runs and shrinks db1.
+        let rtag2 = run_bin(["analyze", p450.clone(), "--save", "--tag", "t2", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
+        assert rtag2.code == 0i32
+        let rtag3 = run_bin(["analyze", p450.clone(), "--save", "--tag", "t3", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
+        assert rtag3.code == 0i32
+        assert std.text.contains(rtag3.stderr, "prune --include-tagged")
+
+        let before_prune = size_of(db1) + size_of("${db1}-wal")
+        let rprune = run_bin(["history", "prune", "--keep", "0", "--include-tagged", "--db", db1.clone()])?
+        assert rprune.code == 0i32
+        let after_prune = size_of(db1) + size_of("${db1}-wal")
+        assert after_prune < before_prune
+        assert mode_of(db1) == .Some(0o600u16)
+
+        let rl_empty = run_bin(["history", "list", "--format", "json", "--db", db1.clone()])?
+        assert rl_empty.code == 0i32
+        assert std.text.trim(rl_empty.stdout) == "[]"
+    }
+}
+
+test "int A7: --save --redact-all rejected; --save --redact scrubs literals" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-a7-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+
+        let rbad = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--redact-all", "--db", db.clone()])?
+        assert rbad.code == 2i32
+
+        let rok = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rok.code == 0i32
+
+        let rshow = run_bin(["history", "show", "#1", "--format", "json", "--db", db.clone()])?
+        assert rshow.code == 0i32
+        assert_valid_json(rshow.stdout)
+        assert std.text.contains(rshow.stdout, "***")
+        assert std.text.contains(rshow.stdout, "<N>")
+    }
+}
+
+// =============================================================================================
+// Group B: psql_runner via mock psql stub in PATH
+// =============================================================================================
+
+priv const PSQL_RECORDER: str = r##"#!/bin/sh
+printf '%s\n' "$@" > "$STUB_OUT/args"
+{
+  echo "CT=$PGCONNECT_TIMEOUT"
+  echo "ENC=$PGCLIENTENCODING"
+  echo "PW=$PGPASSWORD"
+} > "$STUB_OUT/env"
+cat > "$STUB_OUT/stdin"
+cat tests/fixtures/01_simple_seq_vs_idx.json
+"##
+
+test "int B1-B3: mock psql argv, DATABASE_URL password isolation, and stdin wrapper" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-b1-")?
+        defer t.close_quiet()
+        let bin_dir = "${t.path()}/bin"
+        let out_dir = "${t.path()}/out"
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        write_file_mode("${bin_dir}/psql", PSQL_RECORDER, 0o755u32)?
+
+        // B1: empty --dsn and empty DATABASE_URL
+        let p1 = patch_with_path(bin_dir, out_dir, [])
+        let r1 = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p1)?
+        assert r1.code == 0i32
+        assert_valid_json(r1.stdout)
+        let args1 = std.sys.Fs.read_text("${out_dir}/args")?
+        let env1 = std.sys.Fs.read_text("${out_dir}/env")?
+        assert !std.text.contains(args1, "\n-d\n") && !std.text.starts_with(args1, "-d\n")
+        assert std.text.contains(args1, "--no-psqlrc")
+        assert std.text.contains(args1, "-X")
+        assert std.text.contains(args1, "-w")
+        assert std.text.contains(args1, "-A")
+        assert std.text.contains(args1, "-t")
+        assert std.text.contains(args1, "-q")
+        assert std.text.contains(args1, "-v")
+        assert std.text.contains(args1, "ON_ERROR_STOP=1")
+        assert std.text.contains(args1, "-f")
+        assert std.text.contains(env1, "CT=10")
+        assert std.text.contains(env1, "ENC=UTF8")
+
+        // B2: DATABASE_URL fallback without and with password
+        let p2 = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", "postgres://u@h/db")])
+        let r2 = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p2)?
+        assert r2.code == 0i32
+        let args2 = std.sys.Fs.read_text("${out_dir}/args")?
+        assert std.text.contains(args2, "-d\npostgres://u@h/db")
+
+        let p3 = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", "postgres://u:Secret@h/db")])
+        let r3 = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p3)?
+        assert r3.code == 0i32
+        let args3 = std.sys.Fs.read_text("${out_dir}/args")?
+        let env3 = std.sys.Fs.read_text("${out_dir}/env")?
+        assert std.text.contains(args3, "postgres://u@h/db")
+        assert !std.text.contains(args3, "Secret")
+        assert std.text.contains(env3, "PW=Secret")
+
+        // B3: exact stdin wrapper with trailing comment (no semicolon)
+        let p4 = patch_with_path(bin_dir, out_dir, [])
+        let r4 = run_bin_env(["run", "--sql", "SELECT 1 -- trailing comment", "--format", "json"], p4)?
+        assert r4.code == 0i32
+        let in4 = std.sys.Fs.read_text("${out_dir}/stdin")?
+        assert std.text.contains(in4, "BEGIN TRANSACTION READ ONLY;")
+        assert std.text.contains(in4, "SET LOCAL statement_timeout = 30000;")
+        assert std.text.contains(in4, "SET LOCAL lock_timeout = 5000;")
+        assert std.text.contains(in4, "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)")
+        assert std.text.contains(in4, "SELECT 1 -- trailing comment\n;\nROLLBACK;\n")
+
+        // B3b: trailing semicolon + comment stripped cleanly
+        let p5 = patch_with_path(bin_dir, out_dir, [])
+        let r5 = run_bin_env(["run", "--sql", "SELECT 1; -- stripped", "--format", "json"], p5)?
+        assert r5.code == 0i32
+        let in5 = std.sys.Fs.read_text("${out_dir}/stdin")?
+        assert std.text.contains(in5, "SELECT 1\n;\nROLLBACK;\n")
+    }
+}
+
+test "int B4-B5: --allow-dml and injection/flag rejections never spawn psql" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-b4-")?
+        defer t.close_quiet()
+        let bin_dir = "${t.path()}/bin"
+        let out_dir = "${t.path()}/out"
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        let marker = "${out_dir}/called"
+        let stub = r##"#!/bin/sh
+echo 1 > "$STUB_OUT/called"
+cat > "$STUB_OUT/stdin"
+cat tests/fixtures/01_simple_seq_vs_idx.json
+"##
+        write_file_mode("${bin_dir}/psql", stub, 0o755u32)?
+
+        let cases: Vec<Vec<str>> = [
+            ["run", "--sql", "DELETE FROM orders WHERE id = 1"],
+            ["run", "--sql", "SELECT 1", "--no-analyze", "--wal"],
+            ["run", "--sql", "SELECT 1", "--no-analyze", "--serialize", "text"],
+            ["run", "--sql", "SELECT 'foo\\'bar'"],
+            ["run", "--sql", "SELECT 1; DROP TABLE users"],
+            ["run", "--sql", "SELECT 1 \\! id"],
+        ]
+        let i = 0u64
+        while i < cases.len() {
+            let p = patch_with_path(bin_dir, out_dir, [])
+            let r = run_bin_env(cases[i], p)?
+            assert r.code == 2i32
+            assert mode_of(marker).is_none()
+            i += 1
+        }
+
+        let p_ok = patch_with_path(bin_dir, out_dir, [])
+        let r_ok = run_bin_env(["run", "--sql", "DELETE FROM orders WHERE id = 1", "--allow-dml", "--format", "json"], p_ok)?
+        assert r_ok.code == 0i32
+        assert std.text.contains(r_ok.stderr, "WARNING: --allow-dml")
+        let in_ok = std.sys.Fs.read_text("${out_dir}/stdin")?
+        assert std.text.starts_with(in_ok, "BEGIN;\n")
+        assert !std.text.contains(in_ok, "READ ONLY")
+        assert std.text.contains(in_ok, "\nROLLBACK;\n")
+    }
+}
+
+test "int B6: SIGINT forwarded to psql (PQcancel) and 3s SIGKILL fallback" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-b6-")?
+        defer t.close_quiet()
+        let bin = resolve_bin()
+
+        let py = r##"
+import os, signal, subprocess, sys, time
+bin_path, base = sys.argv[1], sys.argv[2]
+
+def run_case(name, stub_body, expect_sig_marker, max_secs):
+    bdir = os.path.join(base, name + "_bin")
+    odir = os.path.join(base, name + "_out")
+    os.makedirs(bdir, exist_ok=True)
+    os.makedirs(odir, exist_ok=True)
+    psql = os.path.join(bdir, "psql")
+    with open(psql, "w") as f:
+        f.write(stub_body)
+    os.chmod(psql, 0o755)
+    env = os.environ.copy()
+    env["PATH"] = bdir + ":" + env.get("PATH", "/usr/bin:/bin")
+    env["STUB_OUT"] = odir
+    p = subprocess.Popen(
+        [bin_path, "run", "--sql", "SELECT 1", "--format", "json"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+    )
+    ready = os.path.join(odir, "ready")
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not os.path.exists(ready):
+        time.sleep(0.02)
+    assert os.path.exists(ready), f"{name}: stub did not become ready"
+    stub_pid = int(open(os.path.join(odir, "pid")).read().strip())
+    t_sig = time.monotonic()
+    p.send_signal(signal.SIGINT)
+    p.wait(timeout=max_secs)
+    elapsed = time.monotonic() - t_sig
+    assert p.returncode != 0, f"{name}: expected non-zero exit code, got {p.returncode}"
+    assert elapsed < max_secs, f"{name}: took {elapsed:.2f}s >= {max_secs}s after SIGINT"
+    sig_path = os.path.join(odir, "sig")
+    if expect_sig_marker:
+        assert os.path.exists(sig_path), f"{name}: missing sig marker"
+        assert "GOT_SIGINT" in open(sig_path).read()
+    else:
+        assert elapsed >= 2.5, f"{name}: exited too early ({elapsed:.2f}s < 2.5s) before SIGKILL grace"
+        time.sleep(0.1)
+        try:
+            os.kill(stub_pid, 0)
+            raise AssertionError(f"{name}: stub pid {stub_pid} is still alive after SIGKILL fallback")
+        except ProcessLookupError:
+            pass
+
+run_case(
+    "fwd",
+    "#!/bin/sh\necho $$ > \"$STUB_OUT/pid\"\ntrap 'echo GOT_SIGINT > \"$STUB_OUT/sig\"; exit 130' INT\necho READY > \"$STUB_OUT/ready\"\nsleep 15 &\nwait\n",
+    True,
+    2.0,
+)
+run_case(
+    "kill",
+    "#!/bin/sh\necho $$ > \"$STUB_OUT/pid\"\ntrap '' INT\necho READY > \"$STUB_OUT/ready\"\nsleep 30 &\nwait\n",
+    False,
+    8.0,
+)
+print("OK")
+"##
+        let r = run_py(py, [bin, t.path()])?
+        if r.code != 0i32 {
+            std.sys.Stdio.eprintln("B6 stderr: ${r.stderr}")
+        }
+        assert r.code == 0i32
+        assert std.text.contains(r.stdout, "OK")
+    }
+}
+
+test "int B7: password scrubber redacts psql stderr" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-b7-")?
+        defer t.close_quiet()
+        let bin_dir = "${t.path()}/bin"
+        let out_dir = "${t.path()}/out"
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        let stub = "#!/bin/sh\necho \"psql: error: connection to postgres://admin:SuperSecret123@db.internal:5432/prod failed (password=MyPass999 password='QuotedPass')\" >&2\nexit 2\n"
+        write_file_mode("${bin_dir}/psql", stub, 0o755u32)?
+
+        let p = patch_with_path(bin_dir, out_dir, [])
+        let r = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p)?
+        assert r.code != 0i32
+        assert std.text.contains(r.stderr, "postgres://admin:***@db.internal:5432/prod")
+        assert std.text.contains(r.stderr, "password=***")
+        assert !std.text.contains(r.stderr, "SuperSecret123")
+        assert !std.text.contains(r.stderr, "MyPass999")
+        assert !std.text.contains(r.stderr, "QuotedPass")
+    }
+}
+
+// =============================================================================================
+// Group C: --web (0600 temp-file) and HTML XSS golden
+// =============================================================================================
+
+test "int C1-C2: --web writes 0600 standalone temp HTML and calls opener" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-c1-")?
+        defer t.close_quiet()
+        let bin_dir = "${t.path()}/bin"
+        let out_dir = "${t.path()}/out"
+        let iso_tmp = "${t.path()}/tmp"
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(iso_tmp, 0o700u32)?
+        let opener = r##"#!/bin/sh
+printf '%s' "$1" > "$STUB_OUT/opened_path"
+exit 0
+"##
+        write_file_mode("${bin_dir}/${opener_name()}", opener, 0o755u32)?
+
+        let p = patch_with_path(bin_dir, out_dir, [("TMPDIR", iso_tmp)])
+        let r = run_bin_env(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--web"], p)?
+        assert r.code == 0i32
+        let opened_path = std.sys.Fs.read_text("${out_dir}/opened_path")?
+        assert opened_path.len() > 0u64
+        assert std.text.contains(r.stderr, "opened ${opened_path}")
+        assert mode_of(opened_path) == .Some(0o600u16)
+
+        let html = std.sys.Fs.read_text(opened_path)?
+        assert !std.text.contains(html, "https://cdn.")
+        assert !std.text.contains(html, "http://cdn.")
+        assert !std.text.contains(html, "<script src=")
+        assert !std.text.contains(html, "<link rel=\"stylesheet\"")
+    }
+}
+
+test "int C3: HTML XSS golden escaping inside <script id=pgclot-data>" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-c3-")?
+        defer t.close_quiet()
+        let s2028 = std.text.from_scalar(0x2028u32)
+        let s2029 = std.text.from_scalar(0x2029u32)
+        let plan_path = "${t.path()}/xss.json"
+        let payload = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1,\"Plan Width\":4,\"Filter\":\"(name = '</script><img src=x onerror=alert(1)><!-- --> & ${s2028}${s2029}')\"}}]\n"
+        write_file_mode(plan_path, payload, 0o600u32)?
+
+        let r = run_bin(["analyze", plan_path, "--format", "html"])?
+        assert r.code == 0i32
+        let data = data_section(r.stdout)
+        assert data.len() > 0u64
+        assert !std.text.contains(data, "</script>")
+        assert !std.text.contains(data, "<!--")
+        assert !std.text.contains(data, "-->")
+        assert !std.text.contains(data, "<")
+        assert !std.text.contains(data, ">")
+        assert !std.text.contains(data, "&")
+        assert !std.text.contains(data, s2028)
+        assert !std.text.contains(data, s2029)
+        assert std.text.contains(data, "\\u003c")
+        assert std.text.contains(data, "\\u003e")
+        assert std.text.contains(data, "\\u0026")
+        assert std.text.contains(data, "\\u2028")
+        assert std.text.contains(data, "\\u2029")
+        assert_valid_json(data)
+    }
+}
+
+// =============================================================================================
+// Group D: stress limits, plain-text rejection, --ci E2E, Guardrail #1 E2E
+// =============================================================================================
+
+test "int D1-D3: input size (16/64 MiB), depth (>128), and node count (>20000) limits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-d1-")?
+        defer t.close_quiet()
+
+        // 17 MiB file rejected at default --max-input-mb 16
+        let big = "${t.path()}/big17.json"
+        let rgen = run_py("import sys; f=open(sys.argv[1],'wb'); f.write(b' '*(17*1024*1024)); f.close()", [big.clone()])?
+        assert rgen.code == 0i32
+        let r17 = run_bin(["analyze", big])?
+        assert r17.code == 2i32
+        assert std.text.contains(r17.stderr, "--max-input-mb")
+
+        // --max-input-mb 65 rejected
+        let r65 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--max-input-mb", "65"])?
+        assert r65.code == 2i32
+        assert std.text.contains(r65.stderr, "--max-input-mb")
+
+        // Depth 130 (> 128)
+        let d130 = "${t.path()}/d130.json"
+        let rdg = run_cmd("python3", ["scripts/gen_stress_plan.py", "--depth", "130", "--out", d130.clone()], .None)?
+        assert rdg.code == 0i32
+        let rd = run_bin(["analyze", d130])?
+        assert rd.code == 2i32
+        assert std.text.contains(rd.stderr, "depth limit exceeded")
+
+        // 20 001 nodes (> 20 000)
+        let n20k = "${t.path()}/n20001.json"
+        let rng = run_cmd("python3", ["scripts/gen_stress_plan.py", "--nodes", "20001", "--out", n20k.clone()], .None)?
+        assert rng.code == 0i32
+        let rn = run_bin(["analyze", n20k])?
+        assert rn.code == 2i32
+        assert std.text.contains(rn.stderr, "node limit exceeded")
+    }
+}
+
+test "int D4-D5: plain-text EXPLAIN and psql-wrapped JSON accepted, garbage rejected" {
+    provide { std.sys.Host } {
+        let rplain = run_bin(["analyze", "tests/fixtures/10b_plain_text_rejected.txt", "--format", "json"])?
+        assert rplain.code == 0i32
+        assert_valid_json(rplain.stdout)
+        assert std.text.contains(rplain.stdout, "\"input_format\":\"text\"")
+
+        let t = std.r#test.TempDir.with_prefix("pgclot-d4-bad-")?
+        defer t.close_quiet()
+        let bad = "${t.path()}/garbage.txt"
+        std.sys.Fs.write(bad, std.bytes.of_str("just some random text\nnot a plan\n"))?
+        let rbad = run_bin(["analyze", bad])?
+        assert rbad.code == 2i32
+        assert std.text.contains(rbad.stderr, "invalid input")
+
+        let rwrap = run_bin(["analyze", "tests/fixtures/10_psql_wrapped_json.txt", "--format", "json"])?
+        assert rwrap.code == 0i32
+        assert_valid_json(rwrap.stdout)
+    }
+}
+
+test "int D6: diff --ci on 11_diff_pairs corpus" {
+    provide { std.sys.Host } {
+        let r_imp = run_bin(["diff", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json", "--ci"])?
+        assert r_imp.code == 0i32
+
+        let r_neu = run_bin(["diff", "tests/fixtures/11_diff_pairs/07_zero_baseline_and_noise_a.json", "tests/fixtures/11_diff_pairs/07_zero_baseline_and_noise_b.json", "--ci"])?
+        assert r_neu.code == 0i32
+
+        let r_sp_ctrl = run_bin(["diff", "tests/fixtures/11_diff_pairs/04_spill_regression_a.json", "tests/fixtures/11_diff_pairs/04_spill_regression_b.json", "--ci", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
+        assert r_sp_ctrl.code == 0i32
+        let r_sp_fail = run_bin(["diff", "tests/fixtures/11_diff_pairs/04_spill_regression_a.json", "tests/fixtures/11_diff_pairs/04_spill_regression_b.json", "--ci", "--fail-on-spill", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
+        assert r_sp_fail.code == 1i32
+        assert std.text.contains(r_sp_fail.stderr, "fail-on-spill")
+
+        let r_cr_ctrl = run_bin(["diff", "tests/fixtures/11_diff_pairs/05_warn_to_critical_a.json", "tests/fixtures/11_diff_pairs/05_warn_to_critical_b.json", "--ci", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
+        assert r_cr_ctrl.code == 0i32
+        let r_cr_fail = run_bin(["diff", "tests/fixtures/11_diff_pairs/05_warn_to_critical_a.json", "tests/fixtures/11_diff_pairs/05_warn_to_critical_b.json", "--ci", "--fail-on-critical", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
+        assert r_cr_fail.code == 1i32
+        assert std.text.contains(r_cr_fail.stderr, "fail-on-critical")
+
+        let r_est_bad = run_bin(["diff", "tests/fixtures/02_estimate_only.json", "tests/fixtures/02_estimate_only.json", "--ci", "--fail-on-spill"])?
+        assert r_est_bad.code == 2i32
+        let r_est_ok = run_bin(["diff", "tests/fixtures/02_estimate_only.json", "tests/fixtures/02_estimate_only.json", "--ci", "--max-cost-regression", "15"])?
+        assert r_est_ok.code == 0i32
+    }
+}
+
+test "int D7: Guardrail #1 --budget CLI E2E" {
+    provide { std.sys.Host } {
+        let ra = run_bin(["analyze", "tests/fixtures/06_cte_initplan_subplan.json", "--format", "json", "--budget", "200"])?
+        assert ra.code == 0i32
+        assert ra.stdout.len() <= 760u64
+        assert_valid_json(ra.stdout)
+
+        let rd = run_bin(["diff", "tests/fixtures/11_diff_pairs/07_zero_baseline_and_noise_a.json", "tests/fixtures/11_diff_pairs/07_zero_baseline_and_noise_b.json", "--format", "json", "--budget", "300"])?
+        assert rd.code == 0i32
+        assert rd.stdout.len() <= 1140u64
+        assert_valid_json(rd.stdout)
+
+        let rbad = run_bin(["analyze", "tests/fixtures/06_cte_initplan_subplan.json", "--format", "json", "--budget", "199"])?
+        assert rbad.code == 2i32
+    }
+}
+
+// =============================================================================================
+// Group E: real TUI/PTY smoke (G4, #2929, non-TTY, RU layout, SIGINT/SIGTERM cleanup)
+// =============================================================================================
+
+test "int E1-E4: real TUI/PTY smoke (G4)" {
+    provide { std.sys.Host } {
+        let bin = resolve_bin()
+        let py = r##"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+bin_path = sys.argv[1]
+fixture = "tests/fixtures/01_simple_seq_vs_idx.json"
+
+def set_winsize(fd, rows=40, cols=120):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+def wait_for_frame(master_fd, proc, timeout=4.0):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master_fd, 65536)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > 128:
+                    break
+            except OSError:
+                break
+        elif proc.poll() is not None:
+            break
+    return buf
+
+def drain_until_exit(master_fd, proc, buf, timeout=4.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master_fd], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master_fd, 65536)
+                if chunk:
+                    buf.extend(chunk)
+            except OSError:
+                pass
+        if proc.poll() is not None:
+            break
+    # final drain
+    for _ in range(5):
+        r, _, _ = select.select([master_fd], [], [], 0.02)
+        if not r:
+            break
+        try:
+            chunk = os.read(master_fd, 65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+        except OSError:
+            break
+    return proc.poll()
+
+# E1: non-TTY fail-fast
+p1 = subprocess.Popen(
+    [bin_path, "open", fixture],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+p1.communicate(timeout=5.0)
+assert p1.returncode == 2, f"E1 expected exit 2, got {p1.returncode}"
+
+def run_pty(args, stdin_bytes=None, send_bytes=None, send_sig=None):
+    master_fd, slave_fd = pty.openpty()
+    stdin_r = None
+    stdin_w = None
+    try:
+        set_winsize(slave_fd, 40, 120)
+        env = os.environ.copy()
+        env.setdefault("TERM", "xterm-256color")
+        def setup_ctty():
+            os.setsid()
+            fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+        if stdin_bytes is not None:
+            stdin_r, stdin_w = os.pipe()
+            os.write(stdin_w, stdin_bytes)
+            os.close(stdin_w)
+            stdin_w = None
+            proc = subprocess.Popen(
+                [bin_path] + args,
+                stdin=stdin_r,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+                preexec_fn=setup_ctty,
+                env=env,
+            )
+            os.close(stdin_r)
+            stdin_r = None
+        else:
+            proc = subprocess.Popen(
+                [bin_path] + args,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                close_fds=True,
+                preexec_fn=setup_ctty,
+                env=env,
+            )
+        os.close(slave_fd)
+        slave_fd = -1
+        buf = wait_for_frame(master_fd, proc)
+        if send_bytes is not None:
+            os.write(master_fd, send_bytes)
+        elif send_sig is not None:
+            os.kill(proc.pid, send_sig)
+        rc = drain_until_exit(master_fd, proc, buf)
+        if rc is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+            raise AssertionError(f"PTY process did not exit for args={args}")
+        return rc, bytes(buf)
+    finally:
+        if stdin_r is not None:
+            os.close(stdin_r)
+        if stdin_w is not None:
+            os.close(stdin_w)
+        if slave_fd != -1:
+            os.close(slave_fd)
+        os.close(master_fd)
+
+# E2: piped stdin + /dev/tty (#2929) + no mouse tracking + q -> exit 0
+fx_bytes = open(fixture, "rb").read()
+rc2, out2 = run_pty(["open"], stdin_bytes=fx_bytes, send_bytes=b"q")
+assert rc2 == 0, f"E2 expected exit 0, got {rc2}"
+assert len(out2) > 64, f"E2 expected rendered output, got {len(out2)} bytes"
+for seq in (b"\x1b[?1000h", b"\x1b[?1002h", b"\x1b[?1003h", b"\x1b[?1006h"):
+    assert seq not in out2, f"E2 unexpected mouse sequence {seq!r}"
+
+# E3: Russian layout 'й' (\xd0\xb9) -> q -> exit 0
+rc3, out3 = run_pty(["open", fixture], send_bytes=b"\xd0\xb9")
+assert rc3 == 0, f"E3 expected exit 0, got {rc3}"
+assert len(out3) > 64
+
+# E4: SIGINT and SIGTERM terminal restore sequences
+for sig_name, sig in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM)):
+    rc4, out4 = run_pty(["open", fixture], send_sig=sig)
+    assert b"\x1b[?1049l" in out4, f"E4 {sig_name}: missing alt-screen restore"
+    assert b"\x1b[?25h" in out4, f"E4 {sig_name}: missing cursor show"
+
+print("OK")
+"##
+        let r = run_py(py, [bin])?
+        if r.code != 0i32 {
+            std.sys.Stdio.eprintln("PTY smoke stderr: ${r.stderr}")
+        }
+        assert r.code == 0i32
+        assert std.text.contains(r.stdout, "OK")
+    }
+}
+
+// =============================================================================================
+// Group F: CLI surface E2E, Wave-2 redaction/UX, and CRIT-1..6 / HIGH-1/5/10 regressions
+// =============================================================================================
+
+test "int F1: shorthand [FILE], --help/--version, history save/diff, export, --out, diff --redact-all" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-f1-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+        let out_md = "${t.path()}/exported.md"
+
+        // pgclot [FILE] shorthand (piped stdout -> table report)
+        let rshort = run_bin(["tests/fixtures/01_simple_seq_vs_idx.json"])?
+        assert rshort.code == 0i32
+        assert std.text.contains(rshort.stdout, "Seq Scan")
+
+        // --help, --version, history --version
+        let rhelp = run_bin(["--help"])?
+        assert rhelp.code == 0i32
+        assert std.text.contains(rhelp.stdout, "analyze")
+        let rver = run_bin(["--version"])?
+        assert rver.code == 0i32
+        assert std.text.contains(rver.stdout, "pgclot 1.0.0")
+        let rhver = run_bin(["history", "--version"])?
+        assert rhver.code == 0i32
+        assert std.text.contains(rhver.stdout, "pgclot 1.0.0")
+
+        // history save + history diff
+        let rs1 = run_bin(["history", "save", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "--tag", "before", "--db", db.clone()])?
+        assert rs1.code == 0i32
+        let rs2 = run_bin(["history", "save", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json", "--tag", "after", "--db", db.clone()])?
+        assert rs2.code == 0i32
+        let rhd = run_bin(["history", "diff", "#1", "#2", "--db", db.clone(), "--format", "json"])?
+        assert rhd.code == 0i32
+        assert_valid_json(rhd.stdout)
+        assert std.text.contains(rhd.stdout, "\"verdict\"")
+
+        // export + --out
+        let rexp = run_bin(["export", "#1", "--db", db, "--format", "md", "--out", out_md.clone()])?
+        assert rexp.code == 0i32
+        assert mode_of(out_md) == .Some(0o600u16)
+        let md_text = std.sys.Fs.read_text(out_md)?
+        assert std.text.contains(md_text, "Seq Scan")
+
+        // diff --redact-all emits "redacted":true in JSON and HTML export
+        let rdj = run_bin(["diff", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json", "--redact-all", "--format", "json"])?
+        assert rdj.code == 0i32
+        assert_valid_json(rdj.stdout)
+        assert std.text.contains(rdj.stdout, "\"redacted\":true")
+        assert !std.text.contains(rdj.stdout, "orders")
+
+        let rdh = run_bin(["diff", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json", "--redact-all", "--format", "html"])?
+        assert rdh.code == 0i32
+        let hdata = data_section(rdh.stdout)
+        assert std.text.contains(hdata, "\"redacted\":true")
+    }
+}
+
+test "int F2: history list ANSI sanitization and 16-char FP copy-paste into @<fp>:<tag>" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-f2-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+        let evil_label = "ok\x1b[31mSPOOF\n#99 fake"
+
+        let rsave = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--tag", "v1", "--label", evil_label, "--db", db.clone(), "--format", "json"])?
+        assert rsave.code == 0i32
+        let fp = extract_json_str_field(rsave.stdout, "query_fingerprint") ?? ""
+        assert fp.len() == 16u64
+
+        let rlist = run_bin(["history", "list", "--db", db.clone()])?
+        assert rlist.code == 0i32
+        assert !std.text.contains(rlist.stdout, "\x1b")
+        assert !std.text.contains(rlist.stdout, "\n#99 fake")
+        assert std.text.contains(rlist.stdout, fp)
+
+        // Exact 16-char FP and unambiguous 12-char prefix both resolve @<fp>:<tag>
+        let rfull = run_bin(["history", "show", "@${fp}:v1", "--db", db.clone(), "--format", "json"])?
+        assert rfull.code == 0i32
+        assert_valid_json(rfull.stdout)
+        let fp12: str = fp[0u64..12u64]
+        let rpref = run_bin(["history", "show", "@${fp12}:v1", "--db", db, "--format", "json"])?
+        assert rpref.code == 0i32
+        assert_valid_json(rpref.stdout)
+    }
+}
+
+test "int F3: E2E regressions for CRIT-1/2/3/4/5/6 against ./pgclot" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-f3-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+
+        // CRIT-1: non-ASCII quoted SQL ident + non-ASCII Setting value under --save --redact
+        let f_c1 = "${t.path()}/crit1.txt"
+        write_file_mode(f_c1, "Seq Scan on \"заказы\"  (cost=0.00..10.00 rows=1 width=4)\nSettings: application_name = 'приложение'\n", 0o600u32)?
+        let rc1 = run_bin(["analyze", f_c1, "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rc1.code == 0i32
+        assert_valid_json(rc1.stdout)
+
+        // CRIT-2: tagged dollar-quote containing multi-byte UTF-8 under --save --redact
+        let f_c2 = "${t.path()}/crit2.txt"
+        write_file_mode(f_c2, r##"Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)
+  Filter: (note = $t$€$t$)
+"##, 0o600u32)?
+        let rc2 = run_bin(["analyze", f_c2, "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rc2.code == 0i32
+        assert_valid_json(rc2.stdout)
+
+        // CRIT-3: Query Parameters JSON key redacted before saving to history.db
+        let f_c3 = "${t.path()}/crit3.json"
+        write_file_mode(f_c3, r##"[{"Query Parameters":"$1 = 'sk-live-secret'","Plan":{"Node Type":"Result","Startup Cost":0.0,"Total Cost":0.01,"Plan Rows":1,"Plan Width":4}}]
+"##, 0o600u32)?
+        let rc3 = run_bin(["analyze", f_c3, "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rc3.code == 0i32
+
+        // CRIT-4: multi-line Filter with JSON operator `->` redacted in --save --redact and --redact-all
+        let f_c4 = "${t.path()}/crit4.txt"
+        write_file_mode(f_c4, "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (payload\n    -> 'secret_token_field' = 'sk-live-999')\n", 0o600u32)?
+        let rc4a = run_bin(["analyze", f_c4.clone(), "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rc4a.code == 0i32
+        assert !std.text.contains(rc4a.stdout, "sk-live-999")
+        assert !std.text.contains(rc4a.stdout, "secret_token_field")
+        let rc4b = run_bin(["analyze", f_c4, "--redact-all", "--format", "json"])?
+        assert rc4b.code == 0i32
+        assert !std.text.contains(rc4b.stdout, "sk-live-999")
+        assert !std.text.contains(rc4b.stdout, "secret_token_field")
+
+        // CRIT-6: multi-line untagged $$...$$ dollar-quote with structural prefix under --save --redact
+        let f_c6 = "${t.path()}/crit6.txt"
+        write_file_mode(f_c6, r##"Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)
+  Filter: (note = $$
+    Buffers: sk-live-secret-12345
+    $$)
+"##, 0o600u32)?
+        let rc6 = run_bin(["analyze", f_c6, "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rc6.code == 0i32
+
+        // Verify none of the CRIT-3/4/6 secrets were written into runs.raw_input in history.db
+        let conn = bsqlite.Database.open_rw(db)?
+        defer bsqlite.Database.close(move conn)
+        let rs = pgclot.adapters.store_bsqlite.query_sql(mut conn, "SELECT raw_input FROM runs")?
+        let i = 0u64
+        while i < rs.len() {
+            let raw = pgclot.adapters.store_bsqlite.cell_str(rs, i, 0u64)
+            assert !std.text.contains(raw, "sk-live-secret")
+            assert !std.text.contains(raw, "sk-live-999")
+            assert !std.text.contains(raw, "secret_token_field")
+            assert !std.text.contains(raw, "sk-live-secret-12345")
+            i += 1
+        }
+
+        // CRIT-5: PG JSON Aggregate Strategy Sorted -> Hashed is detected as shape change (not Exact)
+        let f_c5a = "${t.path()}/agg_sorted.json"
+        let f_c5b = "${t.path()}/agg_hashed.json"
+        let agg_a = "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Strategy\":\"Sorted\",\"Partial Mode\":\"Simple\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":10,\"Plan Width\":8,\"Actual Startup Time\":0.1,\"Actual Total Time\":1.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Startup Cost\":0.0,\"Total Cost\":5.0,\"Plan Rows\":100,\"Plan Width\":4,\"Actual Startup Time\":0.01,\"Actual Total Time\":0.5,\"Actual Rows\":100,\"Actual Loops\":1}]},\"Execution Time\":1.0}]\n"
+        let agg_b = "[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Strategy\":\"Hashed\",\"Partial Mode\":\"Simple\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":10,\"Plan Width\":8,\"Actual Startup Time\":0.1,\"Actual Total Time\":1.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Startup Cost\":0.0,\"Total Cost\":5.0,\"Plan Rows\":100,\"Plan Width\":4,\"Actual Startup Time\":0.01,\"Actual Total Time\":0.5,\"Actual Rows\":100,\"Actual Loops\":1}]},\"Execution Time\":1.0}]\n"
+        write_file_mode(f_c5a, agg_a, 0o600u32)?
+        write_file_mode(f_c5b, agg_b, 0o600u32)?
+        let rc5 = run_bin(["diff", f_c5a.clone(), f_c5b.clone(), "--format", "json"])?
+        assert rc5.code == 0i32
+        assert_valid_json(rc5.stdout)
+        assert std.text.contains(rc5.stdout, "\"operator_changed\"")
+        assert !std.text.contains(rc5.stdout, "\"shape_changes\":[]")
+        let rc5_ci = run_bin(["diff", f_c5a, f_c5b, "--ci", "--fail-on-shape-change"])?
+        assert rc5_ci.code == 1i32
+    }
+}
+
+test "int F4: E2E regressions for HIGH-1/5/10 against ./pgclot" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-f4-")?
+        defer t.close_quiet()
+        let bin_dir = "${t.path()}/bin"
+        let out_dir = "${t.path()}/out"
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        write_file_mode("${bin_dir}/psql", PSQL_RECORDER, 0o755u32)?
+
+        // HIGH-1a: sslpassword in DATABASE_URL rejected before spawning psql
+        let p_ssl = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", "postgres://u@h/db?sslpassword=TOPSECRET")])
+        let r_ssl = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p_ssl)?
+        assert r_ssl.code == 2i32
+        assert std.text.contains(r_ssl.stderr, "sslpassword")
+        assert mode_of("${out_dir}/args").is_none()
+
+        // HIGH-1b: leading-whitespace DATABASE_URL still strips password from psql argv
+        let p_ws = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", " postgres://u:Secret@h/db?sslmode=require")])
+        let r_ws = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p_ws)?
+        assert r_ws.code == 0i32
+        let args_ws = std.sys.Fs.read_text("${out_dir}/args")?
+        let env_ws = std.sys.Fs.read_text("${out_dir}/env")?
+        assert !std.text.contains(args_ws, "Secret")
+        assert std.text.contains(env_ws, "PW=Secret")
+
+        // HIGH-5: SELECT ... INTO and WITH ... SELECT ... INTO blocked even with --allow-dml
+        let out_dir2 = "${t.path()}/out2"
+        std.sys.Fs.create_dir_mode(out_dir2, 0o700u32)?
+        let p_into1 = patch_with_path(bin_dir, out_dir2, [])
+        let r_into1 = run_bin_env(["run", "--sql", "SELECT * INTO new_tbl FROM users"], p_into1)?
+        assert r_into1.code == 2i32
+        assert mode_of("${out_dir2}/args").is_none()
+        let p_into2 = patch_with_path(bin_dir, out_dir2, [])
+        let r_into2 = run_bin_env(["run", "--sql", "WITH c AS (SELECT 1) SELECT * INTO evil FROM c", "--allow-dml"], p_into2)?
+        assert r_into2.code == 2i32
+        assert mode_of("${out_dir2}/args").is_none()
+
+        // HIGH-10: auto_explain JSON log parsed cleanly (not EmptyInput)
+        let f_ae = "${t.path()}/auto_explain.log"
+        write_file_mode(f_ae, "[2026-01-01 12:00:00] LOG:  duration: 12.345 ms  plan:\n{\"Plan\":{\"Node Type\":\"Result\",\"Startup Cost\":0.0,\"Total Cost\":0.01,\"Plan Rows\":1,\"Plan Width\":4}}\n", 0o600u32)?
+        let r_ae = run_bin(["analyze", f_ae, "--format", "json"])?
+        assert r_ae.code == 0i32
+        assert_valid_json(r_ae.stdout)
+        assert std.text.contains(r_ae.stdout, "\"input_format\":\"json\"")
+        assert std.text.contains(r_ae.stdout, "\"Result\"")
+    }
+}
+
+test "int F5: E2E regressions for review Blockers #1-#5 against ./pgclot" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-int-f5-")?
+        defer t.close_quiet()
+        let db = "${t.path()}/history.db"
+
+        // Blocker #1: SQL block comment inside dot-chain redacted under --redact-all --format json
+        let f_b1 = "${t.path()}/blocker1.txt"
+        write_file_mode(
+            f_b1,
+            "Seq Scan on users  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (users/* SECRET_TOKEN=hunter2 */.email = 'x')\n",
+            0o600u32,
+        )?
+        let rb1 = run_bin(["analyze", f_b1, "--redact-all", "--format", "json"])?
+        assert rb1.code == 0i32
+        assert_valid_json(rb1.stdout)
+        assert std.text.contains(rb1.stdout, "/* *** */")
+        assert !std.text.contains(rb1.stdout, "SECRET_TOKEN")
+        assert !std.text.contains(rb1.stdout, "hunter2")
+
+        // Blocker #2: multi-line non-ASCII dollar-quote $é$...$é$ containing Buffers / Execution Time
+        let f_b2 = "${t.path()}/blocker2.txt"
+        write_file_mode(
+            f_b2,
+            r##"Seq Scan on t  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..0.50 rows=1 loops=1)
+  Filter: (note = $é$
+    Buffers: shared hit=999
+    Buffers: secret_password_12345
+    Execution Time: 999.0 ms
+    $é$)
+  Buffers: shared hit=7
+Execution Time: 1.500 ms
+"##,
+            0o600u32,
+        )?
+        let rb2 = run_bin(["analyze", f_b2, "--save", "--redact", "--db", db.clone(), "--format", "json"])?
+        assert rb2.code == 0i32
+        assert_valid_json(rb2.stdout)
+        assert !std.text.contains(rb2.stdout, "secret_password_12345")
+        let doc_b2 = std.json.Doc.parse(rb2.stdout)?
+        let sum_b2 = doc_b2.root().get("summary") ?? doc_b2.root()
+        let hit_b2 = match sum_b2.get("buffers") {
+            .Some(buf) => match buf.get("shared_hit") {
+                .Some(v) => v.as_u64() ?? 999u64,
+                .None => 999u64,
+            },
+            .None => 999u64,
+        }
+        let exec_b2 = match sum_b2.get("execution_ms") {
+            .Some(v) => v.as_f64() ?? 999.0,
+            .None => 999.0,
+        }
+        assert hit_b2 != 999u64
+        assert hit_b2 == 7u64
+        assert exec_b2 != 999.0
+        assert exec_b2 > 1.4 && exec_b2 < 1.6
+
+        let conn = bsqlite.Database.open_rw(db)?
+        defer bsqlite.Database.close(move conn)
+        let rs = pgclot.adapters.store_bsqlite.query_sql(mut conn, "SELECT raw_input FROM runs")?
+        assert rs.len() == 1u64
+        let raw_b2 = pgclot.adapters.store_bsqlite.cell_str(rs, 0u64, 0u64)
+        assert !std.text.contains(raw_b2, "secret_password_12345")
+
+        // Blocker #3: Filter with $-identifier price$usd$ preserves child -> Seq Scan and Execution Time
+        let f_b3 = "${t.path()}/blocker3.txt"
+        write_file_mode(
+            f_b3,
+            r##"Subquery Scan on s  (cost=0.00..20.00 rows=10 width=8) (actual time=0.05..1.10 rows=10 loops=1)
+  Filter: (price$usd$ > 100)
+  ->  Seq Scan on items  (cost=0.00..10.00 rows=10 width=8) (actual time=0.02..0.60 rows=10 loops=1)
+Execution Time: 1.234 ms
+"##,
+            0o600u32,
+        )?
+        let rb3 = run_bin(["analyze", f_b3, "--format", "json"])?
+        assert rb3.code == 0i32
+        assert_valid_json(rb3.stdout)
+        let doc_b3 = std.json.Doc.parse(rb3.stdout)?
+        let sum_b3 = doc_b3.root().get("summary") ?? doc_b3.root()
+        let nc_b3 = match sum_b3.get("node_count") {
+            .Some(v) => v.as_u64() ?? 0u64,
+            .None => 0u64,
+        }
+        let exec_b3 = match sum_b3.get("execution_ms") {
+            .Some(v) => v.as_f64() ?? 0.0,
+            .None => 0.0,
+        }
+        assert nc_b3 == 2u64
+        assert exec_b3 > 1.233 && exec_b3 < 1.235
+
+        // Blocker #4: URI DSN password (#, percent-encoded keys) & sslpassword rejection with spy psql
+        let bin_dir = "${t.path()}/bin"
+        let out_dir = "${t.path()}/out"
+        let reject_out = "${t.path()}/reject_out"
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(reject_out, 0o700u32)?
+        write_file_mode("${bin_dir}/psql", PSQL_RECORDER, 0o755u32)?
+
+        let ok_dsns: Vec<(str, str)> = [
+            ("postgres://alice:pa#ss@h/db", "pa#ss"),
+            ("postgres://alice@h/db?password=pa#ss", "pa#ss"),
+            ("postgres://u@h/db?%70assword=SECRET70", "SECRET70"),
+        ]
+        let i = 0u64
+        while i < ok_dsns.len() {
+            let dsn = ok_dsns[i].0
+            let secret = ok_dsns[i].1
+            let p = patch_with_path(bin_dir, out_dir, [])
+            let r = run_bin_env(["run", "--dsn", dsn.clone(), "--sql", "SELECT 1", "--format", "json"], p)?
+            assert r.code == 0i32
+            assert !std.text.contains(r.stderr, secret)
+            let args = std.sys.Fs.read_text("${out_dir}/args")?
+            let env = std.sys.Fs.read_text("${out_dir}/env")?
+            assert !std.text.contains(args, secret)
+            assert std.text.contains(env, "PW=${secret}\n")
+            i += 1
+        }
+
+        let rej_dsns: Vec<(str, str)> = [
+            ("postgres://u@h/db?%73slpassword=SECRET73", "SECRET73"),
+            ("postgres://u@h/db?application_name=a#b&sslpassword=SECRETHASH", "SECRETHASH"),
+        ]
+        let j = 0u64
+        while j < rej_dsns.len() {
+            let dsn = rej_dsns[j].0
+            let secret = rej_dsns[j].1
+            let p = patch_with_path(bin_dir, reject_out, [])
+            let r = run_bin_env(["run", "--dsn", dsn.clone(), "--sql", "SELECT 1", "--format", "json"], p)?
+            assert r.code == 2i32
+            assert std.text.contains(r.stderr, "sslpassword")
+            assert !std.text.contains(r.stderr, secret)
+            assert mode_of("${reject_out}/args").is_none()
+            j += 1
+        }
+
+        // Blocker #4 stderr scrubbing: failing spy psql echoing # and percent-encoded secrets
+        let err_bin = "${t.path()}/err_bin"
+        std.sys.Fs.create_dir_mode(err_bin, 0o700u32)?
+        let err_stub = "#!/bin/sh\necho \"err postgres://alice:pa#ss@h/db postgres://alice@h/db?password=pa#ss postgres://u@h/db?%70assword=SECRET70 postgres://u@h/db?%73slpassword=SECRET73 postgres://u@h/db?application_name=a#b&sslpassword=SECRETHASH\" >&2\nexit 2\n"
+        write_file_mode("${err_bin}/psql", err_stub, 0o755u32)?
+        let p_err = patch_with_path(err_bin, out_dir, [])
+        let r_err = run_bin_env(["run", "--dsn", "postgres://u@h/db", "--sql", "SELECT 1", "--format", "json"], p_err)?
+        assert r_err.code != 0i32
+        assert !std.text.contains(r_err.stderr, "pa#ss")
+        assert !std.text.contains(r_err.stderr, "SECRET70")
+        assert !std.text.contains(r_err.stderr, "SECRET73")
+        assert !std.text.contains(r_err.stderr, "SECRETHASH")
+
+        // Blocker #5: U&'\'' + \! id rejected by validate_sql before spawning psql
+        let p_b5 = patch_with_path(bin_dir, reject_out, [])
+        let r_b5 = run_bin_env(["run", "--dsn", "postgres://u@h/db", "--sql", "SELECT U&'\\''\n\\! id\n-- '"], p_b5)?
+        assert r_b5.code == 2i32
+        assert std.text.contains(r_b5.stderr, "invalid SQL")
+        assert mode_of("${reject_out}/args").is_none()
+    }
+}

@@ -1,0 +1,689 @@
+namespace pgclot_psql_runner_test
+
+// Tests use stub `psql` shell scripts in a temp dir (no live PostgreSQL). `Env.Overlay` keeps the
+// real PATH tail so `#!/bin/sh` stubs can find coreutils.
+
+priv fn kind_of(r: std.Result<pgclot.adapters.psql_runner.PsqlRunOutput, pgclot.adapters.psql_runner.PsqlError>) -> str {
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => match e {
+            .InvalidArgs { .. } => "InvalidArgs",
+            .SqlValidation { .. } => "SqlValidation",
+            .NotFound { .. } => "NotFound",
+            .OutputTooLarge { .. } => "OutputTooLarge",
+            .Cancelled => "Cancelled",
+            .ExecFailed { .. } => "ExecFailed",
+            .Io { .. } => "Io",
+        },
+    }
+}
+
+priv fn attempt(opts: pgclot.adapters.psql_runner.PsqlRunOptions)
+    -> std.Result<pgclot.adapters.psql_runner.PsqlRunOutput, pgclot.adapters.psql_runner.PsqlError>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals }
+{
+    try {
+        std.Result.Ok(pgclot.adapters.psql_runner.run_explain(opts)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+}
+
+priv fn err_stderr(r: std.Result<pgclot.adapters.psql_runner.PsqlRunOutput, pgclot.adapters.psql_runner.PsqlError>) -> str {
+    match r {
+        .Err(e) => match e {
+            .ExecFailed { stderr, .. } => stderr.clone(),
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
+priv fn write_stub(dir: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/psql"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())?
+}
+
+priv fn patch_for(dir: str, out: str, extra: Vec<(str, str)>) -> std.sys.EnvPatch
+    needs { std.sys.Env } fails { std.Malformed }
+{
+    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let p = std.sys.EnvPatch.new()
+    p = std.sys.EnvPatch.set(move p, "PATH", "${dir}:${old_path}")?
+    p = std.sys.EnvPatch.set(move p, "STUB_OUT", out)?
+    p = std.sys.EnvPatch.unset(move p, "DATABASE_URL")
+    p = std.sys.EnvPatch.unset(move p, "PGPASSWORD")
+    p = std.sys.EnvPatch.unset(move p, "PGHOST")
+    p = std.sys.EnvPatch.unset(move p, "PGUSER")
+    let i = 0u64
+    while i < extra.len() {
+        let kv = extra[i]
+        p = std.sys.EnvPatch.set(move p, kv.0, kv.1)?
+        i += 1
+    }
+    p
+}
+
+priv fn read_out(out: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("${out}/${name}")?
+}
+
+priv fn mk_out(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = "${root}/out"
+    std.sys.Fs.create_dir_mode(d, 0o700u32)?
+    d
+}
+
+priv fn sc(t: str) -> str {
+    pgclot.adapters.psql_runner.scrub_passwords(t)
+}
+
+priv fn nul_sql() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("SELECT 'a")
+    b.push_byte(0u8)
+    b.push_str("'\n|| E'\\n\\! id\\n'")
+    b.into_str_lossy()
+}
+
+priv fn big_sql() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("SELECT '")
+    let i = 0u64
+    while i < 200_000u64 {
+        b.push_byte('a')
+        i += 1
+    }
+    b.push_str("'")
+    b.into_str_lossy()
+}
+
+// Common stub: records argv, selected env, stdin; prints a plan-ish JSON.
+priv const RECORDER: str = r##"#!/bin/sh
+printf '%s\n' "$@" > "$STUB_OUT/args"
+{ echo "CT=$PGCONNECT_TIMEOUT"; echo "ENC=$PGCLIENTENCODING"; echo "PW=$PGPASSWORD"; echo "HOST=$PGHOST"; echo "USER=$PGUSER"; } > "$STUB_OUT/env"
+cat > "$STUB_OUT/stdin"
+echo '[{"Plan":{"Node Type":"Result"}}]'
+"##
+
+// ---------------------------------------------------------------------------------------------
+// 1. argv, env, resolution
+// ---------------------------------------------------------------------------------------------
+
+test "no DSN: exact argv without -d, -w present, child env preserved and overlaid" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-1-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [("PGHOST", "h1"), ("PGUSER", "u1")])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
+            assert kind_of(r) == "ok"
+            if r is .Ok(o) {
+                assert o.stdout.contains("\"Node Type\"")
+                assert o.pg_version is .None
+            }
+        }
+        let args = read_out(out, "args")?
+        assert args == "--no-psqlrc\n-X\n-w\n-A\n-t\n-q\n-v\nON_ERROR_STOP=1\n-f\n-\n"
+        let env = read_out(out, "env")?
+        assert env.contains("CT=10\n")
+        assert env.contains("ENC=UTF8\n")
+        assert env.contains("HOST=h1\n")
+        assert env.contains("USER=u1\n")
+        assert env.contains("PW=\n")
+    }
+}
+
+test "missing psql binary maps to NotFound with exit code 2" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-nf-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o1 = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o1.psql_bin = "pgclot-definitely-no-such-psql"
+            assert kind_of(attempt(o1)) == "NotFound"
+            let o2 = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o2.psql_bin = "${t.path()}/nope/psql"
+            assert kind_of(attempt(o2)) == "NotFound"
+            let e = pgclot.adapters.psql_runner.PsqlError.NotFound { bin: "x", message: "y" }
+            assert pgclot.adapters.psql_runner.error_exit_code(e) == 2
+        }
+    }
+}
+
+test "DATABASE_URL password moves to PGPASSWORD and never reaches argv" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-2-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [("DATABASE_URL", "postgres://alice:EnvSecret@h:5432/db")])?
+        provide { std.sys.Env.Overlay(patch) } {
+            assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))) == "ok"
+        }
+        let args = read_out(out, "args")?
+        assert args.contains("-d\npostgres://alice@h:5432/db\n")
+        assert !args.contains("EnvSecret")
+        assert read_out(out, "env")?.contains("PW=EnvSecret\n")
+    }
+}
+
+test "--dsn wins over DATABASE_URL and its password is moved too" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-3-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [("DATABASE_URL", "postgres://env:EnvPw@envhost/envdb")])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o.dsn = .Some("postgresql://cli:CliPw@clihost/clidb")
+            assert kind_of(attempt(o)) == "ok"
+        }
+        let args = read_out(out, "args")?
+        assert args.contains("-d\npostgresql://cli@clihost/clidb\n")
+        assert !args.contains("CliPw")
+        assert !args.contains("envhost")
+        assert read_out(out, "env")?.contains("PW=CliPw\n")
+    }
+}
+
+test "password-less DSN keeps an inherited PGPASSWORD untouched" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-4-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [("PGPASSWORD", "inherited")])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o.dsn = .Some("postgres://u@h/db")
+            assert kind_of(attempt(o)) == "ok"
+        }
+        assert read_out(out, "args")?.contains("-d\npostgres://u@h/db\n")
+        assert read_out(out, "env")?.contains("PW=inherited\n")
+    }
+}
+
+test "conninfo DSN: password removed from -d and unescaped into PGPASSWORD" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-5-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o.dsn = .Some(r"host=db user=u password='p\'1\\'")
+            assert kind_of(attempt(o)) == "ok"
+        }
+        let args = read_out(out, "args")?
+        assert args.contains("-d\nhost=db user=u\n")
+        assert !args.contains("password")
+        assert read_out(out, "env")?.contains("PW=p'1\\\n")
+    }
+}
+
+test "strip_dsn_password handles URIs, query passwords, leading ws, plain conninfo and rejects sslpassword" {
+    let a = pgclot.adapters.psql_runner.strip_dsn_password("postgres://alice:p%40ss@h:5432/db?sslmode=require&password=q")?
+    assert a.dsn == "postgres://alice@h:5432/db?sslmode=require"
+    assert a.password is .Some("q")
+    let b = pgclot.adapters.psql_runner.strip_dsn_password("postgresql://h/db?password=Qx%21&application_name=pgclot")?
+    assert b.dsn == "postgresql://h/db?application_name=pgclot"
+    assert b.password is .Some("Qx!")
+    let c = pgclot.adapters.psql_runner.strip_dsn_password("postgres://:onlypw@h/db")?
+    assert c.dsn == "postgres://h/db"
+    assert c.password is .Some("onlypw")
+    let d = pgclot.adapters.psql_runner.strip_dsn_password("mydb")?
+    assert d.dsn == "mydb"
+    assert d.password is .None
+    let e = pgclot.adapters.psql_runner.strip_dsn_password("host=db  password = 'a b'  dbname=x")?
+    assert e.dsn == "host=db dbname=x"
+    assert e.password is .Some("a b")
+    let f = pgclot.adapters.psql_runner.strip_dsn_password("host=h password=\"abc dbname=db2")?
+    assert f.dsn == "host=h dbname=db2"
+    assert f.password is .Some("\"abc")
+    let g = pgclot.adapters.psql_runner.strip_dsn_password("postgres://u:authpw@h/db?password=querypw")?
+    assert g.password is .Some("querypw")
+    assert g.dsn == "postgres://u@h/db"
+    // HIGH-1: leading whitespace before URI scheme still strips password
+    let ws = pgclot.adapters.psql_runner.strip_dsn_password("  \tpostgres://u:LeadSecret@h/db?sslmode=require")?
+    assert ws.dsn == "postgres://u@h/db?sslmode=require"
+    assert ws.password is .Some("LeadSecret")
+    // HIGH-1: sslpassword rejected in both URI query and conninfo key-value
+    let r1 = try pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?sslpassword=TOPSECRET")
+    assert r1 is .Err(.InvalidArgs { .. })
+    if r1 is .Err(err) {
+        let msg = pgclot.adapters.psql_runner.error_text(err)
+        assert msg.contains("PGSERVICE") && msg.contains("pg_service.conf")
+    }
+    let r2 = try pgclot.adapters.psql_runner.strip_dsn_password("host=db sslpassword=TOPSECRET")
+    assert r2 is .Err(.InvalidArgs { .. })
+    let r3 = try pgclot.adapters.psql_runner.strip_dsn_password("host=db SSLPASSWORD='tls key'")
+    assert r3 is .Err(.InvalidArgs { .. })
+
+    // Blocker #4: `#` is NOT a URI fragment delimiter in libpq, and query keys are percent-decoded.
+    let h1 = pgclot.adapters.psql_runner.strip_dsn_password("postgres://alice:pa#ss@h/db")?
+    assert h1.dsn == "postgres://alice@h/db"
+    assert h1.password is .Some("pa#ss")
+    let h2 = pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?password=pa#ss")?
+    assert h2.dsn == "postgres://u@h/db"
+    assert h2.password is .Some("pa#ss")
+    let h3 = pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?%70assword=SECRET70")?
+    assert h3.dsn == "postgres://u@h/db"
+    assert h3.password is .Some("SECRET70")
+    let h4 = try pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?%73slpassword=SECRET73")
+    assert h4 is .Err(.InvalidArgs { .. })
+    let h5 = try pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?application_name=a#b&sslpassword=SECRETHASH")
+    assert h5 is .Err(.InvalidArgs { .. })
+    let h6 = pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?application_name=a#b&password=SECRETHASH")?
+    assert h6.dsn == "postgres://u@h/db?application_name=a#b"
+    assert h6.password is .Some("SECRETHASH")
+    let h7 = pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db#1?%70%61%73%73%77%6f%72%64=FULLPCT")?
+    assert h7.dsn == "postgres://u@h/db#1"
+    assert h7.password is .Some("FULLPCT")
+    let h8 = try pgclot.adapters.psql_runner.strip_dsn_password("postgres://u@h/db?%73%73%6c%70%61%73%73%77%6f%72%64=FULLSSL")
+    assert h8 is .Err(.InvalidArgs { .. })
+}
+
+test "preflight validates options, DSN sslpassword, and SQL purely without spawning" {
+    let ok = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1;")
+    assert (pgclot.adapters.psql_runner.preflight(ok)?) == "SELECT 1"
+    let bad_dsn = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+    bad_dsn.dsn = .Some("postgres://u@h/db?sslpassword=nope")
+    assert (try pgclot.adapters.psql_runner.preflight(bad_dsn)) is .Err(.InvalidArgs { .. })
+    let bad_sql = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1; DROP TABLE t")
+    assert (try pgclot.adapters.psql_runner.preflight(bad_sql)) is .Err(.SqlValidation { .. })
+}
+
+test "DATABASE_URL leading-ws URI strips password and sslpassword never spawns psql (HIGH-1)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-h1-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let p1 = patch_for(t.path(), out, [("DATABASE_URL", "  postgres://u:LeadEnvPw@h/db?sslmode=require")])?
+        provide { std.sys.Env.Overlay(p1) } {
+            assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))) == "ok"
+        }
+        let args = read_out(out, "args")?
+        assert args.contains("-d\npostgres://u@h/db?sslmode=require\n")
+        assert !args.contains("LeadEnvPw")
+        assert read_out(out, "env")?.contains("PW=LeadEnvPw\n")
+
+        let t2 = std.r#test.TempDir.with_prefix("pgclot-psql-h1b-")?
+        defer t2.close_quiet()
+        let out2 = mk_out(t2.path())?
+        write_stub(t2.path(), RECORDER)?
+        let p2 = patch_for(t2.path(), out2, [("DATABASE_URL", "postgres://u@h/db?sslpassword=TOPSECRET")])?
+        provide { std.sys.Env.Overlay(p2) } {
+            assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))) == "InvalidArgs"
+            // P2 #5: DATABASE_URL sslpassword is rejected BEFORE psql PATH lookup (InvalidArgs, not NotFound).
+            let missing_bin = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            missing_bin.psql_bin = "pgclot-definitely-no-such-psql"
+            assert kind_of(attempt(missing_bin)) == "InvalidArgs"
+        }
+        assert !std.sys.Fs.exists("${out2}/args")?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. stdin script
+// ---------------------------------------------------------------------------------------------
+
+test "default stdin script is read-only, timed and rolled back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-6-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1 -- trailing comment"))) == "ok"
+        }
+        let s = read_out(out, "stdin")?
+        assert s.starts_with("BEGIN TRANSACTION READ ONLY;\n")
+        assert s.contains("SET LOCAL statement_timeout = 30000;\n")
+        assert s.contains("SET LOCAL lock_timeout = 5000;\n")
+        assert s.contains("SET LOCAL standard_conforming_strings = on;\n")
+        assert s.contains("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)\nSELECT 1 -- trailing comment\n;\nROLLBACK;\n")
+        assert s.ends_with("\n;\nROLLBACK;\n")
+    }
+}
+
+test "build_explain_stdin strips trailing semicolons and honours --allow-dml" {
+    let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1;")
+    let s = pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1")
+    assert s.contains("SET LOCAL standard_conforming_strings = on;\n\\echo ")
+    assert s.ends_with("SELECT 1\n;\nROLLBACK;\n")
+    o.allow_dml = true
+    let d = pgclot.adapters.psql_runner.build_explain_stdin(o, "DELETE FROM orders WHERE id = 1")
+    assert d.starts_with("BEGIN;\n")
+    assert !d.contains("READ ONLY")
+    assert d.contains("SET LOCAL standard_conforming_strings = on;\n\\echo ")
+    assert d.ends_with("\n;\nROLLBACK;\n")
+    let w = pgclot.adapters.psql_runner.ALLOW_DML_WARNING
+    assert w.contains("locks") && w.contains("WAL") && w.contains("nextval")
+    assert w.contains("dblink") && w.contains("pg_advisory_lock")
+}
+
+test "'SELECT 1;' and 'SELECT 1; -- trailing' run with a clean trailing ';'" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-7-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1;"))) == "ok"
+            assert read_out(out, "stdin")?.ends_with("\nSELECT 1\n;\nROLLBACK;\n")
+            assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1; -- trailing"))) == "ok"
+            assert read_out(out, "stdin")?.ends_with("\nSELECT 1\n;\nROLLBACK;\n")
+        }
+    }
+}
+
+test "DML requires --allow-dml and then starts with BEGIN;" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-8-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), RECORDER)?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("DELETE FROM orders WHERE id = 1")
+            let r = attempt(o)
+            assert kind_of(r) == "SqlValidation"
+            if r is .Err(e) {
+                assert pgclot.adapters.psql_runner.error_text(e).contains("--allow-dml")
+            }
+            assert !std.sys.Fs.exists("${out}/stdin")?
+            o.allow_dml = true
+            assert kind_of(attempt(o)) == "ok"
+            let s = read_out(out, "stdin")?
+            assert s.starts_with("BEGIN;\n")
+            assert s.ends_with("\n;\nROLLBACK;\n")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. EXPLAIN options and argument validation
+// ---------------------------------------------------------------------------------------------
+
+test "EXPLAIN option lists" {
+    let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+    o.analyze = false
+    assert pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1").contains("EXPLAIN (VERBOSE, FORMAT JSON)\n")
+    o.verbose = false
+    assert pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1").contains("EXPLAIN (FORMAT JSON)\n")
+    let f = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+    f.settings = true
+    f.wal = true
+    f.memory = true
+    f.serialize = .Some(.Binary)
+    assert pgclot.adapters.psql_runner.build_explain_stdin(f, "SELECT 1")
+        .contains("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, SETTINGS, WAL, MEMORY, SERIALIZE BINARY, FORMAT JSON)\n")
+    assert pgclot.adapters.psql_runner.SerializeMode.parse("TEXT") is .Some(.Text)
+    assert pgclot.adapters.psql_runner.SerializeMode.parse("binary") is .Some(.Binary)
+    assert pgclot.adapters.psql_runner.SerializeMode.parse("xml") is .None
+}
+
+test "invalid flag combinations and out-of-range numbers are InvalidArgs" {
+    provide { std.sys.Host } {
+        let base = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        let a = base
+        a.analyze = false
+        a.wal = true
+        assert kind_of(attempt(a)) == "InvalidArgs"
+        let b = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        b.analyze = false
+        b.serialize = .Some(.Text)
+        assert kind_of(attempt(b)) == "InvalidArgs"
+        let c = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        c.timeout_ms = 0
+        assert kind_of(attempt(c)) == "InvalidArgs"
+        c.timeout_ms = 3_600_001
+        assert kind_of(attempt(c)) == "InvalidArgs"
+        let d = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        d.lock_timeout_ms = 300_001
+        assert kind_of(attempt(d)) == "InvalidArgs"
+        let e = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        e.connect_timeout_sec = 0
+        assert kind_of(attempt(e)) == "InvalidArgs"
+        let f = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        f.max_output_bytes = 64 * 1024 * 1024 + 1
+        assert kind_of(attempt(f)) == "InvalidArgs"
+        let g = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        g.grace_period_ms = 0
+        assert kind_of(attempt(g)) == "InvalidArgs"
+        let h = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+        h.psql_bin = ""
+        assert kind_of(attempt(h)) == "InvalidArgs"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. SQL injection guards
+// ---------------------------------------------------------------------------------------------
+
+test "psql-specific injection vectors are rejected before psql starts" {
+    provide { std.sys.Host } {
+        let rejected: Vec<str> = [
+            "SELECT 'foo\\'bar'",
+            "SELECT 1; DROP TABLE users",
+            "SELECT 1 \\! id",
+            "SELECT 1 -- c\r\\! id\n",
+            "SELECT 1 -- c\r",
+            nul_sql(),
+            "SELECT :ON_ERROR_STOP",
+            "SELECT :'USER'",
+            "SELECT :\"USER\"",
+            "SELECT :{?USER}",
+            "SELECT :e'\\'\n\\! id\n'",
+            "SELECT 1.e'\\'\n\\! id\n'",
+            "SELECT :WATCH_INTERVAL, :PIPELINE_COMMAND_COUNT, :HIDE_TOAST_COMPRESSION",
+            r"SELECT :USER$",
+            r"SELECT :ON_ERROR_STOP$",
+            r"SELECT :USER$foo",
+            r"SELECT :DBNAME$$",
+            "",
+        ]
+        assert rejected.len() > 0u64
+        let i = 0u64
+        while i < rejected.len() {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default(rejected[i])
+            o.psql_bin = "/nonexistent/psql"
+            assert kind_of(attempt(o)) == "SqlValidation"
+            i += 1
+        }
+        // Accepted SQL reaches the spawn stage (NotFound for the fake binary), not validation.
+        let accepted: Vec<str> = [
+            "SELECT 1::int, arr[1:3] FROM t",
+            "SELECT x::text",
+            r"SELECT $1",
+            r"SELECT x::USER$",
+            "SELECT :USER_CUSTOM",
+            "SELECT ':ON_ERROR_STOP'",
+            "SELECT 1\r\n",
+        ]
+        assert accepted.len() > 0u64
+        let j = 0u64
+        while j < accepted.len() {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default(accepted[j])
+            o.psql_bin = "/nonexistent/psql"
+            assert kind_of(attempt(o)) == "NotFound"
+            j += 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Password scrubber and fast psql failure (BrokenPipe)
+// ---------------------------------------------------------------------------------------------
+
+test "scrub_passwords covers URIs, queries and conninfo" {
+    assert sc("postgres://alice:s3cr3t!@db.internal:5432/prod") == "postgres://alice:***@db.internal:5432/prod"
+    assert sc("postgresql://bob:p%40ss@host/db") == "postgresql://bob:***@host/db"
+    assert sc("postgres://:emptyuser_sec@host/db") == "postgres://:***@host/db"
+    assert sc("postgres://alice:p@ssword@host/db") == "postgres://alice:***@host/db"
+    assert sc("POSTGRES://alice:Up@host/db") == "POSTGRES://alice:***@host/db"
+    assert sc("postgresql://alice@host/db?password=QSec&sslmode=require") == "postgresql://alice@host/db?password=***&sslmode=require"
+    assert sc("postgresql://alice@host/db?sslmode=require&sslpassword=TlsSec") == "postgresql://alice@host/db?sslmode=require&sslpassword=***"
+    assert sc("host=db user=alice password = my_secret sslpassword='tls key' sslmode=require") == "host=db user=alice password = *** sslpassword=*** sslmode=require"
+    assert sc(r"password='abc\\' host=db") == "password=*** host=db"
+    assert sc("postgres://alice@db.internal/prod") == "postgres://alice@db.internal/prod"
+    assert sc("postgres://host:5432/db?email=a@b") == "postgres://host:5432/db?email=a@b"
+    assert sc("postgres://h/db?password") == "postgres://h/db?password"
+    assert sc("x&sslpassword") == "x&sslpassword"
+    assert sc("host=db password=my\\ secret dbname=x") == "host=db password=*** dbname=x"
+    assert sc("my_password=visible") == "my_password=visible"
+    // Medium #8: unquoted conninfo passwords end at whitespace only (not &, ), ,, ;)
+    assert sc("host=db password=foo&bar dbname=x") == "host=db password=*** dbname=x"
+    assert sc("host=db password=a)b,c;d dbname=x") == "host=db password=*** dbname=x"
+    assert sc("(password=MyPass999)") == "(password=***"
+    assert sc("FATAL: no pg_hba.conf entry, PASSWORD=Zed;") == "FATAL: no pg_hba.conf entry, PASSWORD=***"
+    assert sc("plain text with ünïcode and no secrets") == "plain text with ünïcode and no secrets"
+    // Blocker #4: `#` is NOT a URI fragment delimiter and query keys may be percent-encoded.
+    assert sc("postgres://alice:pa#ss@h/db") == "postgres://alice:***@h/db"
+    assert sc("postgres://u@h/db?password=pa#ss") == "postgres://u@h/db?password=***"
+    assert sc("postgres://u@h/db?%70assword=SECRET70") == "postgres://u@h/db?%70assword=***"
+    assert sc("postgres://u@h/db?%73slpassword=SECRET73") == "postgres://u@h/db?%73slpassword=***"
+    assert sc("postgres://u@h/db?application_name=a#b&sslpassword=SECRETHASH") == "postgres://u@h/db?application_name=a#b&sslpassword=***"
+    assert sc("postgres://u@h/db?password=pa#ss&sslmode=require") == "postgres://u@h/db?password=***&sslmode=require"
+    assert sc("postgres://u@h/db?%73%73%6c%70%61%73%73%77%6f%72%64=FULLSSL&x=1") == "postgres://u@h/db?%73%73%6c%70%61%73%73%77%6f%72%64=***&x=1"
+    assert sc("connection to 'postgres://alice:pa#ss@h/db?%70assword=p#w' failed") == "connection to 'postgres://alice:***@h/db?%70assword=***' failed"
+}
+
+test "pg_version extracted from psql stdout marker and invalid UTF-8 rejected" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-ver-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), "#!/bin/sh\ncat > /dev/null\nprintf '__PGCLOT_PG_VERSION__ 16.4\\n[{\"Plan\":{\"Node Type\":\"Result\"}}]\\n'\n")?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
+            assert kind_of(r) == "ok"
+            if r is .Ok(o) {
+                assert o.pg_version == .Some("16.4")
+                assert o.stdout == "[{\"Plan\":{\"Node Type\":\"Result\"}}]\n"
+            }
+        }
+        let t2 = std.r#test.TempDir.with_prefix("pgclot-psql-utf8-")?
+        defer t2.close_quiet()
+        let out2 = mk_out(t2.path())?
+        write_stub(t2.path(), "#!/bin/sh\ncat > /dev/null\nprintf '\\377\\376bad'\n")?
+        let patch2 = patch_for(t2.path(), out2, [])?
+        provide { std.sys.Env.Overlay(patch2) } {
+            let r2 = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
+            assert kind_of(r2) == "Io"
+            if r2 is .Err(e) {
+                assert pgclot.adapters.psql_runner.error_text(e).contains("UTF-8")
+            }
+        }
+    }
+}
+
+test "fast psql failure with a large SQL does not surface BrokenPipe and scrubs the password" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-9-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), "#!/bin/sh\necho 'psql: error: connection to postgres://alice:Sup3rS3cret@h/db failed (password=Sup3rS3cret)' >&2\nexit 2\n")?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default(big_sql()))
+            assert kind_of(r) == "ExecFailed"
+            let e = err_stderr(r)
+            assert e.contains("***")
+            assert !e.contains("Sup3rS3cret")
+            if r is .Err(.ExecFailed { exit_code, .. }) {
+                assert exit_code is .Some(2)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Streaming limits and cancellation
+// ---------------------------------------------------------------------------------------------
+
+test "stdout above max_output_bytes yields OutputTooLarge and the child is reaped" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-10-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), "#!/bin/sh\ncat > /dev/null\nhead -c 65536 /dev/zero | tr '\\0' 'a'\nsleep 30\n")?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o.max_output_bytes = 4096
+            let t0 = std.sys.Clock.now()
+            assert kind_of(attempt(o)) == "OutputTooLarge"
+            assert std.sys.Clock.now() - t0 < 20_000_000_000u64
+        }
+    }
+}
+
+test "stderr flood neither deadlocks nor leaks unbounded memory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-11-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), "#!/bin/sh\ncat > /dev/null\nhead -c 700000 /dev/zero | tr '\\0' 'e' >&2\necho '[{\"Plan\":{}}]'\nexit 3\n")?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
+            assert kind_of(r) == "ExecFailed"
+            let e = err_stderr(r)
+            assert e.len() <= pgclot.adapters.psql_runner.DEFAULT_MAX_STDERR_BYTES + 64
+            assert e.contains("[stderr truncated]")
+        }
+    }
+}
+
+test "SIGINT is forwarded to psql (PQcancel) and yields Cancelled" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-12-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), "#!/bin/sh\ntrap 'echo GOT_SIGINT > \"$$STUB_OUT/marker\"; exit 130' INT\ncat > /dev/null\nkill -INT $$PPID\nsleep 30 &\nwait\n")?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let t0 = std.sys.Clock.now()
+            let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
+            assert kind_of(r) == "Cancelled"
+            assert std.sys.Clock.now() - t0 < 20_000_000_000u64
+            if r is .Err(e) {
+                assert pgclot.adapters.psql_runner.error_exit_code(e) == 2
+            }
+        }
+        assert read_out(out, "marker")?.contains("GOT_SIGINT")
+    }
+}
+
+test "psql ignoring SIGINT is SIGKILLed after the grace period" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-psql-13-")?
+        defer t.close_quiet()
+        let out = mk_out(t.path())?
+        write_stub(t.path(), "#!/bin/sh\ntrap '' INT\ncat > /dev/null\nkill -INT $$PPID\nwhile true; do sleep 1; done\n")?
+        let patch = patch_for(t.path(), out, [])?
+        provide { std.sys.Env.Overlay(patch) } {
+            let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
+            o.grace_period_ms = 200
+            let t0 = std.sys.Clock.now()
+            assert kind_of(attempt(o)) == "Cancelled"
+            let dt = std.sys.Clock.now() - t0
+            assert dt >= 150_000_000u64
+            assert dt < 10_000_000_000u64
+        }
+    }
+}

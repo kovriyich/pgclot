@@ -1,0 +1,243 @@
+namespace pgclot_core
+
+// Public modules exported by this package:
+// - pgclot_core.model (domain model and CoreError)
+// - pgclot_core.sql_lex (PostgreSQL SQL/expression lexer and SQL validator)
+// - pgclot_core.parse_json (EXPLAIN FORMAT JSON parser and psql wrapper stripper)
+// - pgclot_core.parse_text (native plain-text EXPLAIN parser, PG 14-18)
+// - pgclot_core.metrics_time (plan tree flattening, parallel/CTE/InitPlan time math)
+// - pgclot_core.metrics (buffers, I/O, summary, top bottlenecks, compute_metrics)
+// - pgclot_core.fingerprint (pure-Blood SHA-256 and query_fingerprint)
+// - pgclot_core.advice (15 deterministic heuristics: evaluate_advice, attach_advice)
+// - pgclot_core.diff_match (3-pass plan node matching, node_diffs, shape_changes, rebuild_diff_labels)
+// - pgclot_core.diff (diff_plans: diff_summary, advice diff, verdict table)
+// - pgclot_core.redact (--redact / --redact-all single-pass redaction and lossless JSON redaction)
+// - pgclot_core.format_md (--format md / --format table renderers)
+// - pgclot_core.budget_json (RFC 8259 JSON and progressive --budget serializer)
+
+pub struct MetaContext {
+    pub run_id: Option<i64>,
+    pub query_fingerprint: Option<str>,
+    pub fp_source: Option<pgclot_core.model.FpSource>,
+    pub tags: Vec<str>,
+    pub label: Option<str>,
+    pub pg_version: Option<str>,
+}
+
+pub fn MetaContext.default() -> MetaContext {
+    let tags: Vec<str> = []
+    MetaContext {
+        run_id: .None,
+        query_fingerprint: .None,
+        fp_source: .None,
+        tags,
+        label: .None,
+        pg_version: .None,
+    }
+}
+
+pub struct AnalyzeOptions {
+    pub sql: Option<str>,
+    pub redact: pgclot_core.redact.RedactMode,
+    pub max_input_bytes: u64,
+    pub meta_overrides: MetaContext,
+}
+
+pub fn AnalyzeOptions.default() -> AnalyzeOptions {
+    AnalyzeOptions {
+        sql: .None,
+        redact: .None,
+        max_input_bytes: pgclot_core.model.DEFAULT_MAX_INPUT_BYTES,
+        meta_overrides: MetaContext.default(),
+    }
+}
+
+pub struct DiffRequest {
+    pub ref_a: str,
+    pub ref_b: str,
+    pub diff_opts: pgclot_core.model.DiffOptions,
+    pub redact: pgclot_core.redact.RedactMode,
+}
+
+pub fn core_version() -> str { "1.0.0" }
+
+pub fn analyze_input(
+    raw_input: str,
+    opts: AnalyzeOptions,
+) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let limit = pgclot_core.parse_json.effective_limit(opts.max_input_bytes)
+    if raw_input.len() == 0u64 {
+        fail pgclot_core.model.CoreError.EmptyInput
+    }
+    if raw_input.len() > limit {
+        fail pgclot_core.model.CoreError.InputTooLarge {
+            size_bytes: raw_input.len(),
+            limit_bytes: limit,
+        }
+    }
+    let parse_opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: opts.max_input_bytes }
+    let raw = try {
+        pgclot_core.parse_json.parse_explain_json(raw_input, parse_opts)?
+    } catch {
+        e => {
+            let try_text = match e {
+                .PlainTextUnsupported => true,
+                .InvalidJson { .. } => pgclot_core.parse_text.looks_like_text_explain(raw_input),
+                _ => false,
+            }
+            if try_text {
+                pgclot_core.parse_text.parse_explain_text(raw_input, parse_opts)?
+            } else {
+                fail e
+            }
+        },
+    }
+    let plan = pgclot_core.metrics.compute_metrics_with_sql(raw, opts.sql)
+    plan = pgclot_core.advice.attach_advice(move plan)
+    let ov = opts.meta_overrides
+    if ov.run_id is .Some(rid) {
+        plan.meta.run_id = .Some(rid)
+    }
+    if ov.query_fingerprint is .Some(qfp) {
+        plan.meta.query_fingerprint = qfp.clone()
+    }
+    if ov.fp_source is .Some(fps) {
+        plan.meta.fp_source = fps
+    }
+    if ov.tags.len() > 0u64 {
+        plan.meta.tags = ov.tags.clone()
+    }
+    if ov.label is .Some(lbl) {
+        plan.meta.label = lbl.clone()
+    }
+    if ov.pg_version is .Some(pgv) {
+        plan.meta.pg_version = pgv.clone()
+    }
+    if opts.redact != .None {
+        plan = pgclot_core.redact.redact_analysis(move plan, opts.redact)
+    }
+    plan
+}
+
+pub fn diff_analyses_with_plans(
+    plan_a: pgclot_core.model.AnalysisResult,
+    plan_b: pgclot_core.model.AnalysisResult,
+    req: DiffRequest,
+) -> pgclot_core.redact.RedactedDiff {
+    let d = pgclot_core.diff.diff_plans(
+        plan_a,
+        req.ref_a,
+        plan_b,
+        req.ref_b,
+        req.diff_opts,
+    )
+    let rd = pgclot_core.redact.redact_diff_with_plans(move d, plan_a, plan_b, req.redact)
+    if req.redact != .None {
+        rd.diff.redacted = true
+    }
+    rd
+}
+
+pub fn diff_analyses(
+    plan_a: pgclot_core.model.AnalysisResult,
+    plan_b: pgclot_core.model.AnalysisResult,
+    req: DiffRequest,
+) -> pgclot_core.model.DiffResult {
+    diff_analyses_with_plans(plan_a, plan_b, req).diff
+}
+
+pub fn redact_analysis(
+    move plan: pgclot_core.model.AnalysisResult,
+    mode: pgclot_core.redact.RedactMode,
+) -> pgclot_core.model.AnalysisResult {
+    pgclot_core.redact.redact_analysis(move plan, mode)
+}
+
+pub fn redact_diff_with_plans(
+    move diff: pgclot_core.model.DiffResult,
+    plan_a: pgclot_core.model.AnalysisResult,
+    plan_b: pgclot_core.model.AnalysisResult,
+    mode: pgclot_core.redact.RedactMode,
+) -> pgclot_core.redact.RedactedDiff {
+    let rd = pgclot_core.redact.redact_diff_with_plans(move diff, plan_a, plan_b, mode)
+    if mode != .None {
+        rd.diff.redacted = true
+    }
+    rd
+}
+
+pub fn format_analysis_json(
+    plan: pgclot_core.model.AnalysisResult,
+    budget: Option<u64>,
+) -> str fails { pgclot_core.model.CoreError } {
+    pgclot_core.budget_json.serialize_analysis_json(plan, budget)?
+}
+
+pub fn format_diff_json(
+    diff: pgclot_core.model.DiffResult,
+    budget: Option<u64>,
+) -> str fails { pgclot_core.model.CoreError } {
+    pgclot_core.budget_json.serialize_diff_json(diff, budget)?
+}
+
+pub fn format_analysis_md(
+    plan: pgclot_core.model.AnalysisResult,
+    opts: pgclot_core.format_md.FormatOptions,
+) -> str {
+    pgclot_core.format_md.render_analysis_md(plan, opts)
+}
+
+pub fn format_analysis_table(
+    plan: pgclot_core.model.AnalysisResult,
+    opts: pgclot_core.format_md.FormatOptions,
+) -> str {
+    pgclot_core.format_md.render_analysis_table(plan, opts)
+}
+
+pub fn format_diff_md(
+    diff: pgclot_core.model.DiffResult,
+    opts: pgclot_core.format_md.FormatOptions,
+) -> str {
+    pgclot_core.format_md.render_diff_md(diff, opts)
+}
+
+pub fn format_diff_table(
+    diff: pgclot_core.model.DiffResult,
+    opts: pgclot_core.format_md.FormatOptions,
+) -> str {
+    pgclot_core.format_md.render_diff_table(diff, opts)
+}
+
+pub fn validate_sql_for_run(sql: str, allow_dml: bool) -> str fails { pgclot_core.model.CoreError } {
+    pgclot_core.sql_lex.validate_sql_for_run(sql, allow_dml)?
+}
+
+pub fn validate_redact_with_save(
+    mode: pgclot_core.redact.RedactMode,
+    save: bool,
+) fails { pgclot_core.model.CoreError } {
+    pgclot_core.redact.validate_redact_with_save(mode, save)?
+}
+
+pub fn redact_raw_json_for_save(
+    raw_input: str,
+    max_input_bytes: u64,
+) -> str fails { pgclot_core.model.CoreError } {
+    pgclot_core.redact.redact_raw_json_literals(raw_input, max_input_bytes)?
+}
+
+pub fn redact_raw_input_for_save(
+    raw_input: str,
+    input_format: str,
+    max_input_bytes: u64,
+) -> str fails { pgclot_core.model.CoreError } {
+    if input_format == "text" {
+        pgclot_core.redact.redact_raw_text_literals(raw_input, max_input_bytes)?
+    } else {
+        pgclot_core.redact.redact_raw_json_literals(raw_input, max_input_bytes)?
+    }
+}
+
+pub fn redact_sql_for_save(sql: str) -> str {
+    pgclot_core.redact.redact_sql_literals(sql)
+}

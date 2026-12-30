@@ -1,0 +1,304 @@
+namespace pgclot_core_sql_lex_test
+
+priv fn run_ok(sql: str, allow_dml: bool) -> bool {
+    try {
+        let _ = pgclot_core.sql_lex.validate_sql_for_run(sql, allow_dml)?
+        true
+    } catch {
+        pgclot_core.model.CoreError.SqlValidationError { .. } => false,
+        other => {
+            let _ = other
+            false
+        },
+    }
+}
+
+priv fn redact_opts() -> pgclot_core.sql_lex.RewriteOptions {
+    pgclot_core.sql_lex.RewriteOptions {
+        string_placeholder: "'***'",
+        number_placeholder: "<N>",
+        uuid_placeholder: "'***'",
+        param_placeholder: .None,
+        collapse_in_lists: true,
+        lowercase_idents: false,
+        drop_comments: false,
+        collapse_whitespace: false,
+    }
+}
+
+priv fn count_tokens(tokens: Vec<pgclot_core.sql_lex.Token>, kind: pgclot_core.sql_lex.TokenKind) -> u64 {
+    let n = 0u64
+    for t in tokens {
+        if t.kind == kind {
+            n += 1
+        }
+    }
+    n
+}
+
+test "backslash inside standard strings is rejected" {
+    assert !run_ok(r"SELECT 'foo\' ; DROP TABLE users; --'", false)
+    assert !run_ok(r"SELECT 'c:\path'", false)
+    assert run_ok(r"SELECT 'it''s ok'", false)
+    assert run_ok(r"SELECT E'it\'s ok \\ test'", false)
+    assert !run_ok(r"SELECT E'unterminated\'", false)
+}
+
+test "nested comments, dollar quotes and parameters" {
+    assert run_ok(r"/* outer /* inner ; DROP */ still */ SELECT 1", false)
+    assert !run_ok(r"/* outer /* inner */", false)
+    assert run_ok(r"SELECT $tag$semi;colon and \$tag$", false)
+    assert run_ok(r"SELECT $$a; \ b$$", false)
+    assert !run_ok(r"SELECT $tag$unclosed", false)
+    assert run_ok(r"SELECT $1 + $2", false)
+    let toks = pgclot_core.sql_lex.tokenize(r"SELECT $1 + $2", .StrictSql)?
+    assert count_tokens(toks, .Param) == 2u64
+}
+
+test "quoted identifiers preserve case and reject unterminated" {
+    let sql = r#"SELECT "col;name""quoted" FROM "MyTable""#
+    assert run_ok(sql, false)
+    let norm = pgclot_core.sql_lex.normalize_sql(sql)
+    assert norm.contains(r#""MyTable""#)
+    assert norm.contains(r#""col;name""quoted""#)
+    assert !run_ok(r#"SELECT "unclosed"#, false)
+}
+
+test "psql meta-commands and multi statements are rejected" {
+    assert !run_ok(r"SELECT 1 \! id", false)
+    assert !run_ok(r"SELECT 1 \g | cat", false)
+    assert !run_ok("SELECT 1; SELECT 2", false)
+    assert !run_ok("SELECT 1;;", false)
+    assert run_ok("SELECT 1; -- trailing", false)
+    assert run_ok("SELECT 1 -- comment", false)
+    let stripped = pgclot_core.sql_lex.validate_sql_for_run("SELECT 1; -- trailing", false)?
+    assert stripped == "SELECT 1"
+}
+
+test "whitelist allows read statements and gates DML on allow_dml" {
+    assert run_ok("SELECT 1", false)
+    assert run_ok("WITH x AS (SELECT 1) SELECT * FROM x", false)
+    assert run_ok("TABLE t", false)
+    assert run_ok("VALUES (1)", false)
+    assert !run_ok("INSERT INTO t VALUES (1)", false)
+    assert !run_ok("UPDATE t SET a = 1", false)
+    assert !run_ok("DELETE FROM t", false)
+    assert !run_ok("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", false)
+    assert run_ok("INSERT INTO t VALUES (1)", true)
+    assert run_ok("UPDATE t SET a = 1", true)
+    assert run_ok("DELETE FROM t", true)
+    assert run_ok("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE", true)
+    let dml_msg_ok = try {
+        let _ = pgclot_core.sql_lex.validate_sql_for_run("DELETE FROM t", false)?
+        false
+    } catch {
+        e => e.display().contains("--allow-dml"),
+    }
+    assert dml_msg_ok
+    assert !run_ok("DROP TABLE t", true)
+    assert !run_ok("TRUNCATE t", true)
+    assert !run_ok("COPY t TO PROGRAM 'id'", true)
+    assert !run_ok("DO $$ BEGIN END $$", true)
+    assert !run_ok("SET work_mem = '1MB'", true)
+    assert !run_ok("EXPLAIN SELECT 1", true)
+}
+
+test "bare uuid literals tokenize and normalize" {
+    let uuid = "550e8400-e29b-41d4-a716-446655440000"
+    assert pgclot_core.sql_lex.is_uuid_literal(uuid)
+    assert !pgclot_core.sql_lex.is_uuid_literal("550e8400-e29b-41d4-a716-44665544000")
+    let sql = "SELECT * FROM t WHERE id = 550e8400-e29b-41d4-a716-446655440000"
+    let toks = pgclot_core.sql_lex.tokenize(sql, .StrictSql)?
+    assert count_tokens(toks, .UuidLit) == 1u64
+    for t in toks {
+        if t.kind == .UuidLit {
+            assert t.text == uuid
+            assert t.end - t.start == 36u64
+        }
+    }
+    let prefixed = "SELECT * FROM t WHERE prefix_550e8400-e29b-41d4-a716-446655440000 = 1"
+    let ptoks = pgclot_core.sql_lex.tokenize(prefixed, .StrictSql)?
+    assert count_tokens(ptoks, .UuidLit) == 0u64
+    let norm = pgclot_core.sql_lex.normalize_sql(sql)
+    assert norm.contains("?")
+    assert !norm.contains("550e8400")
+    let pred = pgclot_core.sql_lex.extract_predicate_tokens("(id = 550e8400-e29b-41d4-a716-446655440000)")
+    assert pred.contains("?")
+    let red = pgclot_core.sql_lex.rewrite_sql_literals(
+        "SELECT * FROM t WHERE id = 550e8400-e29b-41d4-a716-446655440000",
+        redact_opts(),
+    )
+    assert red.contains("'***'")
+    assert !red.contains("550e8400")
+}
+
+test "arrays and safe punctuation work in run validation, normalize and redact" {
+    assert run_ok("SELECT ARRAY[1, 2, 3]", false)
+    assert run_ok("SELECT arr[1:3] FROM t", false)
+    assert run_ok("SELECT * FROM t WHERE id = ANY ('{1,2,3}'::int[])", false)
+
+    assert pgclot_core.sql_lex.normalize_sql("SELECT ARRAY[1, 2, 3]") == "select array[?, ?, ?]"
+    assert pgclot_core.sql_lex.normalize_sql("SELECT arr[1:3] FROM t") == "select arr[?:?] from t"
+    assert pgclot_core.sql_lex.normalize_sql("SELECT * FROM t WHERE id = ANY ('{1,2,3}'::int[])")
+        == "select * from t where id = any (?::int[])"
+
+    let red = pgclot_core.sql_lex.rewrite_sql_literals(
+        "SELECT * FROM t WHERE id = ANY ('{1,2,3}'::int[])",
+        redact_opts(),
+    )
+    assert red == "SELECT * FROM t WHERE id = ANY ('***'::int[])"
+}
+
+test "normalize collapses literals comments and IN lists" {
+    let a = pgclot_core.sql_lex.normalize_sql("SELECT * FROM T WHERE ID IN (1, 2, 3) /* c */")
+    let b = pgclot_core.sql_lex.normalize_sql("select * from t where id in (99)")
+    assert a == b
+    assert a == "select * from t where id in ( ? )"
+
+    let u1 = pgclot_core.sql_lex.normalize_sql("SELECT * FROM t WHERE x = 'a' -- c")
+    let u2 = pgclot_core.sql_lex.normalize_sql("select * from t where x = 'zzzz'")
+    assert u1 == u2
+
+    let red_nums = pgclot_core.sql_lex.rewrite_sql_literals("IN (10, 20, 30)", redact_opts())
+    assert red_nums == "IN (<N>)"
+    let red_strs = pgclot_core.sql_lex.rewrite_sql_literals("IN ('a', 'b')", redact_opts())
+    assert red_strs == "IN ('***')"
+    let red_neg = pgclot_core.sql_lex.rewrite_sql_literals("-42", redact_opts())
+    assert red_neg == "<N>"
+    let red_params = pgclot_core.sql_lex.rewrite_sql_literals("$0 + $1", redact_opts())
+    assert red_params == "$0 + $1"
+}
+
+test "extract predicate tokens canonicalizes operators and literals" {
+    let toks = pgclot_core.sql_lex.extract_predicate_tokens("(A.ID = 42 AND status = 'paid'::text)")
+    let got = std.text.join(toks, " ")
+    assert got == "a . id = ? and status = ? :: text"
+}
+
+test "multibyte utf8 input never traps in tokenizer or normalizer" {
+    assert pgclot_core.sql_lex.is_uuid_literal("550e8400-e29b-41d4-a716-446655440000")
+    let sql = "SELECT * FROM t WHERE name = 'aПривет мир'"
+    let norm = pgclot_core.sql_lex.normalize_sql(sql)
+    assert norm == "select * from t where name = ?"
+    assert run_ok(sql, false)
+    let sql2 = "SELECT * FROM t WHERE note = '😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀'"
+    assert pgclot_core.sql_lex.normalize_sql(sql2) == "select * from t where note = ?"
+    assert pgclot_core.sql_lex.validate_sql_for_run(sql2, false)? == sql2
+    let toks = pgclot_core.sql_lex.tokenize(sql2, .StrictSql)?
+    assert count_tokens(toks, .StringLit) == 1u64
+}
+
+test "with prefixed dml and writable ctes require allow_dml" {
+    assert !run_ok("WITH x AS (SELECT 1) DELETE FROM users", false)
+    assert !run_ok("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", false)
+    assert !run_ok("WITH d AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM d", false)
+    assert !run_ok("WITH d AS (UPDATE users SET a = 1 RETURNING *) SELECT * FROM d", false)
+    assert !run_ok("WITH d AS (MERGE INTO users USING s ON users.id = s.id WHEN MATCHED THEN DELETE) SELECT * FROM d", false)
+    assert !run_ok("WITH a AS (WITH b AS (DELETE FROM users RETURNING *) SELECT * FROM b) SELECT 1", false)
+    assert run_ok("WITH x AS (SELECT 1) SELECT * FROM x", false)
+    assert run_ok("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SELECT * FROM t", false)
+    assert run_ok("WITH x(a) AS MATERIALIZED (SELECT 1) SELECT * FROM x", false)
+    assert run_ok("WITH x AS NOT MATERIALIZED (SELECT 1) SELECT * FROM x", false)
+    assert run_ok("WITH x AS (SELECT 1) DELETE FROM users", true)
+    assert run_ok("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d", true)
+    assert !run_ok("WITH x AS (SELECT 1) DROP TABLE users", true)
+}
+
+test "recursive cte search and cycle clauses are accepted" {
+    assert run_ok("WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 5) SEARCH DEPTH FIRST BY n SET ord SELECT * FROM t", false)
+    assert run_ok("WITH RECURSIVE t(n) AS (SELECT 1) SEARCH BREADTH FIRST BY n SET ord SELECT * FROM t", false)
+    assert run_ok("WITH RECURSIVE t(id, link) AS (SELECT 1, 2) CYCLE id SET is_cycle USING path SELECT * FROM t", false)
+    assert run_ok("WITH RECURSIVE t(id, link) AS (SELECT 1, 2) CYCLE id SET is_cycle TO 'Y' DEFAULT 'N' USING path SELECT * FROM t", false)
+    assert run_ok("WITH RECURSIVE t(id, link) AS (SELECT 1, 2) SEARCH BREADTH FIRST BY id SET ord CYCLE id SET is_cycle TO true DEFAULT false USING path SELECT * FROM t", false)
+    assert run_ok("WITH RECURSIVE a AS (SELECT 1) SEARCH DEPTH FIRST BY x SET o, b AS (SELECT 2) SELECT * FROM a, b", false)
+    assert !run_ok("WITH RECURSIVE t(n) AS (SELECT 1) SEARCH DEPTH FIRST BY n SET o DELETE FROM users", false)
+    assert !run_ok("WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET c USING p DELETE FROM users", false)
+    assert run_ok("WITH RECURSIVE t(n) AS (SELECT 1) SEARCH DEPTH FIRST BY n SET o DELETE FROM users", true)
+    assert run_ok("WITH RECURSIVE t(id, link) AS (SELECT 1, 2) CYCLE id SET is_cycle TO 'Y'::text DEFAULT 'N'::character varying(1) USING path SELECT * FROM t", false)
+}
+
+test "HIGH-5: SELECT INTO blocked unconditionally, parenthesized UNION and prefixed strings accepted" {
+    assert !run_ok("SELECT * INTO new_tbl FROM users", false)
+    assert !run_ok("SELECT * INTO new_tbl FROM users", true)
+    assert !run_ok("SELECT * INTO TEMP TABLE new_tbl FROM users", true)
+    assert !run_ok("WITH c AS (SELECT 1) SELECT * INTO evil FROM c", false)
+    assert !run_ok("WITH c AS (SELECT 1) SELECT * INTO evil FROM c", true)
+    assert !run_ok("(SELECT * INTO evil FROM users)", true)
+    assert !run_ok("(SELECT 1) UNION (SELECT * INTO evil FROM users)", true)
+    assert !run_ok("WITH c AS (SELECT * INTO evil FROM users) SELECT * FROM c", true)
+    // Valid uses of `into` as qualified column or quoted identifier still pass
+    assert run_ok("SELECT t.into FROM t", false)
+    assert run_ok(r#"SELECT "into" FROM t"#, false)
+    assert run_ok("SELECT 'into' FROM t", false)
+    // Parenthesized queries & UNION
+    assert run_ok("(SELECT 1) UNION (SELECT 2)", false)
+    assert run_ok("(SELECT 1) UNION ALL (SELECT 2) ORDER BY 1 LIMIT 5", false)
+    assert !run_ok("(DELETE FROM users)", false)
+    assert run_ok("(DELETE FROM users)", true)
+    assert !run_ok("(DROP TABLE users)", true)
+    // Prefixed PG string literals: U&'...', B'...', X'...', N'...'
+    assert run_ok(r"SELECT U&'hello', U&'d!0061t' UESCAPE '!', B'0101', X'DEADBEEF', N'hello'", false)
+    assert pgclot_core.sql_lex.normalize_sql(r"SELECT U&'d\0061t', B'0101', X'FF', N'hi'")
+        == "select ?, ?, ?, ?"
+    let ptoks = pgclot_core.sql_lex.tokenize(r"SELECT U&'hello', B'01', X'FF', N'ok'", .StrictSql)?
+    assert count_tokens(ptoks, .StringLit) == 4u64
+}
+
+test "Blocker #5: U&'...' forbids backslash in StrictSql while allowing U&\"...\" and Expression mode" {
+    assert !run_ok(r"SELECT U&'d\0061t'", false)
+    assert !run_ok(r"SELECT U&'foo\' || U&'\! id'", false)
+    assert !run_ok(r"SELECT u&'bar\'", false)
+    assert run_ok(r"SELECT U&'safe''quote'", false)
+    assert run_ok(r"SELECT U&'d!0061t' UESCAPE '!'", false)
+    // U&"..." is a double-quoted identifier where standard_conforming_strings does not apply
+    assert run_ok(r#"SELECT U&"d\0061t" FROM t"#, false)
+    // Expression mode still tokenizes U&'...' with backslash for EXPLAIN parsing/redaction
+    let etoks = pgclot_core.sql_lex.tokenize(r"U&'d\0061t'", .Expression)?
+    assert count_tokens(etoks, .StringLit) == 1u64
+}
+
+test "Blocker #3 & P2 #1: $-identifiers, non-ASCII dollar tags, and trailing-dot scientific floats" {
+    // Identifiers containing $ tokenize as single Ident, never DollarString
+    let id_toks = pgclot_core.sql_lex.tokenize(r"SELECT price$usd$, col1$eur$, café$тег$ FROM t", .StrictSql)?
+    assert count_tokens(id_toks, .DollarString) == 0u64
+    let saw_price = false
+    for t in id_toks {
+        if t.kind == .Ident && t.text == r"price$usd$" {
+            saw_price = true
+        }
+    }
+    assert saw_price
+
+    // Non-ASCII dollar-quote tags tokenize as DollarString
+    let dq_toks = pgclot_core.sql_lex.tokenize(r"SELECT $é$hello$é$, $тег$world$тег$", .StrictSql)?
+    assert count_tokens(dq_toks, .DollarString) == 2u64
+
+    // Trailing-dot scientific floats tokenize as single NumberLit
+    let flt_toks = pgclot_core.sql_lex.tokenize("SELECT 123.e42, 123.E+42, 123.e-4_2, 0.e10, 1_000.e+2", .StrictSql)?
+    assert count_tokens(flt_toks, .NumberLit) == 5u64
+    assert count_tokens(flt_toks, .Dot) == 0u64
+    assert pgclot_core.sql_lex.normalize_sql("SELECT 123.e42, 123.E-5") == "select ?, ?"
+    assert pgclot_core.sql_lex.rewrite_sql_literals("SELECT 123.e42", redact_opts()) == "SELECT <N>"
+
+    // Range operator (123..456) and dot-ident (1.a, 1.email) are NOT broken
+    let rng_toks = pgclot_core.sql_lex.tokenize("123..456", .Expression)?
+    assert count_tokens(rng_toks, .NumberLit) == 2u64
+    assert count_tokens(rng_toks, .Dot) == 2u64
+    let dot_a = pgclot_core.sql_lex.tokenize("1.a", .Expression)?
+    assert count_tokens(dot_a, .NumberLit) == 1u64
+    assert count_tokens(dot_a, .Dot) == 1u64
+    assert count_tokens(dot_a, .Ident) == 1u64
+    let dot_email = pgclot_core.sql_lex.tokenize("1.email", .Expression)?
+    assert count_tokens(dot_email, .NumberLit) == 1u64
+    assert count_tokens(dot_email, .Dot) == 1u64
+    assert count_tokens(dot_email, .Ident) == 1u64
+}
+
+test "HIGH-12: PG 16+ numeric literals tokenize cleanly without swallowing keywords" {
+    let toks = pgclot_core.sql_lex.tokenize("SELECT 0x7FFF, 0X_FF_00, 0o755, 0b1010_0101, 1_234_567, 1_234.5_6e+1_0", .StrictSql)?
+    assert count_tokens(toks, .NumberLit) == 6u64
+    assert pgclot_core.sql_lex.normalize_sql("SELECT 0x7FFF, 0o755, 0b1010, 1_234_567")
+        == "select ?, ?, ?, ?"
+    let glued = pgclot_core.sql_lex.rewrite_sql_literals("SELECT 1from users", redact_opts())
+    assert glued == "SELECT <N>from users"
+}

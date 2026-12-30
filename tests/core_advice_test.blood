@@ -1,0 +1,281 @@
+namespace pgclot_core_advice_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze(s: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let raw = pgclot_core.parse_json.parse_explain_json(s, pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 })?
+    pgclot_core.metrics.compute_metrics(raw)
+}
+
+priv fn fixture(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    analyze(read_fixture(name)?)?
+}
+
+priv fn count(advs: Vec<pgclot_core.model.Advice>, code: str) -> u64 {
+    let c = 0u64
+    for a in advs {
+        if a.code == code {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn find(advs: Vec<pgclot_core.model.Advice>, code: str) -> pgclot_core.model.Advice {
+    for a in advs {
+        if a.code == code {
+            return a.clone()
+        }
+    }
+    pgclot_core.model.Advice {
+        code: "NONE",
+        severity: .Info,
+        node_id: .None,
+        title: "",
+        detail: "",
+        metric_value: 0.0,
+    }
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d < 0.000001 } else { d < 0.000001 }
+}
+
+// Plan: Append(100ms) with a target node taking `ms` and a filler scan taking the rest.
+// `extra` holds additional target fields (comma-prefixed pieces are included by the caller).
+priv fn wrap(node_type: str, ms: f64, rows: u64, loops: u64, parent_rel: str, extra: str) -> str {
+    let filler = 100.0 - ms
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Append\",\"Actual Total Time\":100.0,\"Actual Rows\":10,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    s.push("{\"Node Type\":\"Nested Loop\",\"Parent Relationship\":\"Member\",\"Actual Total Time\":")
+    s.push("${filler}")
+    s.push(",\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":[")
+    s.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"filler\",\"Actual Total Time\":0.1,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},")
+    s.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"filler2\",\"Actual Total Time\":0.1,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1}]},")
+    s.push("{\"Node Type\":\"")
+    s.push(node_type)
+    s.push("\",\"Parent Relationship\":\"")
+    s.push(parent_rel)
+    s.push("\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Actual Total Time\":")
+    s.push("${ms}")
+    s.push(",\"Actual Rows\":")
+    s.push_u64(rows)
+    s.push(",\"Actual Loops\":")
+    s.push_u64(loops)
+    s.push(",\"Plan Rows\":")
+    s.push_u64(rows)
+    s.push(extra)
+    s.push("}]}}]")
+    s
+}
+
+priv fn adv(node_type: str, ms: f64, extra: str) -> Vec<pgclot_core.model.Advice> fails { pgclot_core.model.CoreError } {
+    pgclot_core.advice.evaluate_advice(analyze(wrap(node_type, ms, 100u64, 1u64, "Member", extra))?)
+}
+
+test "TEMP_DISK_SPILL thresholds and metric priority" {
+    let a = adv("Sort", 10.0, ",\"Sort Space Type\":\"Disk\",\"Sort Space Used\":64")?
+    assert count(a, "TEMP_DISK_SPILL") == 1u64
+    assert find(a, "TEMP_DISK_SPILL").severity == .Critical
+    assert approx(find(a, "TEMP_DISK_SPILL").metric_value, 65536.0)
+    let b = adv("Hash", 10.0, ",\"Hash Batches\":2")?
+    assert count(b, "TEMP_DISK_SPILL") == 1u64
+    assert approx(find(b, "TEMP_DISK_SPILL").metric_value, 2.0)
+    let c = adv("Sort", 10.0, ",\"Temp Written Blocks\":128,\"Sort Space Type\":\"Disk\",\"Sort Space Used\":64")?
+    assert approx(find(c, "TEMP_DISK_SPILL").metric_value, 128.0 * 8192.0)
+    let d = adv("Sort", 10.0, ",\"Temp Written Blocks\":127,\"Sort Space Type\":\"Memory\",\"Hash Batches\":1")?
+    assert count(d, "TEMP_DISK_SPILL") == 0u64
+}
+
+test "SEQ_SCAN_LARGE thresholds" {
+    let w = adv("Seq Scan", 10.0, ",\"Actual Rows\":2000,\"Rows Removed by Filter\":10000")?
+    assert find(w, "SEQ_SCAN_LARGE").severity == .Warn
+    let t = adv("Seq Scan", 15.0, ",\"Actual Rows\":2000,\"Rows Removed by Filter\":10000")?
+    assert find(t, "SEQ_SCAN_LARGE").severity == .Critical
+    let b = adv("Seq Scan", 10.0, ",\"Shared Read Blocks\":1280,\"Rows Removed by Filter\":10000,\"Actual Rows\":2000")?
+    assert find(b, "SEQ_SCAN_LARGE").severity == .Critical
+    let n1 = adv("Seq Scan", 10.0, ",\"Actual Rows\":2100,\"Rows Removed by Filter\":7900")?
+    assert count(n1, "SEQ_SCAN_LARGE") == 0u64
+    let n2 = adv("Seq Scan", 10.0, ",\"Actual Rows\":1,\"Rows Removed by Filter\":9999")?
+    assert count(n2, "SEQ_SCAN_LARGE") == 0u64
+}
+
+test "ROW_ESTIMATE_SKEW thresholds" {
+    let c = analyze(wrap("Seq Scan", 10.0, 1000u64, 1u64, "Member", ",\"Plan Rows\":10"))?
+    assert true
+    let r1 = pgclot_core.advice.evaluate_advice(c)
+    assert find(r1, "ROW_ESTIMATE_SKEW").severity == .Critical
+    let r2 = pgclot_core.advice.evaluate_advice(analyze(wrap("Seq Scan", 10.0, 500u64, 1u64, "Member", ",\"Plan Rows\":50"))?)
+    assert find(r2, "ROW_ESTIMATE_SKEW").severity == .Warn
+    let r3 = pgclot_core.advice.evaluate_advice(analyze(wrap("Seq Scan", 10.0, 499u64, 1u64, "Member", ",\"Plan Rows\":49"))?)
+    assert count(r3, "ROW_ESTIMATE_SKEW") == 0u64
+    let r4 = pgclot_core.advice.evaluate_advice(analyze(wrap("Seq Scan", 10.0, 1000u64, 0u64, "Member", ",\"Plan Rows\":1"))?)
+    assert count(r4, "ROW_ESTIMATE_SKEW") == 0u64
+}
+
+test "NESTED_LOOP_AMPLIFICATION and CORRELATED_SUBPLAN_LOOPS" {
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    s.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"o\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1},")
+    s.push("{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"i\",\"Index Name\":\"ix\",\"Actual Total Time\":0.002,\"Actual Rows\":1,\"Actual Loops\":10000}]}}]")
+    let r = pgclot_core.advice.evaluate_advice(analyze(s)?)
+    assert find(r, "NESTED_LOOP_AMPLIFICATION").severity == .Critical
+    assert approx(find(r, "NESTED_LOOP_AMPLIFICATION").metric_value, 10000.0)
+    let s2: str = "[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    s2.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"o\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1},")
+    s2.push("{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"i\",\"Index Name\":\"ix\",\"Actual Total Time\":0.02,\"Actual Rows\":1,\"Actual Loops\":1000}]}}]")
+    let r2 = pgclot_core.advice.evaluate_advice(analyze(s2)?)
+    assert find(r2, "NESTED_LOOP_AMPLIFICATION").severity == .Warn
+    let s3: str = "[{\"Plan\":{\"Node Type\":\"Hash Join\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    s3.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"o\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1},")
+    s3.push("{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"i\",\"Index Name\":\"ix\",\"Actual Total Time\":0.02,\"Actual Rows\":1,\"Actual Loops\":10000}]}}]")
+    assert count(pgclot_core.advice.evaluate_advice(analyze(s3)?), "NESTED_LOOP_AMPLIFICATION") == 0u64
+    let sp: str = "[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    sp.push("{\"Node Type\":\"Aggregate\",\"Parent Relationship\":\"SubPlan\",\"Subplan Name\":\"SubPlan 1\",\"Actual Total Time\":0.1,\"Actual Rows\":1,\"Actual Loops\":1000}]}}]")
+    let rp = pgclot_core.advice.evaluate_advice(analyze(sp)?)
+    assert find(rp, "CORRELATED_SUBPLAN_LOOPS").severity == .Critical
+    let sp2: str = "[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    sp2.push("{\"Node Type\":\"Aggregate\",\"Parent Relationship\":\"SubPlan\",\"Subplan Name\":\"SubPlan 1\",\"Actual Total Time\":0.1,\"Actual Rows\":1,\"Actual Loops\":100}]}}]")
+    assert find(pgclot_core.advice.evaluate_advice(analyze(sp2)?), "CORRELATED_SUBPLAN_LOOPS").severity == .Warn
+    let sp3: str = "[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    sp3.push("{\"Node Type\":\"Aggregate\",\"Parent Relationship\":\"SubPlan\",\"Subplan Name\":\"SubPlan 1\",\"Actual Total Time\":0.1,\"Actual Rows\":1,\"Actual Loops\":99}]}}]")
+    assert count(pgclot_core.advice.evaluate_advice(analyze(sp3)?), "CORRELATED_SUBPLAN_LOOPS") == 0u64
+}
+
+test "node-level warn rules: bitmap, index only, index filter, cache, io" {
+    let l1 = adv("Bitmap Heap Scan", 10.0, ",\"Lossy Heap Blocks\":1")?
+    assert count(l1, "BITMAP_HEAP_LOSSY") == 1u64
+    let l0 = adv("Bitmap Heap Scan", 10.0, ",\"Lossy Heap Blocks\":0")?
+    assert count(l0, "BITMAP_HEAP_LOSSY") == 0u64
+    let h1 = adv("Index Only Scan", 10.0, ",\"Actual Rows\":4000,\"Heap Fetches\":1000")?
+    assert count(h1, "INDEX_ONLY_HEAP_FETCHES") == 1u64
+    assert approx(find(h1, "INDEX_ONLY_HEAP_FETCHES").metric_value, 25.0)
+    let h0 = adv("Index Only Scan", 10.0, ",\"Actual Rows\":4001,\"Heap Fetches\":1000")?
+    assert count(h0, "INDEX_ONLY_HEAP_FETCHES") == 0u64
+    let f1 = adv("Index Scan", 10.0, ",\"Actual Rows\":1000,\"Rows Removed by Filter\":1000")?
+    assert count(f1, "INDEX_FILTER_DISCARD") == 1u64
+    let f0 = adv("Index Scan", 10.0, ",\"Actual Rows\":1000,\"Rows Removed by Filter\":999")?
+    assert count(f0, "INDEX_FILTER_DISCARD") == 0u64
+    let c1 = adv("Seq Scan", 15.0, ",\"Shared Read Blocks\":1280,\"Shared Hit Blocks\":1000")?
+    assert count(c1, "LOW_BUFFER_CACHE_HIT") == 1u64
+    assert find(c1, "LOW_BUFFER_CACHE_HIT").node_id is .Some(_)
+    let c0 = adv("Seq Scan", 15.0, ",\"Shared Read Blocks\":1280,\"Shared Hit Blocks\":7300")?
+    assert count(c0, "LOW_BUFFER_CACHE_HIT") == 0u64
+    let i1 = adv("Seq Scan", 50.0, ",\"I/O Read Time\":40.0,\"Shared I/O Read Time\":40.0")?
+    assert count(i1, "HIGH_IO_WAIT") >= 1u64
+    let i0 = adv("Seq Scan", 50.0, ",\"Shared I/O Read Time\":39.0")?
+    assert count(i0, "HIGH_IO_WAIT") == 0u64
+}
+
+test "plan-level rules: jit planning serialization" {
+    let j = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":100.0,\"JIT\":{\"Functions\":2,\"Timing\":{\"Total\":20.0}}}]")?
+    assert count(pgclot_core.advice.evaluate_advice(j), "JIT_OVERHEAD") == 1u64
+    let j0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":100.0,\"JIT\":{\"Functions\":2,\"Timing\":{\"Total\":4.9}}}]")?
+    assert count(pgclot_core.advice.evaluate_advice(j0), "JIT_OVERHEAD") == 0u64
+    let p1 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":19.9,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":20.0,\"Execution Time\":19.9}]")?
+    assert approx(find(pgclot_core.advice.evaluate_advice(p1), "HIGH_PLANNING_TIME").metric_value, 20.0)
+    let p0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":20.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":20.0,\"Execution Time\":20.0}]")?
+    assert count(pgclot_core.advice.evaluate_advice(p0), "HIGH_PLANNING_TIME") == 0u64
+    let pm = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":20.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":20.0,\"Planning\":{\"Memory Used\":4096}}]")?
+    let pm_adv = pgclot_core.advice.evaluate_advice(pm)
+    assert count(pm_adv, "HIGH_PLANNING_TIME") == 1u64
+    assert approx(find(pm_adv, "HIGH_PLANNING_TIME").metric_value, 4096.0)
+    let pm0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":20.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":20.0,\"Planning\":{\"Memory\":{\"Used\":4095}}}]")?
+    assert count(pgclot_core.advice.evaluate_advice(pm0), "HIGH_PLANNING_TIME") == 0u64
+    let s1 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":100.0,\"Serialization\":{\"Time\":30.0,\"Output Volume\":10,\"Format\":\"text\"}}]")?
+    assert count(pgclot_core.advice.evaluate_advice(s1), "SERIALIZATION_BOTTLENECK") == 1u64
+    let s0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":100.0,\"Serialization\":{\"Time\":29.0,\"Output Volume\":10,\"Format\":\"text\"}}]")?
+    assert count(pgclot_core.advice.evaluate_advice(s0), "SERIALIZATION_BOTTLENECK") == 0u64
+}
+
+test "PARALLEL_WORKERS_STARVED only on Gather" {
+    provide { std.sys.Host } {
+        let r = fixture("04_parallel_edge_cases.json")?
+        let a = pgclot_core.advice.evaluate_advice(r)
+        assert count(a, "PARALLEL_WORKERS_STARVED") == 1u64
+        assert find(a, "PARALLEL_WORKERS_STARVED").node_id == .Some(1u32)
+        assert find(a, "PARALLEL_WORKERS_STARVED").severity == .Info
+        assert approx(find(a, "PARALLEL_WORKERS_STARVED").metric_value, 4.0)
+    }
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    s.push("{\"Node Type\":\"Gather\",\"Parent Relationship\":\"Member\",\"Workers Planned\":4,\"Workers Launched\":0,\"Actual Total Time\":1.0,\"Actual Rows\":0,\"Actual Loops\":0}]}}]")
+    assert count(pgclot_core.advice.evaluate_advice(analyze(s)?), "PARALLEL_WORKERS_STARVED") == 0u64
+}
+
+test "INCOMPLETE_TELEMETRY isolates estimate-only plans" {
+    provide { std.sys.Host } {
+        let r = fixture("02_estimate_only.json")?
+        let a = pgclot_core.advice.evaluate_advice(r)
+        assert a.len() == 1u64
+        assert a[0].code == "INCOMPLETE_TELEMETRY"
+        assert a[0].severity == .Info
+        assert a[0].node_id == .None
+        assert approx(a[0].metric_value, 0.0)
+    }
+    let nb = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Plan Rows\":1,\"Actual Total Time\":10.0,\"Actual Rows\":1000,\"Actual Loops\":1},\"Execution Time\":10.0}]")?
+    assert nb.is_analyzed
+    assert !nb.has_buffers
+    assert count(pgclot_core.advice.evaluate_advice(nb), "INCOMPLETE_TELEMETRY") == 1u64
+    assert count(pgclot_core.advice.evaluate_advice(nb), "ROW_ESTIMATE_SKEW") == 1u64
+}
+
+test "CTE Scan double-fire guard on fixture 06 and 08" {
+    provide { std.sys.Host } {
+        let r = fixture("06_cte_initplan_subplan.json")?
+        let a = pgclot_core.advice.evaluate_advice(r)
+        assert count(a, "TEMP_DISK_SPILL") == 1u64
+        assert find(a, "TEMP_DISK_SPILL").node_id == .Some(1u32)
+        let p = pgclot_core.advice.attach_advice(r)
+        assert p.advices.len() == a.len()
+        let d = fixture("08_disk_spill_and_lossy.json")?
+        let ad = pgclot_core.advice.evaluate_advice(d)
+        assert count(ad, "TEMP_DISK_SPILL") >= 2u64
+        assert count(ad, "BITMAP_HEAP_LOSSY") == 1u64
+        assert approx(find(ad, "BITMAP_HEAP_LOSSY").metric_value, 450.0)
+    }
+}
+
+test "CTE Scan own spill is suppressed when CTE InitPlan already fired" {
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Append\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
+    s.push("{\"Node Type\":\"Sort\",\"Parent Relationship\":\"InitPlan\",\"Subplan Name\":\"CTE c\",\"CTE Name\":\"c\",\"Actual Total Time\":30.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Sort Space Type\":\"Disk\",\"Temp Written Blocks\":300,\"Plans\":[")
+    s.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"e\",\"Actual Total Time\":5.0,\"Actual Rows\":1,\"Actual Loops\":1}]},")
+    s.push("{\"Node Type\":\"CTE Scan\",\"Parent Relationship\":\"Member\",\"CTE Name\":\"c\",\"Alias\":\"c\",\"Actual Total Time\":60.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Temp Written Blocks\":428,\"Shared Read Blocks\":2000,\"Shared Hit Blocks\":10}]}}]")
+    let r = pgclot_core.advice.evaluate_advice(analyze(s)?)
+    assert count(r, "TEMP_DISK_SPILL") == 1u64
+    assert find(r, "TEMP_DISK_SPILL").node_id == .Some(1u32)
+}
+
+test "advices are sorted critical warn info then code then node" {
+    provide { std.sys.Host } {
+        let r = fixture("06_cte_initplan_subplan.json")?
+        let a = pgclot_core.advice.evaluate_advice(r)
+        for i in 1..a.len() {
+            assert a[i - 1u64].severity.rank() <= a[i].severity.rank()
+        }
+        let d = fixture("08_disk_spill_and_lossy.json")?
+        let ad = pgclot_core.advice.evaluate_advice(d)
+        assert ad[0].severity == .Critical
+    }
+}
+
+test "huge u64 fields do not overflow and parallel scan types are covered" {
+    let a = adv("Sort", 10.0, ",\"Sort Space Type\":\"Disk\",\"Sort Space Used\":18446744073709551615")?
+    assert count(a, "TEMP_DISK_SPILL") == 1u64
+    let p1 = adv("Parallel Index Scan", 10.0, ",\"Actual Rows\":1000,\"Rows Removed by Filter\":2000")?
+    assert count(p1, "INDEX_FILTER_DISCARD") == 1u64
+    let p2 = adv("Parallel Index Only Scan", 10.0, ",\"Actual Rows\":1000,\"Heap Fetches\":1000,\"Rows Removed by Filter\":2000")?
+    assert count(p2, "INDEX_ONLY_HEAP_FETCHES") == 1u64
+    assert count(p2, "INDEX_FILTER_DISCARD") == 1u64
+    let p3 = adv("Parallel Bitmap Heap Scan", 10.0, ",\"Lossy Heap Blocks\":50")?
+    assert count(p3, "BITMAP_HEAP_LOSSY") == 1u64
+}
+
+test "HIGH-18: out-of-bounds parent_id and cte_def_node_id do not trap" {
+    let p = analyze("[{\"Plan\":{\"Node Type\":\"CTE Scan\",\"CTE Name\":\"c\",\"Alias\":\"c\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Temp Written Blocks\":256}}]")?
+    p.nodes[0].parent_rel = "Inner"
+    p.nodes[0].parent_id = .Some(999u32)
+    p.nodes[0].cte_def_node_id = .Some(999u32)
+    let a = pgclot_core.advice.evaluate_advice(p)
+    assert count(a, "TEMP_DISK_SPILL") == 1u64
+}

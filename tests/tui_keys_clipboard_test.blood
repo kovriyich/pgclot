@@ -1,0 +1,366 @@
+namespace pgclot_tui_keys_clipboard_test
+
+// Hot-key table, RU -> EN normalisation, mouse wheel mapping, filter-mode isolation, Base64 /
+// OSC 52 (including tmux/screen passthrough and Apple Terminal.app gating) and the local clipboard
+// fallback (driven by stub tools in a temp dir; skipped over SSH).
+
+priv fn k(code: u32) -> pgclot.adapters.tui.keys.TuiAction {
+    pgclot.adapters.tui.keys.map_key(code, 0u8, terminal.KEY_PRESS, false)
+}
+
+priv fn km(code: u32, mods: u8) -> pgclot.adapters.tui.keys.TuiAction {
+    pgclot.adapters.tui.keys.map_key(code, mods, terminal.KEY_PRESS, false)
+}
+
+priv fn kf(code: u32) -> pgclot.adapters.tui.keys.TuiAction {
+    pgclot.adapters.tui.keys.map_key(code, 0u8, terminal.KEY_PRESS, true)
+}
+
+priv fn b64(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    pgclot.adapters.tui.clipboard.base64_encode(raw.view_of())
+}
+
+priv fn ghostty_caps(mux: terminal.Mux) -> terminal.Caps {
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false)
+    caps.mux = mux
+    caps
+}
+
+// ---------------------------------------------------------------------------------------------
+// keys
+// ---------------------------------------------------------------------------------------------
+
+test "EN hot-key table" {
+    assert k(106u32) == pgclot.adapters.tui.keys.TuiAction.MoveDown
+    assert k(107u32) == pgclot.adapters.tui.keys.TuiAction.MoveUp
+    assert k(74u32) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
+    assert k(75u32) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
+    assert k(terminal.KEY_PAGE_DOWN) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
+    assert k(terminal.KEY_PAGE_UP) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
+    assert k(103u32) == pgclot.adapters.tui.keys.TuiAction.JumpTop
+    assert k(71u32) == pgclot.adapters.tui.keys.TuiAction.JumpBottom
+    assert k(104u32) == pgclot.adapters.tui.keys.TuiAction.Collapse
+    assert k(108u32) == pgclot.adapters.tui.keys.TuiAction.Expand
+    assert k(32u32) == pgclot.adapters.tui.keys.TuiAction.ToggleExpand
+    assert k(terminal.KEY_ENTER) == pgclot.adapters.tui.keys.TuiAction.Select
+    assert k(terminal.KEY_DOWN) == pgclot.adapters.tui.keys.TuiAction.MoveDown
+    assert k(terminal.KEY_UP) == pgclot.adapters.tui.keys.TuiAction.MoveUp
+    assert k(terminal.KEY_LEFT) == pgclot.adapters.tui.keys.TuiAction.Collapse
+    assert k(terminal.KEY_RIGHT) == pgclot.adapters.tui.keys.TuiAction.Expand
+    assert k(49u32) == pgclot.adapters.tui.keys.TuiAction.ScreenTree
+    assert k(50u32) == pgclot.adapters.tui.keys.TuiAction.ScreenDiff
+    assert k(51u32) == pgclot.adapters.tui.keys.TuiAction.ScreenAdvice
+    assert k(52u32) == pgclot.adapters.tui.keys.TuiAction.ScreenHistory
+    assert k(109u32) == pgclot.adapters.tui.keys.TuiAction.CycleMetric
+    assert k(47u32) == pgclot.adapters.tui.keys.TuiAction.StartFilter
+    assert k(terminal.KEY_ESCAPE) == pgclot.adapters.tui.keys.TuiAction.CancelOrClear
+    assert k(99u32) == pgclot.adapters.tui.keys.TuiAction.CopyMarkdown
+    assert k(119u32) == pgclot.adapters.tui.keys.TuiAction.OpenWeb
+    assert k(102u32) == pgclot.adapters.tui.keys.TuiAction.DiffToggleFilter
+    assert k(97u32) == pgclot.adapters.tui.keys.TuiAction.HistoryMarkA
+    assert k(98u32) == pgclot.adapters.tui.keys.TuiAction.HistoryMarkB
+    assert k(100u32) == pgclot.adapters.tui.keys.TuiAction.HistoryOpenDiff
+    assert k(114u32) == pgclot.adapters.tui.keys.TuiAction.ReloadHistory
+    assert k(63u32) == pgclot.adapters.tui.keys.TuiAction.ToggleHelp
+    assert k(113u32) == pgclot.adapters.tui.keys.TuiAction.Quit
+    assert km(99u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.ForceQuit
+    assert k(3u32) == pgclot.adapters.tui.keys.TuiAction.ForceQuit
+}
+
+test "all 15 RU -> EN pairs map to the same action as their EN key" {
+    // (RU code, EN code)
+    let pairs: Vec<(u32, u32)> = [
+        (1081u32, 113u32), (1086u32, 106u32), (1083u32, 107u32), (1088u32, 104u32), (1076u32, 108u32),
+        (1100u32, 109u32), (1089u32, 99u32), (1094u32, 119u32), (1074u32, 100u32), (1092u32, 97u32),
+        (1080u32, 98u32), (1072u32, 102u32), (1087u32, 103u32), (1055u32, 71u32), (46u32, 47u32),
+    ]
+    assert pairs.len() == 15u64
+    for p in pairs {
+        assert pgclot.adapters.tui.keys.normalize_ru_key(p.0) == p.1
+        assert k(p.0) == k(p.1)
+        assert k(p.0) != pgclot.adapters.tui.keys.TuiAction.None
+    }
+    // inspector scroll via capital Cyrillic О / Л and reload via к -> r
+    assert k(1054u32) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
+    assert k(1051u32) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
+    assert k(1082u32) == pgclot.adapters.tui.keys.TuiAction.ReloadHistory
+    // plain Ctrl-С (Cyrillic) is ForceQuit
+    assert km(1089u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.ForceQuit
+    assert km(1057u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.ForceQuit
+}
+
+test "Ctrl+Shift+C and Ctrl+Alt+C do not force-quit under Kitty protocol" {
+    assert km(99u32, terminal.MOD_CTRL | terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(67u32, terminal.MOD_CTRL | terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(99u32, terminal.MOD_CTRL | terminal.MOD_ALT) == pgclot.adapters.tui.keys.TuiAction.None
+    assert pgclot.adapters.tui.keys.map_key(99u32, terminal.MOD_CTRL | terminal.MOD_SHIFT, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.None
+    assert pgclot.adapters.tui.keys.map_key(99u32, terminal.MOD_CTRL | terminal.MOD_ALT, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.None
+}
+
+test "is_printable rejects C0/C1/surrogates/PUA and accepts CJK and non-BMP emoji" {
+    assert !pgclot.adapters.tui.keys.is_printable(0u32)
+    assert !pgclot.adapters.tui.keys.is_printable(27u32)
+    assert !pgclot.adapters.tui.keys.is_printable(127u32)
+    assert !pgclot.adapters.tui.keys.is_printable(128u32)
+    assert !pgclot.adapters.tui.keys.is_printable(159u32)
+    assert !pgclot.adapters.tui.keys.is_printable(0xD800u32)
+    assert !pgclot.adapters.tui.keys.is_printable(0xDFFFu32)
+    assert !pgclot.adapters.tui.keys.is_printable(terminal.KEY_LEFT)
+    assert !pgclot.adapters.tui.keys.is_printable(terminal.KEY_F1)
+    assert pgclot.adapters.tui.keys.is_printable(32u32)
+    assert pgclot.adapters.tui.keys.is_printable(0x4E2Du32)  // 中
+    assert pgclot.adapters.tui.keys.is_printable(0x1F680u32) // 🚀
+    assert kf(0x1F680u32) == pgclot.adapters.tui.keys.TuiAction.FilterInput(0x1F680u32)
+    assert kf(140u32) == pgclot.adapters.tui.keys.TuiAction.None
+}
+
+test "mouse wheel events scroll navigation and inspector (disabled in filter mode)" {
+    let up = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    let dn = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 5u32, row: 5u32, mods: 0u8 }
+    let sup = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 5u32, mods: terminal.MOD_SHIFT }
+    let sdn = terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 5u32, row: 5u32, mods: terminal.MOD_SHIFT }
+    assert pgclot.adapters.tui.keys.map_key_event(up, false) == pgclot.adapters.tui.keys.TuiAction.MoveUp
+    assert pgclot.adapters.tui.keys.map_key_event(dn, false) == pgclot.adapters.tui.keys.TuiAction.MoveDown
+    assert pgclot.adapters.tui.keys.map_key_event(sup, false) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
+    assert pgclot.adapters.tui.keys.map_key_event(sdn, false) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
+    assert pgclot.adapters.tui.keys.map_key_event(dn, true) == pgclot.adapters.tui.keys.TuiAction.None
+}
+
+test "key release is ignored; Alt/Ctrl chords are not single keys; Shift is allowed" {
+    assert pgclot.adapters.tui.keys.map_key(106u32, 0u8, terminal.KEY_RELEASE, false) == pgclot.adapters.tui.keys.TuiAction.None
+    assert pgclot.adapters.tui.keys.map_key(32u32, 0u8, terminal.KEY_RELEASE, false) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(113u32, terminal.MOD_ALT) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(106u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(71u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.JumpBottom
+    assert km(1055u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.JumpBottom
+    assert km(63u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.ToggleHelp
+    assert km(74u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
+    assert km(75u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
+    // Quit and ForceQuit are different actions
+    assert k(113u32) != km(99u32, terminal.MOD_CTRL)
+}
+
+test "filter mode: no normalisation, only control keys are intercepted" {
+    assert kf(1086u32) == pgclot.adapters.tui.keys.TuiAction.FilterInput(1086u32)
+    assert kf(1081u32) == pgclot.adapters.tui.keys.TuiAction.FilterInput(1081u32)
+    assert kf(46u32) == pgclot.adapters.tui.keys.TuiAction.FilterInput(46u32)
+    assert kf(113u32) == pgclot.adapters.tui.keys.TuiAction.FilterInput(113u32)
+    assert kf(terminal.KEY_ESCAPE) == pgclot.adapters.tui.keys.TuiAction.CancelOrClear
+    assert kf(terminal.KEY_ENTER) == pgclot.adapters.tui.keys.TuiAction.FilterConfirm
+    assert kf(terminal.KEY_BACKSPACE) == pgclot.adapters.tui.keys.TuiAction.FilterBackspace
+    assert pgclot.adapters.tui.keys.map_key(99u32, terminal.MOD_CTRL, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.ForceQuit
+    assert pgclot.adapters.tui.keys.map_key(1089u32, terminal.MOD_CTRL, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.ForceQuit
+    assert pgclot.adapters.tui.keys.map_key(113u32, terminal.MOD_ALT, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.None
+    assert pgclot.adapters.tui.keys.map_key(113u32, 0u8, terminal.KEY_RELEASE, true) == pgclot.adapters.tui.keys.TuiAction.None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Base64 / OSC 52 / Apple Terminal gating / SSH skip
+// ---------------------------------------------------------------------------------------------
+
+test "base64 matches the RFC 4648 vectors and UTF-8" {
+    assert b64("") == ""
+    assert b64("f") == "Zg=="
+    assert b64("fo") == "Zm8="
+    assert b64("foo") == "Zm9v"
+    assert b64("foob") == "Zm9vYg=="
+    assert b64("fooba") == "Zm9vYmE="
+    assert b64("foobar") == "Zm9vYmFy"
+    assert b64("план") == "0L/Qu9Cw0L0="
+}
+
+test "OSC 52 framing, mux passthrough, Apple Terminal gating and size limit" {
+    assert pgclot.adapters.tui.clipboard.format_osc52("hello") == "\x1b]52;c;aGVsbG8=\x07"
+    assert pgclot.adapters.tui.clipboard.OSC52_MAX_BYTES == 74_000u64
+    let tmux_seq = pgclot.adapters.tui.clipboard.osc52_for("hello", terminal.Mux.Tmux)
+    assert tmux_seq.contains("aGVsbG8=")
+    assert tmux_seq.contains("tmux;")
+    let screen_seq = pgclot.adapters.tui.clipboard.osc52_for("hello", terminal.Mux.Screen)
+    assert screen_seq.contains("aGVsbG8=")
+    assert screen_seq.starts_with("\x1bP")
+    // Apple Terminal.app and explicitly unsupported terminals must not claim OSC 52 support
+    let apple = terminal.caps_for_env("xterm-256color", "", .None, .Some("Apple_Terminal"), false)
+    assert apple.kind is .AppleTerminal
+    assert !pgclot.adapters.tui.clipboard.supports_osc52(apple)
+    let unsup = ghostty_caps(terminal.Mux.None)
+    unsup.osc52_support = terminal.Support.Unsupported
+    assert !pgclot.adapters.tui.clipboard.supports_osc52(unsup)
+    assert pgclot.adapters.tui.clipboard.supports_osc52(ghostty_caps(terminal.Mux.None))
+}
+
+test "format_copy_status avoids dangling '+ tool' when OSC 52 is skipped" {
+    let r_local = pgclot.adapters.tui.clipboard.ClipboardResult {
+        osc52_written: false,
+        local_tool_used: Option.Some("pbcopy"),
+        timed_out: false,
+        warning: Option.Some("selection too large for OSC 52 (75000 bytes)"),
+    }
+    let msg = pgclot.adapters.tui.app.format_copy_status(75_000u64, r_local)
+    assert msg.contains("via pbcopy")
+    assert !msg.contains("+ pbcopy")
+    let r_both = pgclot.adapters.tui.clipboard.ClipboardResult {
+        osc52_written: true,
+        local_tool_used: Option.Some("pbcopy"),
+        timed_out: false,
+        warning: Option.None,
+    }
+    assert pgclot.adapters.tui.app.format_copy_status(10u64, r_both) == "Copied 10 bytes via OSC 52 + pbcopy"
+}
+
+// ---------------------------------------------------------------------------------------------
+// local clipboard (stub tools)
+// ---------------------------------------------------------------------------------------------
+
+priv fn write_stub(dir: str, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${dir}/${name}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755u32)?
+    let write_err: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())?
+        Option.None
+    } catch {
+        e => Option.Some(e),
+    }
+    std.sys.Fs.close(move fd)?
+    if write_err is .Some(e) { fail e }
+}
+
+priv fn patch_for(dir: str, keep_path: bool, out: str) -> std.sys.EnvPatch needs { std.sys.Env } fails { std.Malformed } {
+    let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    let p = std.sys.EnvPatch.new()
+    let path_value = if keep_path { "${dir}:${old_path}" } else { dir.clone() }
+    p = std.sys.EnvPatch.set(move p, "PATH", path_value)?
+    p = std.sys.EnvPatch.set(move p, "STUB_OUT", out)?
+    p = std.sys.EnvPatch.set(move p, "DISPLAY", ":0")?
+    p = std.sys.EnvPatch.unset(move p, "WAYLAND_DISPLAY")
+    p = std.sys.EnvPatch.unset(move p, "SSH_CONNECTION")
+    p = std.sys.EnvPatch.unset(move p, "SSH_TTY")
+    p
+}
+
+priv fn record_body(dir: str) -> str {
+    "#!/bin/sh\n/bin/cat > \"${dir}/stdin\"\necho \"garbage on stdout\"\necho \"garbage on stderr\" >&2\nexit 0\n"
+}
+
+priv const HANG: str = r##"#!/bin/sh
+/bin/sleep 5
+"##
+
+priv fn stub_all(dir: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_stub(dir, "pbcopy", body)?
+    write_stub(dir, "xclip", body)?
+    write_stub(dir, "xsel", body)?
+    write_stub(dir, "wl-copy", body)?
+}
+
+test "local clipboard: stdin arrives intact, tool output is discarded" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-clip-ok-")?
+        defer t.close_quiet()
+        stub_all(t.path(), record_body(t.path()))?
+        let patch = patch_for(t.path(), true, t.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let text = "plan: Seq Scan on orders\nисточник"
+            // the 1 s budget can be missed on a heavily loaded CI box: retry before judging
+            let r = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps(text, ghostty_caps(terminal.Mux.None), { s => s.len() > 0u64 })
+            let attempts = 1u64
+            while r.timed_out && attempts < 4u64 {
+                r = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps(text, ghostty_caps(terminal.Mux.None), { s => s.len() > 0u64 })
+                attempts += 1u64
+            }
+            assert r.osc52_written
+            assert !r.timed_out
+            assert r.local_tool_used.is_some()
+            assert r.warning.is_none()
+        }
+        let got = std.sys.Fs.read_text("${t.path()}/stdin")?
+        assert got == "plan: Seq Scan on orders\nисточник"
+    }
+}
+
+test "local clipboard: skipped over SSH (SSH_CONNECTION / SSH_TTY)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-clip-ssh-")?
+        defer t.close_quiet()
+        stub_all(t.path(), record_body(t.path()))?
+        let p = patch_for(t.path(), true, t.path())?
+        p = std.sys.EnvPatch.set(move p, "SSH_CONNECTION", "10.0.0.1 12345 10.0.0.2 22")?
+        provide { std.sys.Env.Overlay(p) } {
+            assert pgclot.adapters.tui.clipboard.local_candidates().is_empty()
+            let r = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps("ssh-text", ghostty_caps(terminal.Mux.None), { _ => true })
+            assert r.osc52_written
+            assert r.local_tool_used.is_none()
+        }
+        let p2 = patch_for(t.path(), true, t.path())?
+        p2 = std.sys.EnvPatch.set(move p2, "SSH_TTY", "/dev/pts/1")?
+        provide { std.sys.Env.Overlay(p2) } {
+            assert pgclot.adapters.tui.clipboard.local_candidates().is_empty()
+        }
+    }
+}
+
+test "local clipboard: a hanging tool is cut at 1s and the cascade stops" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-clip-hang-")?
+        defer t.close_quiet()
+        stub_all(t.path(), HANG)?
+        let patch = patch_for(t.path(), true, t.path())?
+        provide { std.sys.Env.Overlay(patch) } {
+            let t0 = std.perf.now_ns()
+            let r = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps("x", ghostty_caps(terminal.Mux.None), { _ => true })
+            let dt = std.perf.now_ns() - t0
+            assert r.timed_out
+            assert r.local_tool_used.is_none()
+            assert r.osc52_written
+            assert r.warning.is_some()
+            assert dt < 3_500_000_000u64
+            assert dt >= 900_000_000u64
+        }
+    }
+}
+
+test "no local tools (headless): OSC 52 only, no error, no warning" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-clip-none-")?
+        defer t.close_quiet()
+        let p = std.sys.EnvPatch.new()
+        p = std.sys.EnvPatch.set(move p, "PATH", t.path())?
+        p = std.sys.EnvPatch.unset(move p, "DISPLAY")
+        p = std.sys.EnvPatch.unset(move p, "WAYLAND_DISPLAY")
+        p = std.sys.EnvPatch.unset(move p, "SSH_CONNECTION")
+        p = std.sys.EnvPatch.unset(move p, "SSH_TTY")
+        provide { std.sys.Env.Overlay(p) } {
+            let r = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps("hello", ghostty_caps(terminal.Mux.None), { _ => true })
+            assert r.osc52_written
+            assert r.local_tool_used.is_none()
+            assert !r.timed_out
+            assert r.warning.is_none()
+        }
+    }
+}
+
+test "oversized text skips OSC 52 with a warning; Apple Terminal skips OSC 52" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-clip-big-")?
+        defer t.close_quiet()
+        let p = std.sys.EnvPatch.new()
+        p = std.sys.EnvPatch.set(move p, "PATH", t.path())?
+        p = std.sys.EnvPatch.unset(move p, "DISPLAY")
+        p = std.sys.EnvPatch.unset(move p, "WAYLAND_DISPLAY")
+        provide { std.sys.Env.Overlay(p) } {
+            let big: str = ""
+            let i = 0u64
+            while i < 75_000u64 {
+                big.push("a")
+                i += 1u64
+            }
+            let r = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps(big, ghostty_caps(terminal.Mux.None), { _ => true })
+            assert !r.osc52_written
+            assert r.warning.is_some()
+            let apple = terminal.caps_for_env("xterm-256color", "", .None, .Some("Apple_Terminal"), false)
+            let ra = pgclot.adapters.tui.clipboard.copy_to_clipboard_with_caps("hello", apple, { _ => true })
+            assert !ra.osc52_written
+            assert ra.warning.is_some()
+        }
+    }
+}

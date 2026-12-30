@@ -1,0 +1,168 @@
+namespace pgclot.adapters.tui.keys
+
+// Hot-key layer for the TUI (SPEC §2.7): semantic actions, RU -> EN layout normalisation, basic
+// mouse wheel scrolling, and the separate text-entry mode used by the `/` filter.
+//
+// `normalize_ru_key` is NOT applied while `filter_active == true`: the filter must accept `.`, `о`,
+// `й` ... as plain text.
+
+@derive(Eq, Show, Copy)
+pub enum TuiAction {
+    None,
+    // navigation
+    MoveDown,
+    MoveUp,
+    JumpTop,
+    JumpBottom,
+    Collapse,
+    Expand,
+    ToggleExpand,
+    Select,
+    InspectorScrollDown,
+    InspectorScrollUp,
+    // screens
+    ScreenTree,
+    ScreenDiff,
+    ScreenAdvice,
+    ScreenHistory,
+    // operations
+    CycleMetric,
+    StartFilter,
+    CancelOrClear,
+    CopyMarkdown,
+    OpenWeb,
+    ToggleHelp,
+    Quit,
+    ForceQuit,
+    // screen-specific
+    DiffToggleFilter,
+    HistoryMarkA,
+    HistoryMarkB,
+    HistoryOpenDiff,
+    ReloadHistory,
+    // filter text entry
+    FilterInput(u32),
+    FilterBackspace,
+    FilterConfirm,
+}
+
+/// The 15 RU -> EN pairs of SPEC §2.7 (plus `О -> J` / `Л -> K` for inspector scroll and `к -> r`).
+pub fn normalize_ru_key(code: u32) -> u32 {
+    match code {
+        1081u32 => 113u32, // й -> q
+        1086u32 => 106u32, // о -> j
+        1083u32 => 107u32, // л -> k
+        1088u32 => 104u32, // р -> h
+        1076u32 => 108u32, // д -> l
+        1100u32 => 109u32, // ь -> m
+        1089u32 => 99u32,  // с -> c
+        1094u32 => 119u32, // ц -> w
+        1074u32 => 100u32, // в -> d
+        1092u32 => 97u32,  // ф -> a
+        1080u32 => 98u32,  // и -> b
+        1072u32 => 102u32, // а -> f
+        1087u32 => 103u32, // п -> g
+        1055u32 => 71u32,  // П -> G
+        46u32 => 47u32,    // .  -> /
+        1054u32 => 74u32,  // О -> J
+        1051u32 => 75u32,  // Л -> K
+        1082u32 => 114u32, // к -> r
+        _ => code,
+    }
+}
+
+/// Accepts printable Unicode scalars (including non-BMP/emoji) while rejecting C0/C1 controls,
+/// DEL, UTF-16 surrogates, and BMP Private Use Area functional key codes (`0xE000..=0xF8FF`).
+pub fn is_printable(code: u32) -> bool {
+    if code < 32u32 || code == 127u32 { return false }
+    if code >= 128u32 && code <= 159u32 { return false }
+    if code >= 0xD800u32 && code <= 0xDFFFu32 { return false }
+    if code >= 0xE000u32 && code <= 0xF8FFu32 { return false }
+    code <= 0x10FFFFu32
+}
+
+priv fn is_ctrl_c_code(code: u32) -> bool {
+    code == 99u32 || code == 67u32 || code == 1089u32 || code == 1057u32
+}
+
+/// Maps one key press to a semantic action. `kind` is `terminal.KEY_*`.
+pub fn map_key(code: u32, mods: u8, kind: u8, filter_active: bool) -> TuiAction {
+    if kind == terminal.KEY_RELEASE {
+        return TuiAction.None
+    }
+    // Only plain Ctrl+C (never Ctrl+Shift+C or Ctrl+Alt+C under Kitty protocol) force-quits.
+    let only_ctrl = mods == terminal.MOD_CTRL
+    let blocked = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_META | terminal.MOD_HYPER)) != 0u8
+    if code == 3u32 || (only_ctrl && is_ctrl_c_code(code)) {
+        return TuiAction.ForceQuit
+    }
+    if filter_active {
+        if code == terminal.KEY_ESCAPE { return TuiAction.CancelOrClear }
+        if code == terminal.KEY_ENTER || code == 10u32 { return TuiAction.FilterConfirm }
+        if code == terminal.KEY_BACKSPACE || code == 8u32 { return TuiAction.FilterBackspace }
+        if blocked { return TuiAction.None }
+        if is_printable(code) { return TuiAction.FilterInput(code) }
+        return TuiAction.None
+    }
+    // special keys (identical in both layouts)
+    if code == terminal.KEY_ESCAPE { return TuiAction.CancelOrClear }
+    if code == terminal.KEY_ENTER || code == 10u32 { return TuiAction.Select }
+    if blocked { return TuiAction.None }
+    if code == terminal.KEY_DOWN { return TuiAction.MoveDown }
+    if code == terminal.KEY_UP { return TuiAction.MoveUp }
+    if code == terminal.KEY_LEFT { return TuiAction.Collapse }
+    if code == terminal.KEY_RIGHT { return TuiAction.Expand }
+    if code == terminal.KEY_PAGE_DOWN { return TuiAction.InspectorScrollDown }
+    if code == terminal.KEY_PAGE_UP { return TuiAction.InspectorScrollUp }
+    if code == terminal.KEY_HOME { return TuiAction.JumpTop }
+    if code == terminal.KEY_END { return TuiAction.JumpBottom }
+    if code == 32u32 { return TuiAction.ToggleExpand }
+    let c = normalize_ru_key(code)
+    match c {
+        106u32 => TuiAction.MoveDown,            // j
+        107u32 => TuiAction.MoveUp,              // k
+        74u32 => TuiAction.InspectorScrollDown,  // J
+        75u32 => TuiAction.InspectorScrollUp,    // K
+        103u32 => TuiAction.JumpTop,             // g
+        71u32 => TuiAction.JumpBottom,           // G
+        104u32 => TuiAction.Collapse,            // h
+        108u32 => TuiAction.Expand,              // l
+        49u32 => TuiAction.ScreenTree,
+        50u32 => TuiAction.ScreenDiff,
+        51u32 => TuiAction.ScreenAdvice,
+        52u32 => TuiAction.ScreenHistory,
+        109u32 => TuiAction.CycleMetric,         // m
+        47u32 => TuiAction.StartFilter,          // /
+        99u32 => TuiAction.CopyMarkdown,         // c
+        119u32 => TuiAction.OpenWeb,             // w
+        102u32 => TuiAction.DiffToggleFilter,    // f
+        97u32 => TuiAction.HistoryMarkA,         // a
+        98u32 => TuiAction.HistoryMarkB,         // b
+        100u32 => TuiAction.HistoryOpenDiff,     // d
+        114u32 => TuiAction.ReloadHistory,       // r
+        63u32 => TuiAction.ToggleHelp,           // ?
+        113u32 => TuiAction.Quit,                // q
+        _ => TuiAction.None,
+    }
+}
+
+/// Maps a decoded terminal event (key presses and mouse wheel scrolling).
+pub fn map_key_event(ev: terminal.Event, filter_active: bool) -> TuiAction {
+    match ev {
+        terminal.Event.Key { code, mods, kind, .. } => map_key(code, mods, kind, filter_active),
+        terminal.Event.Mouse { kind, mods, .. } => {
+            if filter_active {
+                return TuiAction.None
+            }
+            let shift = (mods & terminal.MOD_SHIFT) != 0u8
+            if kind == terminal.MOUSE_SCROLL_UP {
+                if shift { TuiAction.InspectorScrollUp } else { TuiAction.MoveUp }
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                if shift { TuiAction.InspectorScrollDown } else { TuiAction.MoveDown }
+            } else {
+                TuiAction.None
+            }
+        },
+        _ => TuiAction.None,
+    }
+}

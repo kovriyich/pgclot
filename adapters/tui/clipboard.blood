@@ -1,0 +1,184 @@
+namespace pgclot.adapters.tui.clipboard
+
+// Clipboard access for the TUI: OSC 52 (works over SSH / tmux / modern terminals, gated on
+// terminal capabilities) plus a local `pbcopy` / `wl-copy` / `xclip` / `xsel` fallback (skipped
+// over SSH) started through `std.sys.spawn_stdin` with `stdout`/`stderr` sent to `/dev/null` and
+// a hard 1 s budget.
+
+pub const OSC52_MAX_BYTES: u64 = 74_000
+pub const LOCAL_TIMEOUT_NS: u64 = 1_000_000_000
+
+pub struct ClipboardResult {
+    pub osc52_written: bool,
+    pub local_tool_used: Option<str>,
+    pub timed_out: bool,
+    pub warning: Option<str>,
+}
+
+/// RFC 4648 Base64 with padding via `std.enc.base64_str`.
+pub fn base64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+/// `ESC ] 52 ; c ; <base64> BEL`.
+pub fn format_osc52(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out: str = "\x1b]52;c;"
+    out.push(base64_encode(raw.view_of()))
+    out.push("\x07")
+    out
+}
+
+/// OSC 52 sequence for `text`, wrapped for tmux / screen passthrough when `mux` says so.
+pub fn osc52_for(text: str, mux: terminal.Mux) -> str {
+    match mux {
+        .None => format_osc52(text),
+        _ => terminal.clip_seq_for(text, mux),
+    }
+}
+
+/// True when the terminal is believed to accept OSC 52 clipboard writes.
+/// Explicitly gates out Apple Terminal.app and terminals probed as `.Unsupported`.
+pub fn supports_osc52(caps: terminal.Caps) -> bool {
+    if caps.kind is .AppleTerminal {
+        return false
+    }
+    if caps.osc52_support is .Unsupported {
+        return false
+    }
+    true
+}
+
+priv fn is_ssh_session() -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("SSH_CONNECTION").is_some()
+        || std.sys.Env.var_non_empty("SSH_TTY").is_some()
+}
+
+/// Which local tools are worth trying for the current OS / display environment (in order).
+/// Skips local clipboard tools over SSH so a remote `pbcopy`/`xclip` is never invoked.
+pub fn local_candidates() -> Vec<Vec<str>> needs { std.sys.Env } {
+    let out: Vec<Vec<str>> = []
+    if is_ssh_session() {
+        return out
+    }
+    match std.os.target() {
+        .MacOs => {
+            let a: Vec<str> = []
+            a.push("pbcopy")
+            out.push(a)
+        },
+        _ => {
+            if std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some() {
+                let a: Vec<str> = []
+                a.push("wl-copy")
+                out.push(a)
+            }
+            if std.sys.Env.var_non_empty("DISPLAY").is_some() {
+                let b: Vec<str> = []
+                b.push("xclip")
+                b.push("-selection")
+                b.push("clipboard")
+                out.push(b)
+                let c: Vec<str> = []
+                c.push("xsel")
+                c.push("--clipboard")
+                c.push("--input")
+                out.push(c)
+            }
+        },
+    }
+    out
+}
+
+@derive(Eq, Copy)
+priv enum Attempt {
+    Missing,
+    Failed,
+    TimedOut,
+    Done,
+}
+
+priv fn attempt_local(argv: Vec<str>, text: str) -> Attempt needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let resolved = match std.sys.which(argv[0u64], .AllowScripts) {
+        .Some(p) => p,
+        .None => return Attempt.Missing,
+    }
+    let cmd = std.sys.command(resolved)
+    let k = 1u64
+    while k < argv.len() {
+        std.sys.arg(mut cmd, argv[k])
+        k += 1u64
+    }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = LOCAL_TIMEOUT_NS
+    let spawned = try std.sys.spawn_stdin(cmd)
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => return if e.kind == std.sys.IoKind.TimedOut { Attempt.TimedOut } else { Attempt.Failed },
+    }
+    let raw = std.bytes.of_str(text)
+    let wrote = try std.sys.PipeChild.write_all(mut child, raw.view_of())
+    if wrote is .Err(we) {
+        std.sys.PipeChild.abort(move child)
+        return if we.kind == std.sys.IoKind.TimedOut { Attempt.TimedOut } else { Attempt.Failed }
+    }
+    let closed = try std.sys.PipeChild.close(move child)
+    match move closed {
+        .Ok(out) => {
+            if out.timed_out { return Attempt.TimedOut }
+            match out.status {
+                .Code { code } => if code == 0u8 { Attempt.Done } else { Attempt.Failed },
+                _ => Attempt.Failed,
+            }
+        },
+        .Err(e) => if e.kind == std.sys.IoKind.TimedOut { Attempt.TimedOut } else { Attempt.Failed },
+    }
+}
+
+/// Local fallback only: `(tool_used, timed_out)`. Missing tools are not an error.
+pub fn copy_local(text: str) -> (Option<str>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cands = local_candidates()
+    let i = 0u64
+    while i < cands.len() {
+        let name = cands[i][0u64].clone()
+        match attempt_local(cands[i], text) {
+            .Done => return (Option.Some(name), false),
+            .TimedOut => return (Option.None, true),
+            _ => (),
+        }
+        i += 1u64
+    }
+    (Option.None, false)
+}
+
+/// OSC 52 (when `allow_osc52` is true and within the 74 KiB cap) followed by the local fallback.
+pub fn copy_to_clipboard_with_caps(
+    text: str,
+    caps: terminal.Caps,
+    osc_write: (str) -> bool,
+) -> ClipboardResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let notes: Vec<str> = []
+    let osc_ok = false
+    if !supports_osc52(caps) {
+        notes.push("terminal does not support OSC 52")
+    } else if text.len() > OSC52_MAX_BYTES {
+        notes.push("selection too large for OSC 52 (${text.len()} bytes)")
+    } else {
+        osc_ok = osc_write(osc52_for(text, caps.mux))
+    }
+    let (tool, timed_out) = copy_local(text)
+    if timed_out {
+        notes.push("local clipboard tool timed out after 1s")
+    }
+    let warning: Option<str> = if notes.len() > 0u64 { Option.Some(std.text.join(notes, "; ")) } else { Option.None }
+    ClipboardResult { osc52_written: osc_ok, local_tool_used: tool, timed_out, warning }
+}
+
+/// Production entry point: writes OSC 52 through the terminal host (when supported), then tries local tools.
+pub fn copy_to_clipboard(text: str, mut host: terminal.Host, caps: terminal.Caps) -> ClipboardResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    copy_to_clipboard_with_caps(text, caps, { seq =>
+        let raw = std.bytes.of_str(seq)
+        host.write(raw.view_of())
+    })
+}

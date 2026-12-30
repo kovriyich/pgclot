@@ -1,0 +1,203 @@
+namespace pgclot.adapters.ci_gate
+
+// Deterministic `--ci` gate for `pgclot diff` (SPEC §2.6).
+//
+// Order of evaluation: (A) fail-fast `exit 2` validation, then (B/C) threshold checks (`exit 1` / `exit 0`).
+// All numbers come from the facade-computed `DiffResult`; nothing is recomputed here.
+
+pub const ESTIMATE_WARNING: str = "estimate-only diff; gating on root_total_cost"
+
+@derive(Copy)
+pub struct CiGateConfig {
+    pub enabled: bool,
+    pub max_time_regression: f64,
+    pub max_time_regression_explicit: bool,
+    pub max_buffer_regression: f64,
+    pub max_buffer_regression_explicit: bool,
+    pub max_cost_regression: f64,
+    pub max_cost_regression_explicit: bool,
+    pub min_ms: f64,
+    pub min_buffer_blocks: i64,
+    pub fail_on_spill: bool,
+    pub fail_on_seq_scan: bool,
+    pub fail_on_critical: bool,
+    pub fail_on_shape_change: bool,
+}
+
+pub fn CiGateConfig.default() -> CiGateConfig {
+    CiGateConfig {
+        enabled: false,
+        max_time_regression: 15.0,
+        max_time_regression_explicit: false,
+        max_buffer_regression: 25.0,
+        max_buffer_regression_explicit: false,
+        max_cost_regression: 15.0,
+        max_cost_regression_explicit: false,
+        min_ms: 1.0,
+        min_buffer_blocks: 128i64,
+        fail_on_spill: false,
+        fail_on_seq_scan: false,
+        fail_on_critical: false,
+        fail_on_shape_change: false,
+    }
+}
+
+pub struct CiGateEvaluation {
+    pub exit_code: u8,
+    pub warnings: Vec<str>,
+    pub failures: Vec<str>,
+    pub error: Option<str>,
+}
+
+priv fn invalid(msg: str) -> CiGateEvaluation {
+    let w: Vec<str> = []
+    let f: Vec<str> = []
+    CiGateEvaluation { exit_code: 2u8, warnings: w, failures: f, error: .Some(msg.clone()) }
+}
+
+/// Validates thresholds only (shared with `cli_commands` for the unconditional `diff` checks).
+pub fn validate_thresholds(cfg: CiGateConfig) -> Option<str> {
+    if !std.f64.is_finite(cfg.max_time_regression) || cfg.max_time_regression < 0.0 {
+        return .Some("--max-time-regression must be a finite number >= 0")
+    }
+    if !std.f64.is_finite(cfg.max_buffer_regression) || cfg.max_buffer_regression < 0.0 {
+        return .Some("--max-buffer-regression must be a finite number >= 0")
+    }
+    if !std.f64.is_finite(cfg.max_cost_regression) || cfg.max_cost_regression < 0.0 {
+        return .Some("--max-cost-regression must be a finite number >= 0")
+    }
+    if !std.f64.is_finite(cfg.min_ms) || cfg.min_ms < 0.0 {
+        return .Some("--min-ms must be a finite number >= 0")
+    }
+    if cfg.min_buffer_blocks < 0i64 {
+        return .Some("--min-buffer-blocks must be >= 0")
+    }
+    .None
+}
+
+priv fn estimate_msg(flag: str) -> str {
+    "${flag} requires EXPLAIN ANALYZE; got estimate-only plan"
+}
+
+priv fn has_added(diff: pgclot_core.model.DiffResult, code: str) -> bool {
+    for a in diff.advice_added {
+        if a.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_added_critical(diff: pgclot_core.model.DiffResult) -> bool {
+    for a in diff.advice_added {
+        if a.severity is .Critical {
+            return true
+        }
+    }
+    false
+}
+
+/// `a`/`b` are the absolute values, `pct` is `delta_pct`; `floor` is the absolute-delta noise floor.
+priv fn time_regressed(m: pgclot_core.model.MetricDelta, thr: f64, floor: f64) -> bool {
+    if m.delta < floor {
+        return false
+    }
+    if m.a > 0.0 {
+        return (m.delta_pct ?? 0.0) > thr
+    }
+    m.a == 0.0 && m.b > 0.0 && m.b >= floor
+}
+
+priv fn cost_regressed(m: pgclot_core.model.MetricDelta, thr: f64) -> bool {
+    if m.a > 0.0 {
+        return (m.delta_pct ?? 0.0) > thr
+    }
+    m.a == 0.0 && m.b > 0.0
+}
+
+pub fn evaluate(
+    diff: pgclot_core.model.DiffResult,
+    plan_a: pgclot_core.model.AnalysisResult,
+    plan_b: pgclot_core.model.AnalysisResult,
+    cfg: CiGateConfig,
+) -> CiGateEvaluation {
+    if !cfg.enabled {
+        let warnings: Vec<str> = []
+        let failures: Vec<str> = []
+        return CiGateEvaluation { exit_code: 0u8, warnings, failures, error: .None }
+    }
+    // ---- Step A: fail-fast ------------------------------------------------------------------
+    if validate_thresholds(cfg) is .Some(msg) {
+        return invalid(msg)
+    }
+    let estimate = diff.diff_mode is .Estimate
+    if estimate {
+        if cfg.max_time_regression_explicit {
+            return invalid(estimate_msg("--max-time-regression"))
+        }
+        if cfg.max_buffer_regression_explicit {
+            return invalid(estimate_msg("--max-buffer-regression"))
+        }
+        if cfg.fail_on_spill {
+            return invalid(estimate_msg("--fail-on-spill"))
+        }
+        if cfg.fail_on_seq_scan {
+            return invalid(estimate_msg("--fail-on-seq-scan"))
+        }
+        if cfg.fail_on_critical {
+            return invalid(estimate_msg("--fail-on-critical"))
+        }
+    }
+    let both_buffers = plan_a.has_buffers && plan_b.has_buffers
+    if !estimate && cfg.max_buffer_regression_explicit && !both_buffers {
+        return invalid("--max-buffer-regression requires EXPLAIN (BUFFERS)")
+    }
+
+    let warnings: Vec<str> = []
+    let failures: Vec<str> = []
+    let ds = diff.diff_summary
+
+    if estimate {
+        // ---- Step C: estimate-only --------------------------------------------------------------
+        warnings.push(ESTIMATE_WARNING.clone())
+        if cost_regressed(ds.root_total_cost, cfg.max_cost_regression) {
+            failures.push("max-cost-regression ${cfg.max_cost_regression}% exceeded on root_total_cost")
+        }
+    } else {
+        // ---- Step B: analyzed -------------------------------------------------------------------
+        if time_regressed(ds.execution_ms, cfg.max_time_regression, cfg.min_ms) {
+            failures.push("max-time-regression ${cfg.max_time_regression}% exceeded on execution time")
+        }
+        if both_buffers {
+            let t = ds.total_buffers
+            let min_buf = cfg.min_buffer_blocks.to_f64()
+            let hit = if t.a > 0.0 {
+                t.delta >= min_buf && (t.delta_pct ?? 0.0) > cfg.max_buffer_regression
+            } else {
+                t.a == 0.0 && t.b > 0.0 && t.b >= min_buf
+            }
+            if hit {
+                failures.push("max-buffer-regression ${cfg.max_buffer_regression}% exceeded on total buffers")
+            }
+        }
+        if cfg.max_cost_regression_explicit && cost_regressed(ds.root_total_cost, cfg.max_cost_regression) {
+            failures.push("max-cost-regression ${cfg.max_cost_regression}% exceeded on root_total_cost")
+        }
+        if cfg.fail_on_spill && has_added(diff, "TEMP_DISK_SPILL") {
+            failures.push("fail-on-spill: new advice TEMP_DISK_SPILL")
+        }
+        if cfg.fail_on_seq_scan && has_added(diff, "SEQ_SCAN_LARGE") {
+            failures.push("fail-on-seq-scan: new advice SEQ_SCAN_LARGE")
+        }
+        if cfg.fail_on_critical && has_added_critical(diff) {
+            failures.push("fail-on-critical: new critical advice")
+        }
+    }
+    // `--fail-on-shape-change` is valid in both modes. Only counts are reported (redaction safety).
+    if cfg.fail_on_shape_change && diff.shape_changes.len() > 0u64 {
+        failures.push("fail-on-shape-change: shape changed (${diff.shape_changes.len()} change(s))")
+    }
+
+    let code = if failures.len() > 0u64 { 1u8 } else { 0u8 }
+    CiGateEvaluation { exit_code: code, warnings, failures, error: .None }
+}

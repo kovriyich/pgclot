@@ -1,0 +1,361 @@
+namespace pgclot_core_metrics_time_test
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 {
+        -d < 0.000001
+    } else {
+        d < 0.000001
+    }
+}
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn parse(s: str) -> pgclot_core.model.RawPlanRoot fails { pgclot_core.model.CoreError } {
+    pgclot_core.parse_json.parse_explain_json(s, pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 })?
+}
+
+priv fn tree_of(s: str) -> pgclot_core.metrics_time.TimeMetricsOutput fails { pgclot_core.model.CoreError } {
+    pgclot_core.metrics_time.compute_tree_and_time(parse(s)?)
+}
+
+priv fn fixture_tree(name: str) -> pgclot_core.metrics_time.TimeMetricsOutput needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    tree_of(read_fixture(name)?)?
+}
+
+priv fn contains_id(v: Vec<u32>, id: u32) -> bool {
+    for x in v {
+        if x == id {
+            return true
+        }
+    }
+    false
+}
+
+test "never executed nodes are zeroed and keep exact attribution" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("06_cte_initplan_subplan.json")?
+        assert t.is_analyzed
+        let n = t.nodes[16]
+        assert n.rows.loops == 0u64
+        assert n.time.inclusive_ms == 0.0
+        assert n.time.exclusive_ms == 0.0
+        assert n.time.worker_cpu_ms == 0.0
+        assert n.time.time_pct == 0.0
+        assert !n.time.timing_clamped
+        assert n.rows.skew_factor == .None
+        assert n.rows.skew_dir == .None
+        assert n.attribution == .Some(.Exact)
+        assert n.buffers_inclusive.total_blocks() == 0u64
+        assert n.parallel.effective_participants == 1u32
+    }
+}
+
+test "estimate only plan has no attribution skew or time" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("02_estimate_only.json")?
+        assert !t.is_analyzed
+        assert t.root_total_ms == 0.0
+        for n in t.nodes {
+            assert n.attribution == .None
+            assert n.rows.skew_factor == .None
+            assert n.rows.skew_dir == .None
+            assert n.time.inclusive_ms == 0.0
+            assert n.time.exclusive_ms == 0.0
+            assert n.time.time_pct == 0.0
+            assert n.parallel.effective_participants == 1u32
+        }
+    }
+}
+
+test "parallel gather with leader participation" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("03_parallel_gather.json")?
+        let n = t.nodes[2]
+        assert t.links[2].parallel_workers_ctx == 2u32
+        assert n.parallel.effective_participants == 3u32
+        assert approx(n.time.worker_cpu_ms, 36.0)
+        assert approx(n.time.inclusive_ms, 12.0)
+        assert n.parallel.max_worker_ms.is_some()
+        assert approx(n.parallel.max_worker_ms ?? 0.0, 11.7)
+        assert t.links[1].parallel_workers_ctx == 0u32
+        assert t.nodes[1].parallel.effective_participants == 1u32
+        assert approx(t.nodes[1].time.exclusive_ms, 2.0)
+        assert approx(t.nodes[4].time.inclusive_ms, 4.0)
+        assert approx(t.nodes[3].time.exclusive_ms, 1.0)
+        assert approx(t.nodes[0].time.exclusive_ms, 0.5)
+    }
+}
+
+test "logical path ignores transparent wrappers" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("03_parallel_gather.json")?
+        assert t.nodes[0].logical_path == "Root"
+        assert t.nodes[0].parent_rel == "Root"
+        assert t.nodes[1].logical_path == "Root/Member[0]"
+        assert t.nodes[2].logical_path == "Root/Member[0]"
+        assert t.nodes[3].logical_path == "Root/Member[1]"
+        assert t.nodes[4].logical_path == "Root/Member[1]"
+        let a = fixture_tree("11_diff_pairs/02_added_sort_memoize_a.json")?
+        let b = fixture_tree("11_diff_pairs/02_added_sort_memoize_b.json")?
+        assert a.nodes[0].logical_path == "Root"
+        assert b.nodes[2].node_type == "Seq Scan"
+        assert b.nodes[2].logical_path == "Root"
+        let j = tree_of(r#"[{"Plan":{"Node Type":"Hash Join","Plans":[
+            {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"a"},
+            {"Node Type":"Memoize","Parent Relationship":"Inner","Plans":[
+                {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"b"}]}]}}]"#)?
+        assert j.nodes[1].logical_path == "Root/Outer"
+        assert j.nodes[2].logical_path == "Root/Inner"
+        assert j.nodes[3].logical_path == "Root/Inner"
+    }
+}
+
+test "parallel edge cases from fixture" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("04_parallel_edge_cases.json")?
+        assert t.links[2].parallel_workers_ctx == 0u32
+        assert t.nodes[2].parallel.effective_participants == 1u32
+        assert t.nodes[4].parallel.effective_participants == 2u32
+        assert approx(t.nodes[4].time.inclusive_ms, 5.0)
+        assert approx(t.nodes[4].time.exclusive_ms, 3.0)
+        assert t.nodes[5].parallel.effective_participants == 2u32
+        assert approx(t.nodes[5].time.inclusive_ms, 2.0)
+        assert t.nodes[7].parallel.effective_participants == 1u32
+    }
+}
+
+test "single copy fallback and initplan under gather" {
+    let a = tree_of(r#"[{"Plan":{"Node Type":"Gather","Single Copy":true,"Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":10}]}}]"#)?
+    assert a.nodes[1].parallel.effective_participants == 1u32
+    let b = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":300}]}}]"#)?
+    assert b.nodes[1].parallel.effective_participants == 3u32
+    let c = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":4,"Actual Total Time":50.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":5},
+        {"Node Type":"Result","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 1 (returns $0)","Actual Total Time":0.5,"Actual Rows":1,"Actual Loops":500},
+        {"Node Type":"Result","Parent Relationship":"SubPlan","Subplan Name":"SubPlan 1","Actual Total Time":0.25,"Actual Rows":1,"Actual Loops":500}]}}]"#)?
+    assert c.links[1].parallel_workers_ctx == 4u32
+    assert c.links[2].parallel_workers_ctx == 0u32
+    assert c.nodes[2].parallel.effective_participants == 1u32
+    assert approx(c.nodes[2].time.inclusive_ms, 250.0)
+    assert c.links[3].parallel_workers_ctx == 0u32
+    assert c.nodes[3].parallel.effective_participants == 1u32
+    assert approx(c.nodes[3].time.inclusive_ms, 125.0)
+}
+
+test "cpu subtraction inside gather" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("05_nested_loop_and_parallel_nl.json")?
+        assert contains_id(t.links[5].subtracted_child_ids, 6u32)
+        assert t.nodes[5].parallel.effective_participants == 3u32
+        assert approx(t.nodes[5].time.exclusive_ms, 6.0)
+        assert t.nodes[4].parallel.effective_participants == 3u32
+        assert approx(t.nodes[4].time.exclusive_ms, 3.0)
+        assert approx(t.nodes[3].time.exclusive_ms, 6.0)
+        assert approx(t.nodes[1].time.exclusive_ms, 5.0)
+    }
+}
+
+test "cte initplan is subtracted once in the first cte scan" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("06_cte_initplan_subplan.json")?
+        assert t.cte_initplan_ids.len() == 1u64
+        assert t.cte_initplan_ids[0] == 1u32
+        assert t.nodes[3].cte_def_node_id == .Some(1u32)
+        assert t.nodes[4].cte_def_node_id == .Some(1u32)
+        assert t.links[3].cte_subtract_def_id == .Some(1u32)
+        assert t.links[4].cte_subtract_def_id == .None
+        assert !contains_id(t.links[0].subtracted_child_ids, 1u32)
+        assert approx(t.nodes[0].time.exclusive_ms, 887.0)
+        assert approx(t.nodes[0].time.time_pct, 88.7)
+        assert approx(t.nodes[3].time.exclusive_ms, 2.0)
+        assert approx(t.nodes[4].time.exclusive_ms, 5.0)
+        assert approx(t.nodes[1].time.exclusive_ms, 10.0)
+    }
+}
+
+test "scalar initplan attribution branches" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("06_cte_initplan_subplan.json")?
+        assert t.nodes[6].attribution == .Some(.Exact)
+        assert !contains_id(t.links[5].subtracted_child_ids, 6u32)
+        // HIGH-8: scalar InitPlan 1 ($0) is subtracted from referencing descendant #8 (orders)
+        assert contains_id(t.links[8].subtracted_child_ids, 6u32)
+        assert approx(t.nodes[8].time.exclusive_ms, 6.0)
+        assert t.nodes[7].attribution == .Some(.Exact)
+        assert contains_id(t.links[5].subtracted_child_ids, 7u32)
+        assert approx(t.nodes[5].time.exclusive_ms, 1.0)
+        assert t.nodes[10].attribution == .Some(.Exact)
+        assert contains_id(t.links[9].subtracted_child_ids, 10u32)
+        assert approx(t.nodes[9].time.exclusive_ms, 2.5)
+        assert t.nodes[12].attribution == .Some(.Unverified)
+        assert !contains_id(t.links[11].subtracted_child_ids, 12u32)
+        assert t.nodes[11].time.timing_clamped
+        assert t.nodes[11].time.exclusive_ms == 0.0
+    }
+}
+
+test "cte names resolve through the lexical scope stack" {
+    let sib = tree_of(r#"[{"Plan":{"Node Type":"Append","Actual Total Time":100.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Subquery Scan","Parent Relationship":"Member","Actual Total Time":40.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+            {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Relation Name":"a","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
+            {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1}]},
+        {"Node Type":"Subquery Scan","Parent Relationship":"Member","Actual Total Time":40.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+            {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Relation Name":"b","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
+            {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1}]}]}}]"#)?
+    assert sib.nodes[2].node_type == "Seq Scan"
+    assert sib.nodes[3].cte_def_node_id == .Some(2u32)
+    assert sib.nodes[6].cte_def_node_id == .Some(5u32)
+    assert sib.links[3].cte_subtract_def_id == .Some(2u32)
+    assert sib.links[6].cte_subtract_def_id == .Some(5u32)
+    assert sib.cte_initplan_ids.len() == 2u64
+    let sh = tree_of(r#"[{"Plan":{"Node Type":"Append","Actual Total Time":100.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Relation Name":"outer_t","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
+        {"Node Type":"CTE Scan","Parent Relationship":"Member","CTE Name":"x","Alias":"x","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1},
+        {"Node Type":"Subquery Scan","Parent Relationship":"Member","Actual Total Time":40.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+            {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Relation Name":"inner_t","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
+            {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1}]}]}}]"#)?
+    assert sh.nodes[2].cte_def_node_id == .Some(1u32)
+    assert sh.nodes[5].cte_def_node_id == .Some(4u32)
+}
+
+test "param matching respects token boundaries and literals" {
+    assert pgclot_core.metrics_time.expr_contains_param("(a = $1)", "$1")
+    assert !pgclot_core.metrics_time.expr_contains_param("(a = $10)", "$1")
+    assert !pgclot_core.metrics_time.expr_contains_param("(col$1 = 2)", "$1")
+    assert !pgclot_core.metrics_time.expr_contains_param("(a = '$1')", "$1")
+    let ps = pgclot_core.metrics_time.parse_initplan_params("InitPlan 1 (returns $0,$1)")
+    assert ps.len() == 2u64
+    assert ps[0] == "$0"
+    assert ps[1] == "$1"
+    assert pgclot_core.metrics_time.parse_initplan_params("InitPlan 1").len() == 0u64
+}
+
+test "timing clamped threshold" {
+    let ok = tree_of(r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"Outer","Actual Total Time":10.2,"Actual Rows":1,"Actual Loops":1}]}}]"#)?
+    assert !ok.nodes[0].time.timing_clamped
+    assert ok.nodes[0].time.exclusive_ms == 0.0
+    let bad = tree_of(r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"Outer","Actual Total Time":10.8,"Actual Rows":1,"Actual Loops":1}]}}]"#)?
+    assert bad.nodes[0].time.timing_clamped
+    assert bad.nodes[0].time.exclusive_ms == 0.0
+}
+
+test "row skew direction and factor" {
+    let a = tree_of(r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":10,"Actual Total Time":1.0,"Actual Rows":100,"Actual Loops":1}}]"#)?
+    assert approx(a.nodes[0].rows.skew_factor ?? 0.0, 10.0)
+    assert a.nodes[0].rows.skew_dir == .Some(.Under)
+    let b = tree_of(r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":100,"Actual Total Time":1.0,"Actual Rows":10,"Actual Loops":1}}]"#)?
+    assert approx(b.nodes[0].rows.skew_factor ?? 0.0, 10.0)
+    assert b.nodes[0].rows.skew_dir == .Some(.Over)
+    let c = tree_of(r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":0,"Actual Total Time":1.0,"Actual Rows":5,"Actual Loops":1}}]"#)?
+    assert approx(c.nodes[0].rows.skew_factor ?? 0.0, 5.0)
+    assert c.nodes[0].rows.skew_dir == .Some(.Under)
+}
+
+test "pg18 fractional rows scale by loops" {
+    provide { std.sys.Host } {
+        let t = fixture_tree("09_pg17_pg18_features.json")?
+        assert approx(t.nodes[0].rows.actual_total, 51.0)
+        let r = pgclot_core.metrics.compute_metrics(parse(read_fixture("09_pg17_pg18_features.json")?)?)
+        assert approx(r.summary.root_rows_actual, 51.0)
+    }
+}
+
+test "participants saturate instead of trapping" {
+    let a = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":4294967295,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":2}]}}]"#)?
+    assert a.nodes[1].parallel.effective_participants == 2u32
+    assert approx(a.nodes[1].time.inclusive_ms, 4.0)
+    let b = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":5,
+         "Workers":[{"Worker Number":0,"Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":18446744073709551615},{"Worker Number":1,"Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":18446744073709551615}]}]}}]"#)?
+    assert b.nodes[1].parallel.effective_participants == 2u32
+}
+
+test "self-shadowing cte body resolves to the outer definition" {
+    let js = r#"[{"Plan":{"Node Type":"Append","Actual Total Time":300.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":200,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","Relation Name":"t","Actual Total Time":50.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":50},
+        {"Node Type":"Subquery Scan","Parent Relationship":"Member","Alias":"s","Actual Total Time":90.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":80,"Plans":[
+            {"Node Type":"CTE Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Alias":"x","Actual Total Time":60.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":60},
+            {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":80.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":80}]}]}}]"#
+    let t = tree_of(js)?
+    assert t.nodes[3].cte_def_node_id == .Some(1u32)
+    assert t.nodes[4].cte_def_node_id == .Some(3u32)
+    assert t.links[3].cte_subtract_def_id == .Some(1u32)
+    assert t.links[4].cte_subtract_def_id == .Some(3u32)
+    assert approx(t.nodes[3].time.exclusive_ms, 10.0)
+    assert approx(t.nodes[4].time.exclusive_ms, 20.0)
+    assert approx(t.nodes[2].time.exclusive_ms, 10.0)
+    assert t.cte_initplan_ids.len() == 2u64
+    let r = pgclot_core.metrics.compute_metrics(parse(js)?)
+    assert r.nodes[3].buffers_exclusive.shared_hit == 10u64
+    assert r.nodes[4].buffers_exclusive.shared_hit == 20u64
+}
+
+test "nested initplan subtrees are not descendants" {
+    let t = tree_of(r#"[{"Plan":{"Node Type":"Subquery Scan","Alias":"p","Filter":"(a > $0)","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Result","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 1 (returns $0)","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
+        {"Node Type":"Subquery Scan","Parent Relationship":"Outer","Alias":"q","Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+            {"Node Type":"Subquery Scan","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 2 (returns $1)","Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+                {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Filter":"(b > $0)","Actual Total Time":0.5,"Actual Rows":1,"Actual Loops":1}]}]}]}}]"#)?
+    assert contains_id(t.links[0].subtracted_child_ids, 1u32)
+    assert t.nodes[1].attribution == .Some(.Exact)
+    assert approx(t.nodes[0].time.exclusive_ms, 5.0)
+}
+
+test "never executed descendants do not block initplan subtraction" {
+    let t = tree_of(r#"[{"Plan":{"Node Type":"Subquery Scan","Alias":"p","Filter":"(a > $0)","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Result","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 1 (returns $0)","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
+        {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Filter":"(b > $0)","Actual Total Time":0.0,"Actual Rows":0,"Actual Loops":0}]}}]"#)?
+    assert contains_id(t.links[0].subtracted_child_ids, 1u32)
+    assert t.nodes[1].attribution == .Some(.Exact)
+    assert approx(t.nodes[0].time.exclusive_ms, 10.0)
+}
+
+test "HIGH-9: cte materialization attributed to inner CTE Scan that covers buffers and time" {
+    let js = r#"[{"Plan":{"Node Type":"Hash Join","Join Type":"Right","Actual Total Time":60.0,"Actual Rows":100,"Actual Loops":1,"Shared Read Blocks":2000,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE c","CTE Name":"c","Relation Name":"t","Actual Total Time":50.0,"Actual Rows":100,"Actual Loops":1,"Shared Read Blocks":2000},
+        {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"c","Alias":"c_out","Actual Total Time":2.0,"Actual Rows":100,"Actual Loops":1,"Shared Read Blocks":0},
+        {"Node Type":"Hash","Parent Relationship":"Inner","Actual Total Time":56.0,"Actual Rows":100,"Actual Loops":1,"Shared Read Blocks":2000,"Plans":[
+            {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"c","Alias":"c_in","Actual Total Time":55.0,"Actual Rows":100,"Actual Loops":1,"Shared Read Blocks":2000}]}]}}]"#
+    let t = tree_of(js)?
+    // #2 is Outer CTE Scan (2 ms, 0 reads), #4 is Inner CTE Scan (55 ms, 2000 reads)
+    assert t.links[2].cte_subtract_def_id == .None
+    assert t.links[4].cte_subtract_def_id == .Some(1u32)
+    assert !t.nodes[2].time.timing_clamped
+    assert approx(t.nodes[2].time.exclusive_ms, 2.0)
+    assert approx(t.nodes[4].time.exclusive_ms, 5.0)
+    let r = pgclot_core.metrics.compute_metrics(parse(js)?)
+    assert r.nodes[2].buffers_exclusive.shared_read == 0u64
+    assert r.nodes[4].buffers_exclusive.shared_read == 0u64
+    assert r.nodes[1].buffers_exclusive.shared_read == 2000u64
+}
+
+test "HIGH-9: cte materialization works without BUFFERS using inclusive time" {
+    let js = r#"[{"Plan":{"Node Type":"Hash Join","Join Type":"Right","Actual Total Time":60.0,"Actual Rows":100,"Actual Loops":1,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE c","CTE Name":"c","Relation Name":"t","Actual Total Time":50.0,"Actual Rows":100,"Actual Loops":1},
+        {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"c","Alias":"c_out","Actual Total Time":2.0,"Actual Rows":100,"Actual Loops":1},
+        {"Node Type":"Hash","Parent Relationship":"Inner","Actual Total Time":56.0,"Actual Rows":100,"Actual Loops":1,"Plans":[
+            {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"c","Alias":"c_in","Actual Total Time":55.0,"Actual Rows":100,"Actual Loops":1}]}]}}]"#
+    let t = tree_of(js)?
+    assert t.links[2].cte_subtract_def_id == .None
+    assert t.links[4].cte_subtract_def_id == .Some(1u32)
+    assert approx(t.nodes[2].time.exclusive_ms, 2.0)
+    assert approx(t.nodes[4].time.exclusive_ms, 5.0)
+}
+
+test "Low #7: cte subplan name strips trailing parenthesized suffix" {
+    let js = r#"[{"Plan":{"Node Type":"Append","Actual Total Time":50.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
+        {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE my_cte (returns $0)","Relation Name":"t","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1},
+        {"Node Type":"CTE Scan","Parent Relationship":"Member","CTE Name":"my_cte","Alias":"my_cte","Actual Total Time":25.0,"Actual Rows":1,"Actual Loops":1}]}}]"#
+    let t = tree_of(js)?
+    assert t.nodes[2].cte_def_node_id == .Some(1u32)
+    assert t.links[2].cte_subtract_def_id == .Some(1u32)
+    assert approx(t.nodes[2].time.exclusive_ms, 5.0)
+}

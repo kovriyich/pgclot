@@ -1,0 +1,33 @@
+namespace pgclot
+
+// `pgclot` 1.0.0 entry point. The three `CommandOutcome.LaunchTui*` variants are handed to the TUI
+// adapter (`adapters/tui/app.blood`) by `dispatch_tui`; everything else is a plain exit code.
+
+priv fn dispatch_tui(move outcome: pgclot.adapters.cli_commands.CommandOutcome) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    match move outcome {
+        .Exit { code } => code,
+        .LaunchTuiPlan { plan, opts } => pgclot.adapters.tui.app.run_tui_plan(move plan, opts),
+        .LaunchTuiDiff { diff, plan_a, plan_b, opts } => pgclot.adapters.tui.app.run_tui_diff(move diff, plan_a, move plan_b, opts),
+        .LaunchTuiHistory { opts } => pgclot.adapters.tui.app.run_tui_history(opts),
+    }
+}
+
+priv fn finish(move outcome: pgclot.adapters.cli_commands.CommandOutcome) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    if outcome is .Exit { code } {
+        return code
+    }
+    dispatch_tui(move outcome)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let outcome = pgclot.adapters.cli.run(std.os.args())
+        finish(move outcome)
+    }
+}

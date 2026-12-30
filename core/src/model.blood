@@ -1,0 +1,714 @@
+namespace pgclot_core.model
+
+pub const SCHEMA_VERSION: str = "1.0"
+pub const BLCKSZ: u64 = 8192
+pub const DEFAULT_MAX_INPUT_BYTES: u64 = 16 * 1024 * 1024
+pub const HARD_MAX_INPUT_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_PLAN_DEPTH: u32 = 128
+pub const MAX_PLAN_NODES: u32 = 20_000
+pub const MAX_JSON_DEPTH: u32 = 300
+pub const MAX_JSON_CONTAINERS: u64 = 250_000
+pub const MAX_JSON_VALUES: u64 = 2_000_000
+pub const MIN_BUDGET_TOKENS: u64 = 200
+pub const DEFAULT_MIN_MS: f64 = 1.0
+pub const DEFAULT_MIN_BUF_BLOCKS: u64 = 128
+
+@derive(Copy, Eq)
+pub enum FpSource {
+    Sql,
+    Relations,
+}
+
+pub fn FpSource.as_str(s: FpSource) -> str {
+    match s {
+        .Sql => "sql",
+        .Relations => "relations",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Attribution {
+    Exact,
+    Unverified,
+}
+
+pub fn Attribution.as_str(a: Attribution) -> str {
+    match a {
+        .Exact => "exact",
+        .Unverified => "unverified",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum SkewDir {
+    Under,
+    Over,
+    Exact,
+}
+
+pub fn SkewDir.as_str(d: SkewDir) -> str {
+    match d {
+        .Under => "under",
+        .Over => "over",
+        .Exact => "exact",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Critical,
+    Warn,
+    Info,
+}
+
+pub fn Severity.as_str(s: Severity) -> str {
+    match s {
+        .Critical => "critical",
+        .Warn => "warn",
+        .Info => "info",
+    }
+}
+
+pub fn Severity.rank(s: Severity) -> u8 {
+    match s {
+        .Critical => 0u8,
+        .Warn => 1u8,
+        .Info => 2u8,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum DiffMode {
+    Analyzed,
+    Estimate,
+}
+
+pub fn DiffMode.as_str(m: DiffMode) -> str {
+    match m {
+        .Analyzed => "analyzed",
+        .Estimate => "estimate",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Verdict {
+    Improved,
+    Regressed,
+    Mixed,
+    Neutral,
+}
+
+pub fn Verdict.as_str(v: Verdict) -> str {
+    match v {
+        .Improved => "improved",
+        .Regressed => "regressed",
+        .Mixed => "mixed",
+        .Neutral => "neutral",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MatchKind {
+    Exact,
+    OperatorChanged,
+    JoinReordered,
+    Structural,
+    Added,
+    Removed,
+}
+
+pub fn MatchKind.as_str(m: MatchKind) -> str {
+    match m {
+        .Exact => "exact",
+        .OperatorChanged => "operator_changed",
+        .JoinReordered => "join_reordered",
+        .Structural => "structural",
+        .Added => "added",
+        .Removed => "removed",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NodeDiffStatus {
+    Improved,
+    Regressed,
+    Unchanged,
+    Added,
+    Removed,
+}
+
+pub fn NodeDiffStatus.as_str(s: NodeDiffStatus) -> str {
+    match s {
+        .Improved => "improved",
+        .Regressed => "regressed",
+        .Unchanged => "unchanged",
+        .Added => "added",
+        .Removed => "removed",
+    }
+}
+
+@derive(Eq)
+pub struct Buffers {
+    pub shared_hit: u64,
+    pub shared_read: u64,
+    pub shared_dirtied: u64,
+    pub shared_written: u64,
+    pub local_hit: u64,
+    pub local_read: u64,
+    pub local_dirtied: u64,
+    pub local_written: u64,
+    pub temp_read: u64,
+    pub temp_written: u64,
+}
+
+pub fn Buffers.zero() -> Buffers {
+    Buffers {
+        shared_hit: 0,
+        shared_read: 0,
+        shared_dirtied: 0,
+        shared_written: 0,
+        local_hit: 0,
+        local_read: 0,
+        local_dirtied: 0,
+        local_written: 0,
+        temp_read: 0,
+        temp_written: 0,
+    }
+}
+
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+priv fn sat_mul(a: u64, b: u64) -> u64 {
+    std.u64.saturating_mul(a, b)
+}
+
+pub fn Buffers.total_blocks(b: Buffers) -> u64 {
+    let total = sat_add(b.shared_hit, b.shared_read)
+    total = sat_add(total, b.shared_dirtied)
+    total = sat_add(total, b.shared_written)
+    total = sat_add(total, b.local_hit)
+    total = sat_add(total, b.local_read)
+    total = sat_add(total, b.local_dirtied)
+    total = sat_add(total, b.local_written)
+    total = sat_add(total, b.temp_read)
+    sat_add(total, b.temp_written)
+}
+
+pub fn Buffers.shared_total(b: Buffers) -> u64 {
+    sat_add(b.shared_hit, b.shared_read)
+}
+
+pub fn Buffers.local_total(b: Buffers) -> u64 {
+    let total = sat_add(b.local_hit, b.local_read)
+    total = sat_add(total, b.local_dirtied)
+    sat_add(total, b.local_written)
+}
+
+pub fn Buffers.shared_hit_ratio(b: Buffers) -> Option<f64> {
+    let total = sat_add(b.shared_hit, b.shared_read)
+    if total == 0 {
+        .None
+    } else {
+        .Some(b.shared_hit.to_f64() / total.to_f64())
+    }
+}
+
+pub fn Buffers.temp_spill_bytes(b: Buffers) -> u64 {
+    sat_mul(b.temp_written, BLCKSZ)
+}
+
+pub fn Buffers.total_read_bytes(b: Buffers) -> u64 {
+    let blocks = sat_add(b.shared_read, b.local_read)
+    sat_mul(sat_add(blocks, b.temp_read), BLCKSZ)
+}
+
+pub struct SummaryBuffers {
+    pub shared_hit: u64,
+    pub shared_read: u64,
+    pub shared_dirtied: u64,
+    pub shared_written: u64,
+    pub local_hit: u64,
+    pub local_read: u64,
+    pub local_dirtied: u64,
+    pub local_written: u64,
+    pub temp_read: u64,
+    pub temp_written: u64,
+    pub shared_hit_ratio: Option<f64>,
+    pub temp_spill_bytes: u64,
+}
+
+@derive(Copy)
+pub struct IoTiming {
+    pub shared_read: f64,
+    pub shared_write: f64,
+    pub local_read: f64,
+    pub local_write: f64,
+    pub temp_read: f64,
+    pub temp_write: f64,
+    pub io_legacy_combined: bool,
+}
+
+pub fn IoTiming.zero(legacy: bool) -> IoTiming {
+    IoTiming {
+        shared_read: 0.0,
+        shared_write: 0.0,
+        local_read: 0.0,
+        local_write: 0.0,
+        temp_read: 0.0,
+        temp_write: 0.0,
+        io_legacy_combined: legacy,
+    }
+}
+
+pub fn IoTiming.total_ms(t: IoTiming) -> f64 {
+    t.shared_read + t.shared_write + t.local_read + t.local_write + t.temp_read + t.temp_write
+}
+
+pub fn IoTiming.has_any(t: IoTiming) -> bool {
+    t.shared_read != 0.0 || t.shared_write != 0.0 || t.local_read != 0.0 || t.local_write != 0.0
+        || t.temp_read != 0.0 || t.temp_write != 0.0
+}
+
+@derive(Copy, Eq)
+pub struct WalStats {
+    pub records: u64,
+    pub fpi: u64,
+    pub bytes: u64,
+}
+
+pub fn WalStats.zero() -> WalStats {
+    WalStats { records: 0, fpi: 0, bytes: 0 }
+}
+
+pub struct SerializationSummary {
+    pub format: str,
+    pub time_ms: f64,
+    pub output_volume_kb: u64,
+}
+
+pub fn SerializationSummary.default_none() -> SerializationSummary {
+    SerializationSummary { format: "text", time_ms: 0.0, output_volume_kb: 0 }
+}
+
+pub struct WorkerStats {
+    pub worker_number: u32,
+    pub actual_startup_time: Option<f64>,
+    pub actual_total_time: Option<f64>,
+    pub actual_rows: Option<f64>,
+    pub actual_loops: Option<u64>,
+    pub buffers: Buffers,
+    pub io_timing: IoTiming,
+}
+
+pub struct TriggerInfo {
+    pub trigger_name: str,
+    pub relation: str,
+    pub constraint_name: Option<str>,
+    pub time_ms: f64,
+    pub called: u64,
+}
+
+@derive(Copy)
+pub struct JitInfo {
+    pub functions: u64,
+    pub inlining: bool,
+    pub optimization: bool,
+    pub expressions: bool,
+    pub deforming: bool,
+    pub timing_generation_ms: f64,
+    pub timing_inlining_ms: f64,
+    pub timing_optimization_ms: f64,
+    pub timing_emission_ms: f64,
+    pub timing_deform_ms: f64,
+    pub timing_total_ms: f64,
+}
+
+pub struct NodeDetails {
+    pub filter: Option<str>,
+    pub index_cond: Option<str>,
+    pub hash_cond: Option<str>,
+    pub merge_cond: Option<str>,
+    pub join_filter: Option<str>,
+    pub recheck_cond: Option<str>,
+    pub one_time_filter: Option<str>,
+    pub sort_key: Option<Vec<str>>,
+    pub group_key: Option<Vec<str>>,
+    pub cache_key: Option<str>,
+    pub function_call: Option<str>,
+    pub output: Option<Vec<str>>,
+    pub rows_removed_by_filter: Option<f64>,
+    pub rows_removed_by_join_filter: Option<f64>,
+    pub rows_removed_by_index_recheck: Option<f64>,
+    pub sort_method: Option<str>,
+    pub sort_space_type: Option<str>,
+    pub sort_space_kb: Option<u64>,
+    pub hash_batches: Option<u64>,
+    pub lossy_heap_blocks: Option<u64>,
+    pub heap_fetches: Option<u64>,
+    pub subplans_removed: Option<u64>,
+    pub join_type: Option<str>,
+    pub strategy: Option<str>,
+    pub scan_direction: Option<str>,
+    pub partial_mode: Option<str>,
+}
+
+pub struct RawNode {
+    pub node_type: str,
+    pub parent_relationship: Option<str>,
+    pub subplan_name: Option<str>,
+    pub cte_name: Option<str>,
+    pub relation_name: Option<str>,
+    pub schema: Option<str>,
+    pub alias: Option<str>,
+    pub index_name: Option<str>,
+    pub parallel_aware: bool,
+    pub single_copy: bool,
+    pub startup_cost: f64,
+    pub total_cost: f64,
+    pub plan_rows: f64,
+    pub plan_width: u64,
+    pub actual_startup_time: Option<f64>,
+    pub actual_total_time: Option<f64>,
+    pub actual_rows: Option<f64>,
+    pub actual_loops: Option<u64>,
+    pub buffers: Buffers,
+    pub io_timing: IoTiming,
+    pub wal: WalStats,
+    pub details: NodeDetails,
+    pub workers_planned: u32,
+    pub workers_launched: u32,
+    pub workers: Vec<WorkerStats>,
+    pub plans: Vec<RawNode>,
+}
+
+pub struct RawPlanRoot {
+    pub input_format: str,
+    pub plan: RawNode,
+    pub planning_time_ms: Option<f64>,
+    pub execution_time_ms: Option<f64>,
+    pub query_identifier: Option<str>,
+    pub planning_memory_used_kb: Option<f64>,
+    pub planning_memory_allocated_kb: Option<f64>,
+    pub serialization: Option<SerializationSummary>,
+    pub triggers: Vec<TriggerInfo>,
+    pub jit: Option<JitInfo>,
+    pub settings: Vec<(str, str)>,
+    pub has_buffers: bool,
+    pub has_io_timing: bool,
+}
+
+pub struct PlanMeta {
+    pub run_id: Option<i64>,
+    pub query_fingerprint: str,
+    pub fp_source: FpSource,
+    pub tags: Vec<str>,
+    pub label: str,
+    pub pg_version: str,
+    pub query_identifier: Option<str>,
+    pub settings: Vec<(str, str)>,
+}
+
+pub struct PlanSummary {
+    pub execution_ms: f64,
+    pub planning_ms: f64,
+    pub planning_memory_used_kb: f64,
+    pub planning_memory_allocated_kb: f64,
+    pub triggers_ms: f64,
+    pub jit_ms: f64,
+    pub serialization: SerializationSummary,
+    pub node_count: u32,
+    pub max_depth: u32,
+    pub root_rows_actual: f64,
+    pub root_rows_planned: f64,
+    pub root_total_cost: f64,
+    pub buffers: SummaryBuffers,
+    pub io_timing_ms: IoTiming,
+    pub io_wall_ms: f64,
+    pub wal: WalStats,
+}
+
+pub struct Bottleneck {
+    pub node_id: u32,
+    pub node_type: str,
+    pub target: str,
+    pub exclusive_ms: f64,
+    pub time_pct: f64,
+    pub exclusive_buffers: u64,
+}
+
+pub struct Advice {
+    pub code: str,
+    pub severity: Severity,
+    pub node_id: Option<u32>,
+    pub title: str,
+    pub detail: str,
+    pub metric_value: f64,
+}
+
+@derive(Copy)
+pub struct NodeCost {
+    pub startup: f64,
+    pub total: f64,
+}
+
+@derive(Copy)
+pub struct NodeRows {
+    pub planned: f64,
+    pub actual_per_loop: f64,
+    pub loops: u64,
+    pub actual_total: f64,
+    pub skew_factor: Option<f64>,
+    pub skew_dir: Option<SkewDir>,
+}
+
+@derive(Copy)
+pub struct NodeTime {
+    pub startup_ms: f64,
+    pub total_per_loop_ms: f64,
+    pub inclusive_ms: f64,
+    pub exclusive_ms: f64,
+    pub worker_cpu_ms: f64,
+    pub time_pct: f64,
+    pub inclusive_time_pct: f64,
+    pub timing_clamped: bool,
+}
+
+pub struct ParallelInfo {
+    pub workers_planned: u32,
+    pub workers_launched: u32,
+    pub effective_participants: u32,
+    pub max_worker_ms: Option<f64>,
+    pub workers: Vec<WorkerStats>,
+}
+
+pub struct PlanNode {
+    pub id: u32,
+    pub parent_id: Option<u32>,
+    pub parent_rel: str,
+    pub depth: u32,
+    pub node_type: str,
+    pub parallel_aware: bool,
+    pub single_copy: bool,
+    pub attribution: Option<Attribution>,
+    pub relation: Option<str>,
+    pub schema: Option<str>,
+    pub alias: Option<str>,
+    pub index_name: Option<str>,
+    pub cte_name: Option<str>,
+    pub subplan_name: Option<str>,
+    pub cte_def_node_id: Option<u32>,
+    pub logical_path: str,
+    pub cost: NodeCost,
+    pub rows: NodeRows,
+    pub time: NodeTime,
+    pub buffers_inclusive: Buffers,
+    pub buffers_exclusive: Buffers,
+    pub io_timing_inclusive_ms: IoTiming,
+    pub io_timing_exclusive_ms: IoTiming,
+    pub io_wall_ms: f64,
+    pub wal: WalStats,
+    pub details: NodeDetails,
+    pub parallel: ParallelInfo,
+    pub omitted_children: u32,
+}
+
+pub struct AnalysisResult {
+    pub schema_version: str,
+    pub kind: str,
+    pub input_format: str,
+    pub is_analyzed: bool,
+    pub has_buffers: bool,
+    pub has_io_timing: bool,
+    pub redacted: bool,
+    pub truncated: bool,
+    pub omitted_nodes: u32,
+    pub meta: PlanMeta,
+    pub summary: PlanSummary,
+    pub top_bottlenecks: Vec<Bottleneck>,
+    pub advices: Vec<Advice>,
+    pub nodes: Vec<PlanNode>,
+    pub triggers: Vec<TriggerInfo>,
+    pub jit: Option<JitInfo>,
+}
+
+@derive(Copy)
+pub struct MetricDelta {
+    pub a: f64,
+    pub b: f64,
+    pub delta: f64,
+    pub delta_pct: Option<f64>,
+}
+
+pub fn MetricDelta.compute(a: f64, b: f64) -> MetricDelta {
+    if !std.f64.is_finite(a) || !std.f64.is_finite(b) {
+        let sa = if std.f64.is_finite(a) { a } else { 0.0 }
+        let sb = if std.f64.is_finite(b) { b } else { 0.0 }
+        return MetricDelta { a: sa, b: sb, delta: 0.0, delta_pct: .None }
+    }
+    let raw_delta = b - a
+    let delta = if std.f64.is_finite(raw_delta) { raw_delta } else { 0.0 }
+    let pct: Option<f64> = if a == 0.0 && b == 0.0 {
+        .Some(0.0)
+    } else if a <= 0.0 {
+        .None
+    } else {
+        let p = (raw_delta / a) * 100.0
+        if std.f64.is_finite(p) { .Some(p) } else { .None }
+    }
+    MetricDelta { a, b, delta, delta_pct: pct }
+}
+
+@derive(Copy)
+pub struct DiffOptions {
+    pub min_ms: f64,
+    pub min_buf_blocks: u64,
+}
+
+pub fn DiffOptions.default() -> DiffOptions {
+    DiffOptions { min_ms: DEFAULT_MIN_MS, min_buf_blocks: DEFAULT_MIN_BUF_BLOCKS }
+}
+
+pub struct DiffSummary {
+    pub execution_ms: MetricDelta,
+    pub planning_ms: MetricDelta,
+    pub total_buffers: MetricDelta,
+    pub shared_read_blocks: MetricDelta,
+    pub temp_written_blocks: MetricDelta,
+    pub local_blocks: MetricDelta,
+    pub root_rows_actual: MetricDelta,
+    pub root_total_cost: MetricDelta,
+}
+
+pub struct AdviceRef {
+    pub code: str,
+    pub severity: Severity,
+    pub node_id: Option<u32>,
+}
+
+pub struct NodeDiff {
+    pub match_kind: MatchKind,
+    pub node_a_id: Option<u32>,
+    pub node_b_id: Option<u32>,
+    pub label_a: Option<str>,
+    pub label_b: Option<str>,
+    pub reason: str,
+    pub delta_exclusive_ms: f64,
+    pub delta_inclusive_ms: f64,
+    pub delta_exclusive_buffers: i64,
+    pub delta_temp_written: i64,
+    pub delta_rows: f64,
+    pub delta_row_skew: Option<f64>,
+    pub status: NodeDiffStatus,
+}
+
+pub struct DiffPlanRef {
+    pub ref_name: str,
+    pub summary: PlanSummary,
+}
+
+pub struct DiffResult {
+    pub schema_version: str,
+    pub kind: str,
+    pub diff_mode: DiffMode,
+    pub verdict: Verdict,
+    pub redacted: bool,
+    pub truncated: bool,
+    pub omitted_nodes: u32,
+    pub a: DiffPlanRef,
+    pub b: DiffPlanRef,
+    pub diff_summary: DiffSummary,
+    pub shape_changes: Vec<str>,
+    pub advice_added: Vec<AdviceRef>,
+    pub advice_resolved: Vec<AdviceRef>,
+    pub regressions: Vec<NodeDiff>,
+    pub node_diffs: Vec<NodeDiff>,
+    pub plan_a_nodes: Vec<PlanNode>,
+    pub plan_b_nodes: Vec<PlanNode>,
+}
+
+pub enum CoreError {
+    PlainTextUnsupported,
+    EmptyInput,
+    InvalidJson { line: u32, byte: u64, message: str },
+    InputTooLarge { size_bytes: u64, limit_bytes: u64 },
+    DepthLimitExceeded { max_depth: u32 },
+    NodeLimitExceeded { max_nodes: u32 },
+    InvalidBudget { budget: u64, min_budget: u64 },
+    SqlValidationError { position: u64, message: str },
+    IncompatibleFlags { message: str },
+    InvalidInput { message: str },
+}
+
+pub fn CoreError.exit_code(e: CoreError) -> i32 {
+    let _ = e
+    2
+}
+
+pub fn CoreError.display(e: CoreError) -> str {
+    match e {
+        .PlainTextUnsupported => "Error: plain-text EXPLAIN is not supported in v1.0. Re-run with: EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) <your query>",
+        .EmptyInput => "Error: empty input",
+        .InvalidJson { line, byte, message } => {
+            let out: str = "Error: invalid JSON at line "
+            out.push_u64(line.to_u64())
+            out.push(", byte ")
+            out.push_u64(byte)
+            out.push(": ")
+            out.push(message)
+            out
+        },
+        .InputTooLarge { size_bytes, limit_bytes } => {
+            let out: str = "Error: input too large: "
+            out.push_u64(size_bytes)
+            out.push(" bytes exceeds limit ")
+            out.push_u64(limit_bytes)
+            out.push(" bytes")
+            out
+        },
+        .DepthLimitExceeded { max_depth } => {
+            let out: str = "Error: depth limit exceeded (max "
+            out.push_u64(max_depth.to_u64())
+            out.push(")")
+            out
+        },
+        .NodeLimitExceeded { max_nodes } => {
+            let out: str = "Error: node limit exceeded (max "
+            out.push_u64(max_nodes.to_u64())
+            out.push(")")
+            out
+        },
+        .InvalidBudget { budget, min_budget } => {
+            let min_bytes = std.u64.saturating_add(
+                std.u64.saturating_mul(min_budget / 5u64, 19u64),
+                ((min_budget % 5u64) * 19u64) / 5u64,
+            )
+            let out: str = "budget "
+            out.push_u64(budget)
+            out.push(" too small: minimum is ")
+            out.push_u64(min_budget)
+            out.push(" tokens (")
+            out.push_u64(min_bytes)
+            out.push(" bytes)")
+            out
+        },
+        .SqlValidationError { position, message } => {
+            let out: str = "Error: SQL validation failed at byte "
+            out.push_u64(position)
+            out.push(": ")
+            out.push(message)
+            out
+        },
+        .IncompatibleFlags { message } => {
+            let out: str = "Error: "
+            out.push(message)
+            out
+        },
+        .InvalidInput { message } => {
+            let out: str = "Error: invalid input: "
+            out.push(message)
+            out
+        },
+    }
+}

@@ -1,0 +1,222 @@
+namespace pgclot_core_model_test
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 {
+        -d < 0.000001
+    } else {
+        d < 0.000001
+    }
+}
+
+test "model constants match the v1.0 contract" {
+    assert pgclot_core.model.SCHEMA_VERSION == "1.0"
+    assert pgclot_core.model.BLCKSZ == 8192u64
+    assert pgclot_core.model.DEFAULT_MAX_INPUT_BYTES == 16u64 * 1024u64 * 1024u64
+    assert pgclot_core.model.HARD_MAX_INPUT_BYTES == 64u64 * 1024u64 * 1024u64
+    assert pgclot_core.model.MAX_PLAN_DEPTH == 128u32
+    assert pgclot_core.model.MAX_PLAN_NODES == 20_000u32
+    assert pgclot_core.model.MAX_JSON_DEPTH == 300u32
+    assert pgclot_core.model.MAX_JSON_CONTAINERS == 250_000u64
+    assert pgclot_core.model.MAX_JSON_VALUES == 2_000_000u64
+    assert pgclot_core.model.MIN_BUDGET_TOKENS == 200u64
+    assert pgclot_core.model.DEFAULT_MIN_MS == 1.0
+    assert pgclot_core.model.DEFAULT_MIN_BUF_BLOCKS == 128u64
+}
+
+test "metric delta computes RFC 8259 safe percentages" {
+    let zero_zero = pgclot_core.model.MetricDelta.compute(0.0, 0.0)
+    assert zero_zero.delta == 0.0
+    assert zero_zero.delta_pct == .Some(0.0)
+
+    let zero_pos = pgclot_core.model.MetricDelta.compute(0.0, 42.0)
+    assert zero_pos.delta == 42.0
+    assert zero_pos.delta_pct == .None
+
+    let zero_neg = pgclot_core.model.MetricDelta.compute(0.0, -5.0)
+    assert zero_neg.delta == -5.0
+    assert zero_neg.delta_pct == .None
+
+    let up = pgclot_core.model.MetricDelta.compute(100.0, 125.0)
+    assert approx(up.delta, 25.0)
+    assert match up.delta_pct {
+        .Some(v) => approx(v, 25.0),
+        .None => false,
+    }
+
+    let down = pgclot_core.model.MetricDelta.compute(100.0, 0.0)
+    assert approx(down.delta, -100.0)
+    assert match down.delta_pct {
+        .Some(v) => approx(v, -100.0),
+        .None => false,
+    }
+
+    // HIGH-11: negative baseline and non-finite inputs never flip sign or emit NaN/Inf
+    let neg_base = pgclot_core.model.MetricDelta.compute(-10.0, 20.0)
+    assert approx(neg_base.delta, 30.0)
+    assert neg_base.delta_pct == .None
+
+    let nan_val = 0.0 / 0.0
+    let inf_val = 1.0 / 0.0
+    let d_nan = pgclot_core.model.MetricDelta.compute(nan_val, 10.0)
+    assert std.f64.is_finite(d_nan.a) && std.f64.is_finite(d_nan.b) && std.f64.is_finite(d_nan.delta)
+    assert d_nan.delta_pct == .None
+
+    let d_inf = pgclot_core.model.MetricDelta.compute(10.0, inf_val)
+    assert std.f64.is_finite(d_inf.a) && std.f64.is_finite(d_inf.b) && std.f64.is_finite(d_inf.delta)
+    assert d_inf.delta_pct == .None
+
+    let d_ovf = pgclot_core.model.MetricDelta.compute(1.0e-308, 1.0e308)
+    assert d_ovf.delta_pct == .None
+}
+
+test "buffers IO and serialization helpers" {
+    let zero = pgclot_core.model.Buffers.zero()
+    assert zero.total_blocks() == 0u64
+    assert zero.shared_total() == 0u64
+    assert zero.local_total() == 0u64
+    assert zero.shared_hit_ratio() == .None
+    assert zero.temp_spill_bytes() == 0u64
+    assert zero.total_read_bytes() == 0u64
+
+    let b = pgclot_core.model.Buffers {
+        shared_hit: 412,
+        shared_read: 18,
+        shared_dirtied: 3,
+        shared_written: 4,
+        local_hit: 5,
+        local_read: 6,
+        local_dirtied: 7,
+        local_written: 8,
+        temp_read: 9,
+        temp_written: 128,
+    }
+    assert b.total_blocks() == 600u64
+    assert b.shared_total() == 430u64
+    assert b.local_total() == 26u64
+    let ratio = b.shared_hit_ratio() ?? 0.0
+    assert ratio > 0.958 && ratio < 0.959
+    assert b.temp_spill_bytes() == 1_048_576u64
+    assert b.total_read_bytes() == (18u64 + 6u64 + 9u64) * 8192u64
+
+    let io0 = pgclot_core.model.IoTiming.zero(false)
+    assert io0.total_ms() == 0.0
+    assert !io0.has_any()
+    assert !io0.io_legacy_combined
+
+    let io1 = pgclot_core.model.IoTiming {
+        shared_read: 1.5,
+        shared_write: 2.0,
+        local_read: 0.5,
+        local_write: 0.25,
+        temp_read: 3.0,
+        temp_write: 0.75,
+        io_legacy_combined: true,
+    }
+    assert approx(io1.total_ms(), 8.0)
+    assert io1.has_any()
+    assert io1.io_legacy_combined
+
+    let ser = pgclot_core.model.SerializationSummary.default_none()
+    assert ser.format == "text"
+    assert ser.time_ms == 0.0
+    assert ser.output_volume_kb == 0u64
+}
+
+test "severity ranking and enum canonical strings" {
+    assert pgclot_core.model.Severity.Critical.rank() == 0u8
+    assert pgclot_core.model.Severity.Warn.rank() == 1u8
+    assert pgclot_core.model.Severity.Info.rank() == 2u8
+    assert pgclot_core.model.Severity.Critical.rank() < pgclot_core.model.Severity.Warn.rank()
+    assert pgclot_core.model.Severity.Warn.rank() < pgclot_core.model.Severity.Info.rank()
+
+    assert pgclot_core.model.FpSource.Sql.as_str() == "sql"
+    assert pgclot_core.model.FpSource.Relations.as_str() == "relations"
+    assert pgclot_core.model.Attribution.Exact.as_str() == "exact"
+    assert pgclot_core.model.Attribution.Unverified.as_str() == "unverified"
+    assert pgclot_core.model.SkewDir.Under.as_str() == "under"
+    assert pgclot_core.model.SkewDir.Over.as_str() == "over"
+    assert pgclot_core.model.SkewDir.Exact.as_str() == "exact"
+    assert pgclot_core.model.Severity.Critical.as_str() == "critical"
+    assert pgclot_core.model.Severity.Warn.as_str() == "warn"
+    assert pgclot_core.model.Severity.Info.as_str() == "info"
+    assert pgclot_core.model.DiffMode.Analyzed.as_str() == "analyzed"
+    assert pgclot_core.model.DiffMode.Estimate.as_str() == "estimate"
+    assert pgclot_core.model.Verdict.Improved.as_str() == "improved"
+    assert pgclot_core.model.Verdict.Regressed.as_str() == "regressed"
+    assert pgclot_core.model.Verdict.Mixed.as_str() == "mixed"
+    assert pgclot_core.model.Verdict.Neutral.as_str() == "neutral"
+    assert pgclot_core.model.MatchKind.Exact.as_str() == "exact"
+    assert pgclot_core.model.MatchKind.OperatorChanged.as_str() == "operator_changed"
+    assert pgclot_core.model.MatchKind.JoinReordered.as_str() == "join_reordered"
+    assert pgclot_core.model.MatchKind.Structural.as_str() == "structural"
+    assert pgclot_core.model.MatchKind.Added.as_str() == "added"
+    assert pgclot_core.model.MatchKind.Removed.as_str() == "removed"
+    assert pgclot_core.model.NodeDiffStatus.Improved.as_str() == "improved"
+    assert pgclot_core.model.NodeDiffStatus.Regressed.as_str() == "regressed"
+    assert pgclot_core.model.NodeDiffStatus.Unchanged.as_str() == "unchanged"
+    assert pgclot_core.model.NodeDiffStatus.Added.as_str() == "added"
+    assert pgclot_core.model.NodeDiffStatus.Removed.as_str() == "removed"
+}
+
+test "core error variants exit code and display contract" {
+    let e1 = pgclot_core.model.CoreError.PlainTextUnsupported
+    assert e1.exit_code() == 2
+    assert e1.display() == "Error: plain-text EXPLAIN is not supported in v1.0. Re-run with: EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON) <your query>"
+
+    let e2 = pgclot_core.model.CoreError.EmptyInput
+    assert e2.exit_code() == 2
+
+    let e3 = pgclot_core.model.CoreError.InvalidJson { line: 3u32, byte: 17u64, message: "bad" }
+    assert e3.exit_code() == 2
+
+    let e4 = pgclot_core.model.CoreError.InputTooLarge { size_bytes: 100u64, limit_bytes: 10u64 }
+    assert e4.exit_code() == 2
+
+    let e5 = pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: 128u32 }
+    assert e5.exit_code() == 2
+
+    let e6 = pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: 20_000u32 }
+    assert e6.exit_code() == 2
+
+    let e7 = pgclot_core.model.CoreError.InvalidBudget { budget: 199u64, min_budget: 200u64 }
+    assert e7.exit_code() == 2
+    assert e7.display() == "budget 199 too small: minimum is 200 tokens (760 bytes)"
+
+    let e7b = pgclot_core.model.CoreError.InvalidBudget { budget: 50u64, min_budget: 300u64 }
+    assert e7b.display() == "budget 50 too small: minimum is 300 tokens (1140 bytes)"
+
+    let e8 = pgclot_core.model.CoreError.SqlValidationError { position: 4u64, message: "x" }
+    assert e8.exit_code() == 2
+
+    let e9 = pgclot_core.model.CoreError.IncompatibleFlags { message: "--save --redact-all" }
+    assert e9.exit_code() == 2
+    assert e9.display().contains("--save --redact-all")
+
+    let e10 = pgclot_core.model.CoreError.InvalidInput { message: "not an EXPLAIN plan" }
+    assert e10.exit_code() == 2
+    assert e10.display().contains("invalid input")
+    assert e10.display().contains("not an EXPLAIN plan")
+}
+
+test "buffer arithmetic saturates on crafted large values" {
+    let big = 10_000_000_000_000_000_000u64
+    let b = pgclot_core.model.Buffers {
+        shared_hit: big,
+        shared_read: big,
+        shared_dirtied: big,
+        shared_written: big,
+        local_hit: big,
+        local_read: big,
+        local_dirtied: big,
+        local_written: big,
+        temp_read: big,
+        temp_written: big,
+    }
+    assert b.total_blocks() == std.u64.MAX
+    assert b.shared_total() == std.u64.MAX
+    assert b.local_total() == std.u64.MAX
+    assert b.temp_spill_bytes() == std.u64.MAX
+    assert b.total_read_bytes() == std.u64.MAX
+    assert b.shared_hit_ratio() is .Some(_)
+}

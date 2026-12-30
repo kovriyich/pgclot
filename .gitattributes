@@ -1,0 +1,12 @@
+# GitHub Linguist does not recognize .blood yet, so hide the language bar
+# rather than showing the remaining ~9% of HTML viewer and helper scripts as 100%.
+* linguist-detectable=false
+*.blood linguist-detectable=true
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.gz binary
+*.zip binary

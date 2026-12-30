@@ -1,0 +1,2625 @@
+namespace pgclot_core.parse_text
+
+// Native PostgreSQL plain-text EXPLAIN parser (PG 14-18).
+// Produces the exact same RawPlanRoot representation as parse_json.parse_explain_json,
+// with canonical FORMAT JSON node types, defaults, and parent relationships so that
+// metrics, fingerprint, advice, and cross-format diff have semantic parity.
+
+priv struct Line {
+    indent: u64,
+    text: str,
+}
+
+priv struct PendingSubplan {
+    owner_idx: u64,
+    parent_rel: str,
+    subplan_name: str,
+}
+
+@derive(Copy)
+priv struct StackFrame {
+    node_idx: u64,
+    indent: u64,
+}
+
+@derive(Copy, Eq)
+priv enum FooterSection {
+    None,
+    Planning,
+    Serialization,
+    Jit,
+}
+
+priv struct ParseNodeRec {
+    node: pgclot_core.model.RawNode,
+    children: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct WorkerContext {
+    indent: u64,
+    worker_number: u32,
+}
+
+priv struct ParseContext {
+    nodes: Vec<ParseNodeRec>,
+    has_buffers: bool,
+    has_io_timing: bool,
+    planning_time_ms: Option<f64>,
+    execution_time_ms: Option<f64>,
+    query_identifier: Option<str>,
+    planning_memory_used_kb: Option<f64>,
+    planning_memory_allocated_kb: Option<f64>,
+    serialization: Option<pgclot_core.model.SerializationSummary>,
+    triggers: Vec<pgclot_core.model.TriggerInfo>,
+    jit: Option<pgclot_core.model.JitInfo>,
+    settings: Vec<(str, str)>,
+}
+
+// ---------------------------------------------------------------------------
+// Low-level character and string helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn clamp_u32(v: u64) -> u32 {
+    let max32 = std.u32.MAX.to_u64()
+    if v > max32 { std.u32.MAX } else { v.to_u32() }
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        if !is_digit(s.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn eq_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    let i = 0u64
+    while i < lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_sub(s: str, start: u64, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return .Some(start)
+    }
+    if start + needle.len() > s.len() {
+        return .None
+    }
+    let limit = s.len() - needle.len()
+    let i = start
+    while i <= limit {
+        if eq_at(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_sub(s: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > s.len() {
+        return .None
+    }
+    let i = s.len() - needle.len() + 1u64
+    while i > 0u64 {
+        let p = i - 1u64
+        if eq_at(s, p, needle) {
+            return .Some(p)
+        }
+        i = p
+    }
+    .None
+}
+
+priv fn trim_left(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\r' || s.byte(i) == '\n') {
+        i += 1u64
+    }
+    s[i..s.len()].clone()
+}
+
+priv fn trim_right(s: str) -> str {
+    let e = s.len()
+    while e > 0u64 && (s.byte(e - 1u64) == ' ' || s.byte(e - 1u64) == '\t' || s.byte(e - 1u64) == '\r' || s.byte(e - 1u64) == '\n') {
+        e -= 1u64
+    }
+    s[0u64..e].clone()
+}
+
+priv fn trim_str(s: str) -> str {
+    trim_right(trim_left(s))
+}
+
+priv fn strip_bom(input: str) -> str {
+    if input.len() >= 3u64 && input.byte(0u64) == 0xEFu8 && input.byte(1u64) == 0xBBu8 && input.byte(2u64) == 0xBFu8 {
+        input[3u64..input.len()].clone()
+    } else {
+        input.clone()
+    }
+}
+
+priv fn parse_u64_at(s: str, start: u64) -> Option<(u64, u64)> {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    let dstart = i
+    let val = 0u64
+    while i < s.len() && is_digit(s.byte(i)) {
+        let d = (s.byte(i) - '0').to_u64()
+        val = std.u64.saturating_add(std.u64.saturating_mul(val, 10u64), d)
+        i += 1u64
+    }
+    if i == dstart {
+        .None
+    } else {
+        .Some((val, i))
+    }
+}
+
+priv fn parse_f64_at(s: str, start: u64) -> Option<(f64, u64)> {
+    let n = s.len()
+    let i = start
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    let num_start = i
+    if i < n && (s.byte(i) == '-' || s.byte(i) == '+') {
+        i += 1u64
+    }
+    let dstart = i
+    while i < n && is_digit(s.byte(i)) {
+        i += 1u64
+    }
+    let has_int = i > dstart
+    let has_frac = false
+    if i < n && s.byte(i) == '.' {
+        if i + 1u64 < n && is_digit(s.byte(i + 1u64)) {
+            i += 1u64
+            while i < n && is_digit(s.byte(i)) {
+                i += 1u64
+            }
+            has_frac = true
+        }
+    }
+    if !has_int && !has_frac {
+        return .None
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        let ep = i + 1u64
+        if ep < n && (s.byte(ep) == '-' || s.byte(ep) == '+') {
+            ep += 1u64
+        }
+        let edstart = ep
+        while ep < n && is_digit(s.byte(ep)) {
+            ep += 1u64
+        }
+        if ep > edstart {
+            i = ep
+        }
+    }
+    let tok: view str = s[num_start..i]
+    let val = try {
+        std.num.parse_f64(tok)?
+    } catch {
+        std.Malformed => return .None,
+    }
+    if !val.is_finite() {
+        return .None
+    }
+    let clamped = if val < 0.0 { 0.0 } else { val }
+    .Some((clamped, i))
+}
+
+priv fn parse_u64_exact(s: str) -> Option<u64> {
+    let t = trim_str(s)
+    match parse_u64_at(t, 0u64) {
+        .Some((v, end)) => if end == t.len() { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn parse_f64_exact(s: str) -> Option<f64> {
+    let t = trim_str(s)
+    match parse_f64_at(t, 0u64) {
+        .Some((v, end)) => if end == t.len() { .Some(v) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn unquote_sql_ident(s: str) -> str {
+    let t = trim_str(s)
+    if t.len() >= 2u64 && t.byte(0u64) == '"' && t.byte(t.len() - 1u64) == '"' {
+        let inner: str = t[1u64..(t.len() - 1u64)].clone()
+        std.text.replace(inner, "\"\"", "\"")
+    } else {
+        t
+    }
+}
+
+priv fn unquote_single_quoted(s: str) -> str {
+    let t = trim_str(s)
+    if t.len() >= 2u64 && t.byte(0u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
+        let inner: str = t[1u64..(t.len() - 1u64)].clone()
+        std.text.replace(inner, "''", "'")
+    } else {
+        t
+    }
+}
+
+priv fn unescape_csv_line(s: str) -> str {
+    if s.len() >= 2u64 && s.byte(0u64) == '"' && s.byte(s.len() - 1u64) == '"' {
+        let inner: str = s[1u64..(s.len() - 1u64)].clone()
+        std.text.replace(inner, "\"\"", "\"")
+    } else {
+        s.clone()
+    }
+}
+
+priv fn split_top_level_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let start = 0u64
+    let paren_depth = 0i32
+    let bracket_depth = 0i32
+    let in_sq = false
+    let sq_escape = false
+    let in_dq = false
+    let dollar_tag: str = ""
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if dollar_tag.len() > 0u64 {
+            let tlen = dollar_tag.len()
+            if eq_at(s, i, dollar_tag) {
+                dollar_tag = ""
+                i += tlen
+                continue
+            }
+        } else if in_sq {
+            if sq_escape && b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == '\'' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '\'' {
+                    i += 2u64
+                    continue
+                }
+                in_sq = false
+                sq_escape = false
+            }
+        } else if in_dq {
+            if b == '"' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '"' {
+                    i += 2u64
+                    continue
+                }
+                in_dq = false
+            }
+        } else {
+            if b == '\'' {
+                let esc = false
+                if i > 0u64 && (s.byte(i - 1u64) == 'e' || s.byte(i - 1u64) == 'E') {
+                    if i == 1u64 || !is_sql_ident_cont(s.byte(i - 2u64)) {
+                        esc = true
+                    }
+                }
+                in_sq = true
+                sq_escape = esc
+            } else if b == '"' {
+                in_dq = true
+            } else if b == '$' {
+                if (i == 0u64 || !is_sql_ident_cont(s.byte(i - 1u64)))
+                    && match_dollar_tag_at(s, i) is .Some(tag)
+                {
+                    let tlen = tag.len()
+                    dollar_tag = tag
+                    i += tlen
+                    continue
+                }
+            } else if b == '(' {
+                paren_depth += 1
+            } else if b == ')' && paren_depth > 0 {
+                paren_depth -= 1
+            } else if b == '[' {
+                bracket_depth += 1
+            } else if b == ']' && bracket_depth > 0 {
+                bracket_depth -= 1
+            } else if b == ',' && paren_depth == 0 && bracket_depth == 0 {
+                let part = trim_str(s[start..i].clone())
+                if part.len() > 0u64 {
+                    out.push(part)
+                }
+                start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    let tail = trim_str(s[start..n].clone())
+    if tail.len() > 0u64 {
+        out.push(tail)
+    }
+    out
+}
+
+priv fn tokenize_quote_aware(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        let in_dq = false
+        while i < n {
+            let b = s.byte(i)
+            if in_dq {
+                if b == '"' {
+                    if i + 1u64 < n && s.byte(i + 1u64) == '"' {
+                        i += 2u64
+                        continue
+                    }
+                    in_dq = false
+                }
+                i += 1u64
+            } else {
+                if b == '"' {
+                    in_dq = true
+                    i += 1u64
+                } else if b == ' ' || b == '\t' {
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+        if i > start {
+            out.push(s[start..i].clone())
+        }
+    }
+    out
+}
+
+// Split "schema"."rel" or schema.rel on dot outside double quotes.
+priv fn split_schema_ident(tok: str) -> (Option<str>, str) {
+    let n = tok.len()
+    let in_dq = false
+    let dot_pos: Option<u64> = .None
+    let i = 0u64
+    while i < n {
+        let b = tok.byte(i)
+        if in_dq {
+            if b == '"' {
+                if i + 1u64 < n && tok.byte(i + 1u64) == '"' {
+                    i += 2u64
+                    continue
+                }
+                in_dq = false
+            }
+        } else {
+            if b == '"' {
+                in_dq = true
+            } else if b == '.' {
+                dot_pos = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    match dot_pos {
+        .Some(dp) => {
+            let sch = unquote_sql_ident(tok[0u64..dp].clone())
+            let name = unquote_sql_ident(tok[(dp + 1u64)..n].clone())
+            (.Some(sch), name)
+        },
+        .None => (.None, unquote_sql_ident(tok)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Empty RawNode / NodeDetails constructors
+// ---------------------------------------------------------------------------
+
+priv fn empty_details() -> pgclot_core.model.NodeDetails {
+    pgclot_core.model.NodeDetails {
+        filter: .None,
+        index_cond: .None,
+        hash_cond: .None,
+        merge_cond: .None,
+        join_filter: .None,
+        recheck_cond: .None,
+        one_time_filter: .None,
+        sort_key: .None,
+        group_key: .None,
+        cache_key: .None,
+        function_call: .None,
+        output: .None,
+        rows_removed_by_filter: .None,
+        rows_removed_by_join_filter: .None,
+        rows_removed_by_index_recheck: .None,
+        sort_method: .None,
+        sort_space_type: .None,
+        sort_space_kb: .None,
+        hash_batches: .None,
+        lossy_heap_blocks: .None,
+        heap_fetches: .None,
+        subplans_removed: .None,
+        join_type: .None,
+        strategy: .None,
+        scan_direction: .None,
+        partial_mode: .None,
+    }
+}
+
+priv fn empty_raw_node() -> pgclot_core.model.RawNode {
+    let workers: Vec<pgclot_core.model.WorkerStats> = []
+    let plans: Vec<pgclot_core.model.RawNode> = []
+    pgclot_core.model.RawNode {
+        node_type: "",
+        parent_relationship: .None,
+        subplan_name: .None,
+        cte_name: .None,
+        relation_name: .None,
+        schema: .None,
+        alias: .None,
+        index_name: .None,
+        parallel_aware: false,
+        single_copy: false,
+        startup_cost: 0.0,
+        total_cost: 0.0,
+        plan_rows: 0.0,
+        plan_width: 0u64,
+        actual_startup_time: .None,
+        actual_total_time: .None,
+        actual_rows: .None,
+        actual_loops: .None,
+        buffers: pgclot_core.model.Buffers.zero(),
+        io_timing: pgclot_core.model.IoTiming.zero(false),
+        wal: pgclot_core.model.WalStats.zero(),
+        details: empty_details(),
+        workers_planned: 0u32,
+        workers_launched: 0u32,
+        workers,
+        plans,
+    }
+}
+
+priv fn empty_jit() -> pgclot_core.model.JitInfo {
+    pgclot_core.model.JitInfo {
+        functions: 0u64,
+        inlining: false,
+        optimization: false,
+        expressions: false,
+        deforming: false,
+        timing_generation_ms: 0.0,
+        timing_inlining_ms: 0.0,
+        timing_optimization_ms: 0.0,
+        timing_emission_ms: 0.0,
+        timing_deform_ms: 0.0,
+        timing_total_ms: 0.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: Preprocessing (BOM, CRLF, psql ASCII/Unicode, auto_explain, CSV)
+// ---------------------------------------------------------------------------
+
+priv fn is_unicode_box_char_at(t: str, i: u64) -> bool {
+    if i + 3u64 > t.len() {
+        return false
+    }
+    let b0 = t.byte(i)
+    let b1 = t.byte(i + 1u64)
+    let b2 = t.byte(i + 2u64)
+    b0 == 0xE2u8 && (b1 == 0x94u8 || b1 == 0x95u8) && b2 >= 0x80u8 && b2 <= 0xBFu8
+}
+
+priv fn is_separator_line(t: str) -> bool {
+    let has_marker = false
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '-' || c == '+' || c == '=' {
+            has_marker = true
+            i += 1u64
+        } else if c == '|' || c == ' ' || c == '\t' {
+            i += 1u64
+        } else if is_unicode_box_char_at(t, i) {
+            has_marker = true
+            i += 3u64
+        } else {
+            return false
+        }
+    }
+    has_marker
+}
+
+priv fn is_row_count_footer(t: str) -> bool {
+    if t.len() < 2u64 || t.byte(0u64) != '(' || t.byte(t.len() - 1u64) != ')' {
+        return false
+    }
+    let inner = t[1u64..(t.len() - 1u64)].clone()
+    if inner == "1 row" {
+        return true
+    }
+    if inner.ends_with(" rows") && inner.len() > 5u64 {
+        let num = inner[0u64..(inner.len() - 5u64)].clone()
+        return is_all_digits(num)
+    }
+    false
+}
+
+priv fn ends_with_utf8_3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
+    let n = s.len()
+    n >= 3u64 && s.byte(n - 3u64) == b0 && s.byte(n - 2u64) == b1 && s.byte(n - 1u64) == b2
+}
+
+priv fn starts_with_utf8_3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
+    s.len() >= 3u64 && s.byte(0u64) == b0 && s.byte(1u64) == b1 && s.byte(2u64) == b2
+}
+
+priv fn count_indent_and_rest(raw: str) -> (u64, str) {
+    let cols = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == ' ' {
+            cols += 1u64
+            i += 1u64
+        } else if b == '\t' {
+            cols += 8u64 - (cols % 8u64)
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    (cols, trim_right(raw[i..raw.len()].clone()))
+}
+
+priv fn is_auto_explain_header(t: str) -> bool {
+    if find_sub(t, 0u64, "LOG:") is .Some(lp) {
+        if find_sub(t, lp + 4u64, "duration:") is .Some(dp) {
+            if find_sub(t, dp + 9u64, "plan:") is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_trailing_stats_only(header: str) -> str {
+    let cur = trim_right(header)
+    while cur.len() > 0u64 && cur.byte(cur.len() - 1u64) == ')' {
+        let close_pos = cur.len() - 1u64
+        let .Some(open_pos) = find_matching_open_paren(cur, close_pos) else { break }
+        let inner = cur[(open_pos + 1u64)..close_pos].clone()
+        if !is_plan_stats_paren(inner) {
+            break
+        }
+        cur = trim_right(cur[0u64..open_pos].clone())
+    }
+    cur
+}
+
+priv fn is_exact_no_target_op(op: str) -> bool {
+    op == "Hash"
+        || op == "Aggregate"
+        || op == "GroupAggregate"
+        || op == "HashAggregate"
+        || op == "MixedAggregate"
+        || op == "Partial Aggregate"
+        || op == "Partial GroupAggregate"
+        || op == "Partial HashAggregate"
+        || op == "Partial MixedAggregate"
+        || op == "Finalize Aggregate"
+        || op == "Finalize GroupAggregate"
+        || op == "Finalize HashAggregate"
+        || op == "Finalize MixedAggregate"
+        || op == "Group"
+        || op == "WindowAgg"
+        || op == "Unique"
+        || op == "SetOp"
+        || op == "SetOp Intersect"
+        || op == "SetOp Intersect All"
+        || op == "SetOp Except"
+        || op == "SetOp Except All"
+        || op == "HashSetOp"
+        || op == "HashSetOp Intersect"
+        || op == "HashSetOp Intersect All"
+        || op == "HashSetOp Except"
+        || op == "HashSetOp Except All"
+        || op == "LockRows"
+        || op == "Limit"
+        || op == "Sort"
+        || op == "Incremental Sort"
+        || op == "Materialize"
+        || op == "Memoize"
+        || op == "Result"
+        || op == "ProjectSet"
+        || op == "Append"
+        || op == "Merge Append"
+        || op == "Recursive Union"
+        || op == "Gather"
+        || op == "Gather Merge"
+        || op == "BitmapAnd"
+        || op == "BitmapOr"
+        || op == "ModifyTable"
+        || op == "Nested Loop"
+        || op == "Nested Loop Left Join"
+        || op == "Nested Loop Semi Join"
+        || op == "Nested Loop Anti Join"
+        || op == "Hash Join"
+        || op == "Hash Left Join"
+        || op == "Hash Right Join"
+        || op == "Hash Full Join"
+        || op == "Hash Semi Join"
+        || op == "Hash Anti Join"
+        || op == "Hash Right Semi Join"
+        || op == "Hash Right Anti Join"
+        || op == "Merge Join"
+        || op == "Merge Left Join"
+        || op == "Merge Right Join"
+        || op == "Merge Full Join"
+        || op == "Merge Semi Join"
+        || op == "Merge Anti Join"
+        || op == "Function Scan"
+        || op == "Foreign Scan"
+        || op == "Custom Scan"
+}
+
+priv fn is_target_op_prefix(op: str) -> bool {
+    op == "Seq Scan"
+        || op == "Index Scan"
+        || op == "Index Scan Backward"
+        || op == "Index Only Scan"
+        || op == "Index Only Scan Backward"
+        || op == "Bitmap Heap Scan"
+        || op == "Bitmap Index Scan"
+        || op == "Tid Scan"
+        || op == "Tid Range Scan"
+        || op == "Sample Scan"
+        || op == "Subquery Scan"
+        || op == "Function Scan"
+        || op == "Table Function Scan"
+        || op == "Values Scan"
+        || op == "CTE Scan"
+        || op == "Named Tuplestore Scan"
+        || op == "WorkTable Scan"
+        || op == "Foreign Scan"
+        || op == "Foreign Insert"
+        || op == "Foreign Update"
+        || op == "Foreign Delete"
+        || op == "Insert"
+        || op == "Update"
+        || op == "Delete"
+        || op == "Merge"
+}
+
+priv fn custom_scan_provider_end(s: str) -> Option<u64> {
+    if !s.starts_with("Custom Scan (") {
+        return .None
+    }
+    let depth = 0i32
+    let i = 12u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn is_known_plan_head(t: str) -> bool {
+    let base = strip_trailing_stats_only(t)
+    if base.starts_with("Parallel ") {
+        base = trim_left(base[9u64..base.len()].clone())
+    }
+    if base.starts_with("Async ") {
+        base = trim_left(base[6u64..base.len()].clone())
+    }
+    if base.len() == 0u64 {
+        return false
+    }
+    if is_exact_no_target_op(base) {
+        return true
+    }
+    if custom_scan_provider_end(base) is .Some(cp) {
+        if cp + 1u64 == base.len() {
+            return true
+        }
+        let after: view str = base[(cp + 1u64)..base.len()]
+        if after.starts_with(" on ") || after.starts_with(" using ") {
+            return true
+        }
+        return false
+    }
+    if base.starts_with("Custom Scan on ") || base.starts_with("Custom Scan using ") {
+        return true
+    }
+    // Check "<TargetOp> using ..." or "<TargetOp> on ..." with exact word boundary.
+    if find_sub(base, 0u64, " using ") is .Some(up) {
+        let prefix = trim_right(base[0u64..up].clone())
+        if is_target_op_prefix(prefix) {
+            return true
+        }
+    }
+    if find_sub(base, 0u64, " on ") is .Some(op) {
+        let prefix = trim_right(base[0u64..op].clone())
+        if is_target_op_prefix(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_node_cost_or_actual(t: str) -> bool {
+    find_sub(t, 0u64, "(cost=") is .Some(_)
+        || find_sub(t, 0u64, "(actual time=") is .Some(_)
+        || find_sub(t, 0u64, "(actual rows=") is .Some(_)
+        || find_sub(t, 0u64, "(never executed)") is .Some(_)
+}
+
+pub fn looks_like_text_explain(input: str) -> bool {
+    let text0 = strip_bom(input)
+    let n = text0.len()
+    let p = 0u64
+    let checked = 0u32
+    let saw_query_plan = false
+    let saw_auto_explain = false
+    while p < n && checked < 64u32 {
+        let e = p
+        while e < n && text0.byte(e) != '\n' {
+            e += 1u64
+        }
+        let line_end = if e > p && text0.byte(e - 1u64) == '\r' { e - 1u64 } else { e }
+        let raw = text0[p..line_end].clone()
+        p = if e < n { e + 1u64 } else { n }
+        let content = strip_single_psql_border(raw)
+        let t = trim_str(content)
+        if t.len() == 0u64 || is_separator_line(t) || is_row_count_footer(t) || t.starts_with("Time:") {
+            continue
+        }
+        if t == "QUERY PLAN" {
+            saw_query_plan = true
+            continue
+        }
+        let u = unescape_csv_line(t)
+        let ut = trim_str(u)
+        if is_auto_explain_header(ut) {
+            saw_auto_explain = true
+            continue
+        }
+        if saw_auto_explain && ut.len() > 0u64 && (ut.byte(0u64) == '{' || ut.byte(0u64) == '[') {
+            return false
+        }
+        if ut.starts_with("Query Text:") || ut.starts_with("Query Parameters:") {
+            continue
+        }
+        if (saw_query_plan || saw_auto_explain) && is_known_plan_head(ut) {
+            return true
+        }
+        if is_known_plan_head(ut) && has_node_cost_or_actual(ut) {
+            return true
+        }
+        checked += 1u32
+    }
+    false
+}
+
+priv fn strip_single_psql_border(raw: str) -> str {
+    let s0 = 0u64
+    let s1 = raw.len()
+    let has_left = false
+    if s1 > s0 && raw.byte(s0) == '|' {
+        s0 += 1u64
+        has_left = true
+    } else if s1 >= s0 + 3u64
+        && raw.byte(s0) == 0xE2u8
+        && raw.byte(s0 + 1u64) == 0x94u8
+        && raw.byte(s0 + 2u64) == 0x82u8
+    {
+        s0 += 3u64
+        has_left = true
+    }
+    if has_left && s1 > s0 && raw.byte(s0) == ' ' {
+        // Only strip the single padding space that psql puts next to the left border;
+        // preserve any inner indentation spaces after it.
+        s0 += 1u64
+    }
+    let has_right = false
+    if s1 > s0 && raw.byte(s1 - 1u64) == '|' {
+        s1 -= 1u64
+        has_right = true
+    } else if s1 >= s0 + 3u64
+        && raw.byte(s1 - 3u64) == 0xE2u8
+        && raw.byte(s1 - 2u64) == 0x94u8
+        && raw.byte(s1 - 1u64) == 0x82u8
+    {
+        s1 -= 3u64
+        has_right = true
+    }
+    if has_right && s1 > s0 && raw.byte(s1 - 1u64) == ' ' {
+        s1 -= 1u64
+    }
+    raw[s0..s1].clone()
+}
+
+priv fn strip_psql_nl_right(s: str) -> str {
+    // In psql print.c, trailing '+' (ASCII) or '↵' (U+21B5, Unicode) marks an embedded newline
+    // (nl_right), NOT a soft wrap. Strip it without joining the next line.
+    let e = s.len()
+    while e > 0u64 && (s.byte(e - 1u64) == ' ' || s.byte(e - 1u64) == '\t') {
+        e -= 1u64
+    }
+    if e > 0u64 && s.byte(e - 1u64) == '+' {
+        return trim_right(s[0u64..(e - 1u64)].clone())
+    }
+    if e >= 3u64
+        && s.byte(e - 3u64) == 0xE2u8
+        && s.byte(e - 2u64) == 0x86u8
+        && s.byte(e - 1u64) == 0xB5u8
+    {
+        return trim_right(s[0u64..(e - 3u64)].clone())
+    }
+    s[0u64..e].clone()
+}
+
+priv fn is_ellipsis_wrap_end(s: str) -> bool {
+    // U+2026 (…) = E2 80 A6
+    ends_with_utf8_3(s, 0xE2u8, 0x80u8, 0xA6u8)
+}
+
+priv fn is_ellipsis_wrap_start(s: str) -> bool {
+    starts_with_utf8_3(s, 0xE2u8, 0x80u8, 0xA6u8)
+}
+
+priv fn has_psql_border(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 {
+        return false
+    }
+    if raw.byte(0u64) == '|' || raw.byte(n - 1u64) == '|' {
+        return true
+    }
+    if n >= 3u64
+        && raw.byte(0u64) == 0xE2u8
+        && raw.byte(1u64) == 0x94u8
+        && raw.byte(2u64) == 0x82u8
+    {
+        return true
+    }
+    if n >= 3u64
+        && raw.byte(n - 3u64) == 0xE2u8
+        && raw.byte(n - 2u64) == 0x94u8
+        && raw.byte(n - 1u64) == 0x82u8
+    {
+        return true
+    }
+    false
+}
+
+priv fn preprocess_raw_lines(raw_input: str, max_input_bytes: u64) -> Vec<Line> fails { pgclot_core.model.CoreError } {
+    let limit = pgclot_core.parse_json.effective_limit(max_input_bytes)
+    if raw_input.len() > limit {
+        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: raw_input.len(), limit_bytes: limit }
+    }
+    let text0 = strip_bom(raw_input)
+    let raw_lines: Vec<str> = []
+    let n = text0.len()
+    let p = 0u64
+    let in_auto_explain_preamble = false
+    let pending_soft_wrap = false
+    let has_psql_frame = false
+    while p < n {
+        let e = p
+        while e < n && text0.byte(e) != '\n' {
+            e += 1u64
+        }
+        let line_end = if e > p && text0.byte(e - 1u64) == '\r' { e - 1u64 } else { e }
+        let raw_line = text0[p..line_end].clone()
+        p = if e < n { e + 1u64 } else { n }
+
+        let line_bordered = has_psql_border(raw_line)
+        if line_bordered {
+            has_psql_frame = true
+        }
+        let unbordered = strip_single_psql_border(raw_line)
+        let stripped_nl = if has_psql_frame || line_bordered {
+            strip_psql_nl_right(unbordered)
+        } else {
+            unbordered
+        }
+        let trimmed = trim_str(stripped_nl)
+        if trimmed.len() == 0u64 {
+            continue
+        }
+        if trimmed == "QUERY PLAN" {
+            has_psql_frame = true
+            continue
+        }
+        if is_separator_line(trimmed) {
+            has_psql_frame = true
+            continue
+        }
+        if is_row_count_footer(trimmed) || trimmed.starts_with("Time:") {
+            continue
+        }
+        let uncsv = unescape_csv_line(stripped_nl)
+        // If unescape_csv_line stripped outer quotes, check trimmed again
+        let t2 = trim_str(uncsv)
+        if t2.len() == 0u64 || t2 == "QUERY PLAN" || is_separator_line(t2) || is_row_count_footer(t2) {
+            continue
+        }
+        if is_auto_explain_header(t2) {
+            in_auto_explain_preamble = true
+            pending_soft_wrap = false
+            continue
+        }
+        if in_auto_explain_preamble {
+            // Skip Query Text:, Query Parameters:, and multi-line SQL continuations
+            // until the first valid root plan node header with stats.
+            if is_known_plan_head(t2) && !t2.starts_with("->") && has_node_cost_or_actual(t2) {
+                in_auto_explain_preamble = false
+            } else {
+                continue
+            }
+        }
+        // Handle \pset format wrapped soft-wrap pairs (… / …)
+        if pending_soft_wrap && raw_lines.len() > 0u64 {
+            let cont = trim_left(uncsv)
+            if is_ellipsis_wrap_start(cont) {
+                let tail = cont[3u64..cont.len()].clone()
+                let tail_rtrimmed = trim_right(tail)
+                let last_idx = raw_lines.len() - 1u64
+                let prev = raw_lines[last_idx].clone()
+                if is_ellipsis_wrap_end(tail_rtrimmed) {
+                    prev.push(tail_rtrimmed[0u64..(tail_rtrimmed.len() - 3u64)].clone())
+                    raw_lines[last_idx] = prev
+                    pending_soft_wrap = true
+                } else {
+                    prev.push(tail)
+                    raw_lines[last_idx] = prev
+                    pending_soft_wrap = false
+                }
+                continue
+            }
+            pending_soft_wrap = false
+        }
+        if is_ellipsis_wrap_end(t2) {
+            let without_ell = uncsv[0u64..(trim_right(uncsv).len() - 3u64)].clone()
+            raw_lines.push(without_ell)
+            pending_soft_wrap = true
+        } else {
+            raw_lines.push(uncsv)
+            pending_soft_wrap = false
+        }
+    }
+    if raw_lines.len() == 0u64 {
+        fail pgclot_core.model.CoreError.EmptyInput
+    }
+    // Compute root_indent from the first non-empty plan line.
+    let first_pair = count_indent_and_rest(raw_lines[0u64])
+    let root_indent = first_pair.0
+    let out: Vec<Line> = []
+    for rl in raw_lines {
+        let pair = count_indent_and_rest(rl)
+        let rel_indent = if pair.0 >= root_indent { pair.0 - root_indent } else { 0u64 }
+        out.push(Line { indent: rel_indent, text: pair.1 })
+    }
+    out
+}
+
+pub fn preprocess_text_for_redact(raw_input: str, max_input_bytes: u64) -> str fails { pgclot_core.model.CoreError } {
+    let lines = preprocess_raw_lines(raw_input, max_input_bytes)?
+    let out = std.text.Builder.with_capacity(raw_input.len())
+    let i = 0u64
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        let k = 0u64
+        while k < lines[i].indent {
+            out.push_byte(' ')
+            k += 1u64
+        }
+        out.push_str(lines[i].text)
+        i += 1u64
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Node header parsing (right-to-left parens + canonical JSON mapping)
+// ---------------------------------------------------------------------------
+
+priv fn parse_cost_group(inner: str, mut node: pgclot_core.model.RawNode) {
+    // cost=0.00..1500.00 rows=120 width=64 (PG 17/18 may have fractional rows)
+    if find_sub(inner, 0u64, "cost=") is .Some(cp) {
+        if parse_f64_at(inner, cp + 5u64) is .Some((sc, p1)) {
+            node.startup_cost = sc
+            if eq_at(inner, p1, "..") {
+                if parse_f64_at(inner, p1 + 2u64) is .Some((tc, _)) {
+                    node.total_cost = tc
+                }
+            }
+        }
+    }
+    if find_sub(inner, 0u64, "rows=") is .Some(rp) {
+        if parse_f64_at(inner, rp + 5u64) is .Some((r, _)) {
+            node.plan_rows = r
+        }
+    }
+    if find_sub(inner, 0u64, "width=") is .Some(wp) {
+        if parse_u64_at(inner, wp + 6u64) is .Some((w, _)) {
+            node.plan_width = w
+        }
+    }
+}
+
+priv fn parse_actual_group(inner: str, mut node: pgclot_core.model.RawNode) {
+    if inner == "never executed" {
+        node.actual_startup_time = .Some(0.0)
+        node.actual_total_time = .Some(0.0)
+        node.actual_rows = .Some(0.0)
+        node.actual_loops = .Some(0u64)
+        return
+    }
+    if find_sub(inner, 0u64, "time=") is .Some(tp) {
+        if parse_f64_at(inner, tp + 5u64) is .Some((st, p1)) {
+            node.actual_startup_time = .Some(st)
+            if eq_at(inner, p1, "..") {
+                if parse_f64_at(inner, p1 + 2u64) is .Some((tt, _)) {
+                    node.actual_total_time = .Some(tt)
+                }
+            }
+        }
+    }
+    if find_sub(inner, 0u64, "rows=") is .Some(rp) {
+        if parse_f64_at(inner, rp + 5u64) is .Some((r, _)) {
+            node.actual_rows = .Some(r)
+        }
+    }
+    if find_sub(inner, 0u64, "loops=") is .Some(lp) {
+        if parse_u64_at(inner, lp + 6u64) is .Some((l, _)) {
+            node.actual_loops = .Some(l)
+        }
+    }
+}
+
+priv fn is_plan_stats_paren(inner: str) -> bool {
+    inner.starts_with("cost=") || inner.starts_with("actual ") || inner == "never executed"
+}
+
+priv fn find_matching_open_paren(s: str, close_pos: u64) -> Option<u64> {
+    let depth = 0i32
+    let i = close_pos + 1u64
+    while i > 0u64 {
+        let p = i - 1u64
+        let b = s.byte(p)
+        if b == ')' {
+            depth += 1
+        } else if b == '(' {
+            depth -= 1
+            if depth == 0 {
+                return .Some(p)
+            }
+        }
+        i = p
+    }
+    .None
+}
+
+priv fn strip_trailing_stats_parens(header: str, mut node: pgclot_core.model.RawNode) -> str {
+    let cur = trim_right(header)
+    while cur.len() > 0u64 && cur.byte(cur.len() - 1u64) == ')' {
+        let close_pos = cur.len() - 1u64
+        let .Some(open_pos) = find_matching_open_paren(cur, close_pos) else { break }
+        let inner = cur[(open_pos + 1u64)..close_pos].clone()
+        if !is_plan_stats_paren(inner) {
+            break
+        }
+        if inner.starts_with("cost=") {
+            parse_cost_group(inner, mut node)
+        } else {
+            parse_actual_group(inner, mut node)
+        }
+        cur = trim_right(cur[0u64..open_pos].clone())
+    }
+    cur
+}
+
+priv fn join_words_range(tokens: Vec<str>, start: u64, end: u64) -> str {
+    let out = std.text.Builder.new()
+    let i = start
+    while i < end {
+        if i > start {
+            out.push_byte(' ')
+        }
+        out.push_str(tokens[i])
+        i += 1u64
+    }
+    out.finish()
+}
+
+priv fn parse_node_header(header: str) -> pgclot_core.model.RawNode {
+    let node = empty_raw_node()
+    let op_part = strip_trailing_stats_parens(header, mut node)
+
+    // Strip canonical Parallel / Async prefixes.
+    if op_part.starts_with("Parallel ") {
+        node.parallel_aware = true
+        op_part = trim_left(op_part[9u64..op_part.len()].clone())
+    }
+    if op_part.starts_with("Async ") {
+        op_part = trim_left(op_part[6u64..op_part.len()].clone())
+    }
+
+    // Handle Custom Scan (<provider>) before tokenizing so provider names containing
+    // " on " or " using " do not split the operator head.
+    let custom_tail: Option<str> = match custom_scan_provider_end(op_part) {
+        .Some(cp) => {
+            node.node_type = "Custom Scan"
+            .Some(trim_left(op_part[(cp + 1u64)..op_part.len()].clone()))
+        },
+        .None => .None,
+    }
+
+    let tokens = match custom_tail {
+        .Some(tail) => tokenize_quote_aware(tail),
+        .None => tokenize_quote_aware(op_part),
+    }
+    if custom_tail is .None && tokens.len() == 0u64 {
+        node.node_type = op_part
+        return node
+    }
+
+    // Find quote-aware "using" / "on" clauses from left to right.
+    let using_pos: Option<u64> = .None
+    let on_pos: Option<u64> = .None
+    let ti = 0u64
+    while ti < tokens.len() {
+        let tk = tokens[ti]
+        if tk == "using" && using_pos is .None && on_pos is .None {
+            using_pos = .Some(ti)
+        } else if tk == "on" && on_pos is .None {
+            on_pos = .Some(ti)
+        }
+        ti += 1u64
+    }
+
+    if custom_tail is .None {
+        let op_end = match using_pos {
+            .Some(u) => u,
+            .None => match on_pos {
+                .Some(o) => o,
+                .None => tokens.len(),
+            },
+        }
+        let op_name = join_words_range(tokens, 0u64, op_end)
+
+        // Canonicalize operator names to match PostgreSQL FORMAT JSON exactly.
+        if op_name == "Hash Join" {
+            node.node_type = "Hash Join"
+            node.details.join_type = .Some("Inner")
+        } else if op_name.len() > 10u64 && op_name.starts_with("Hash ") && op_name.ends_with(" Join") {
+            let mid = trim_str(op_name[5u64..(op_name.len() - 5u64)].clone())
+            node.node_type = "Hash Join"
+            node.details.join_type = .Some(if mid.len() > 0u64 { mid } else { "Inner" })
+        } else if op_name == "Merge Join" {
+            node.node_type = "Merge Join"
+            node.details.join_type = .Some("Inner")
+        } else if op_name.len() > 11u64 && op_name.starts_with("Merge ") && op_name.ends_with(" Join") {
+            let mid = trim_str(op_name[6u64..(op_name.len() - 5u64)].clone())
+            node.node_type = "Merge Join"
+            node.details.join_type = .Some(if mid.len() > 0u64 { mid } else { "Inner" })
+        } else if op_name == "Nested Loop" {
+            node.node_type = "Nested Loop"
+            node.details.join_type = .Some("Inner")
+        } else if op_name.starts_with("Nested Loop ") {
+            let rest = trim_str(op_name[12u64..op_name.len()].clone())
+            if rest.ends_with(" Join") {
+                rest = trim_str(rest[0u64..(rest.len() - 5u64)].clone())
+            }
+            node.node_type = "Nested Loop"
+            node.details.join_type = .Some(if rest.len() > 0u64 { rest } else { "Inner" })
+        } else if op_name == "Partial HashAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Hashed")
+            node.details.partial_mode = .Some("Partial")
+        } else if op_name == "Finalize HashAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Hashed")
+            node.details.partial_mode = .Some("Finalize")
+        } else if op_name == "HashAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Hashed")
+            node.details.partial_mode = .Some("Simple")
+        } else if op_name == "Partial GroupAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Sorted")
+            node.details.partial_mode = .Some("Partial")
+        } else if op_name == "Finalize GroupAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Sorted")
+            node.details.partial_mode = .Some("Finalize")
+        } else if op_name == "GroupAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Sorted")
+            node.details.partial_mode = .Some("Simple")
+        } else if op_name == "Partial MixedAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Mixed")
+            node.details.partial_mode = .Some("Partial")
+        } else if op_name == "Finalize MixedAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Mixed")
+            node.details.partial_mode = .Some("Finalize")
+        } else if op_name == "MixedAggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Mixed")
+            node.details.partial_mode = .Some("Simple")
+        } else if op_name == "Partial Aggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Plain")
+            node.details.partial_mode = .Some("Partial")
+        } else if op_name == "Finalize Aggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Plain")
+            node.details.partial_mode = .Some("Finalize")
+        } else if op_name == "Aggregate" {
+            node.node_type = "Aggregate"
+            node.details.strategy = .Some("Plain")
+            node.details.partial_mode = .Some("Simple")
+        } else if op_name == "HashSetOp" || op_name.starts_with("HashSetOp ") {
+            node.node_type = "SetOp"
+            node.details.strategy = .Some("Hashed")
+        } else if op_name == "SetOp" || op_name.starts_with("SetOp ") {
+            node.node_type = "SetOp"
+            node.details.strategy = .Some("Sorted")
+        } else if op_name == "Index Scan Backward" {
+            node.node_type = "Index Scan"
+            node.details.scan_direction = .Some("Backward")
+        } else if op_name == "Index Scan" {
+            node.node_type = "Index Scan"
+            node.details.scan_direction = .Some("Forward")
+        } else if op_name == "Index Only Scan Backward" {
+            node.node_type = "Index Only Scan"
+            node.details.scan_direction = .Some("Backward")
+        } else if op_name == "Index Only Scan" {
+            node.node_type = "Index Only Scan"
+            node.details.scan_direction = .Some("Forward")
+        } else if op_name == "Insert" || op_name == "Update" || op_name == "Delete" || op_name == "Merge" {
+            node.node_type = "ModifyTable"
+        } else if op_name == "Foreign Insert" || op_name == "Foreign Update" || op_name == "Foreign Delete" {
+            node.node_type = "Foreign Scan"
+        } else {
+            node.node_type = op_name
+        }
+    }
+
+    // Parse "using <index_name>"
+    if using_pos is .Some(u) && u + 1u64 < tokens.len() {
+        node.index_name = .Some(unquote_sql_ident(tokens[u + 1u64]))
+    }
+
+    // Parse "on <target> [<alias>]"
+    if on_pos is .Some(o) && o + 1u64 < tokens.len() {
+        let target_tok = tokens[o + 1u64]
+        let explicit_alias: Option<str> = if o + 2u64 < tokens.len() {
+            .Some(unquote_sql_ident(tokens[o + 2u64]))
+        } else {
+            .None
+        }
+        let nt = node.node_type
+        if nt == "Bitmap Index Scan" {
+            node.index_name = .Some(unquote_sql_ident(target_tok))
+        } else if nt == "CTE Scan" || nt == "WorkTable Scan" {
+            let cte = unquote_sql_ident(target_tok)
+            node.cte_name = .Some(cte.clone())
+            node.alias = .Some(explicit_alias ?? cte)
+        } else if nt == "Subquery Scan" {
+            node.alias = .Some(unquote_sql_ident(target_tok))
+        } else if nt == "Values Scan" {
+            node.alias = .Some(unquote_sql_ident(target_tok))
+        } else if nt == "Function Scan" || nt == "Table Function Scan" {
+            let sr = split_schema_ident(target_tok)
+            node.schema = sr.0
+            node.alias = .Some(explicit_alias ?? sr.1)
+        } else {
+            let sr = split_schema_ident(target_tok)
+            node.schema = sr.0
+            node.relation_name = .Some(sr.1.clone())
+            node.alias = .Some(explicit_alias ?? sr.1)
+        }
+    }
+    node
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Property and footer parsers (PG 14-18)
+// ---------------------------------------------------------------------------
+
+priv fn parse_buffers_line(rest: str, mut b: pgclot_core.model.Buffers) {
+    let groups = split_top_level_commas(rest)
+    for g in groups {
+        let toks = tokenize_quote_aware(g)
+        let pool: str = ""
+        for tk in toks {
+            if tk == "shared" || tk == "local" || tk == "temp" {
+                pool = tk.clone()
+            } else if tk.starts_with("hit=") {
+                if parse_u64_exact(tk[4u64..tk.len()].clone()) is .Some(v) {
+                    if pool == "local" {
+                        b.local_hit = v
+                    } else if pool == "shared" || pool == "" {
+                        b.shared_hit = v
+                    }
+                }
+            } else if tk.starts_with("read=") {
+                if parse_u64_exact(tk[5u64..tk.len()].clone()) is .Some(v) {
+                    if pool == "local" {
+                        b.local_read = v
+                    } else if pool == "temp" {
+                        b.temp_read = v
+                    } else {
+                        b.shared_read = v
+                    }
+                }
+            } else if tk.starts_with("dirtied=") {
+                if parse_u64_exact(tk[8u64..tk.len()].clone()) is .Some(v) {
+                    if pool == "local" {
+                        b.local_dirtied = v
+                    } else {
+                        b.shared_dirtied = v
+                    }
+                }
+            } else if tk.starts_with("written=") {
+                if parse_u64_exact(tk[8u64..tk.len()].clone()) is .Some(v) {
+                    if pool == "local" {
+                        b.local_written = v
+                    } else if pool == "temp" {
+                        b.temp_written = v
+                    } else {
+                        b.shared_written = v
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_io_timings_line(rest: str, mut io: pgclot_core.model.IoTiming) {
+    let groups = split_top_level_commas(rest)
+    for g in groups {
+        let toks = tokenize_quote_aware(g)
+        let pool: str = ""
+        let legacy = false
+        for tk in toks {
+            if tk == "shared/local" {
+                pool = "shared"
+                legacy = true
+                io.io_legacy_combined = true
+            } else if tk == "shared" || tk == "local" || tk == "temp" {
+                pool = tk.clone()
+            } else if tk.starts_with("read=") {
+                if parse_f64_exact(tk[5u64..tk.len()].clone()) is .Some(v) {
+                    if pool == "" {
+                        // PG 14 format: "I/O Timings: read=190.876 write=3.064"
+                        io.io_legacy_combined = true
+                        io.shared_read = v
+                    } else if pool == "shared" {
+                        io.shared_read = v
+                    } else if pool == "local" {
+                        io.local_read = v
+                    } else if pool == "temp" {
+                        io.temp_read = v
+                    }
+                }
+            } else if tk.starts_with("write=") {
+                if parse_f64_exact(tk[6u64..tk.len()].clone()) is .Some(v) {
+                    if pool == "" {
+                        io.io_legacy_combined = true
+                        io.shared_write = v
+                    } else if pool == "shared" {
+                        io.shared_write = v
+                    } else if pool == "local" {
+                        io.local_write = v
+                    } else if pool == "temp" {
+                        io.temp_write = v
+                    }
+                }
+            }
+        }
+        let _ = legacy
+    }
+}
+
+priv fn parse_wal_line(rest: str, mut wal: pgclot_core.model.WalStats) {
+    // PG 14-18: "WAL: records=45 fpi=3 bytes=18432[ buffers full=2]"
+    let toks = tokenize_quote_aware(rest)
+    for tk in toks {
+        if tk.starts_with("records=") {
+            if parse_u64_exact(tk[8u64..tk.len()].clone()) is .Some(v) {
+                wal.records = v
+            }
+        } else if tk.starts_with("fpi=") {
+            if parse_u64_exact(tk[4u64..tk.len()].clone()) is .Some(v) {
+                wal.fpi = v
+            }
+        } else if tk.starts_with("bytes=") {
+            if parse_u64_exact(tk[6u64..tk.len()].clone()) is .Some(v) {
+                wal.bytes = v
+            }
+        }
+    }
+}
+
+priv fn parse_sort_method_line(rest: str, mut details: pgclot_core.model.NodeDetails) {
+    // e.g. "external merge  Disk: 33600kB" or "quicksort  Memory: 11240kB"
+    // Mirrors parse_json.blood: Disk always upgrades Memory and takes max peak KB across leader/workers;
+    // non-Disk is adopted only when neither sort_method nor sort_space_type has been set yet.
+    if find_sub(rest, 0u64, "Disk:") is .Some(dp) {
+        let method_part = trim_right(rest[0u64..dp].clone())
+        let parsed_kb: Option<u64> = match parse_u64_at(rest, dp + 5u64) {
+            .Some((v, _)) => .Some(v),
+            .None => .None,
+        }
+        if details.sort_space_type == .Some("Disk") {
+            if parsed_kb is .Some(kb) {
+                let prev = details.sort_space_kb ?? 0u64
+                if details.sort_space_kb is .None || kb > prev {
+                    details.sort_space_kb = .Some(kb)
+                }
+            }
+        } else {
+            details.sort_space_type = .Some("Disk")
+            details.sort_space_kb = parsed_kb
+        }
+        if method_part.len() > 0u64 && (method_part.starts_with("external") || details.sort_method is .None) {
+            details.sort_method = .Some(method_part)
+        }
+    } else if details.sort_method is .None && details.sort_space_type is .None {
+        let method_part = rest.clone()
+        if find_sub(rest, 0u64, "Memory:") is .Some(mp) {
+            method_part = trim_right(rest[0u64..mp].clone())
+            details.sort_space_type = .Some("Memory")
+            if parse_u64_at(rest, mp + 7u64) is .Some((kb, _)) {
+                details.sort_space_kb = .Some(kb)
+            }
+        }
+        if method_part.len() > 0u64 {
+            details.sort_method = .Some(method_part)
+        }
+    }
+}
+
+priv fn parse_inc_sort_groups_line(rest: str, mut details: pgclot_core.model.NodeDetails) {
+    // e.g. "Full-sort Groups: 100  Sort Methods: quicksort, external merge  Average Memory: 25kB  Peak Memory: 32kB  Average Disk: 1024kB  Peak Disk: 4096kB"
+    let disk_kb: Option<u64> = if find_sub(rest, 0u64, "Peak Disk:") is .Some(dp) {
+        match parse_u64_at(rest, dp + 10u64) {
+            .Some((v, _)) => .Some(v),
+            .None => .None,
+        }
+    } else if find_sub(rest, 0u64, "Average Disk:") is .Some(dp) {
+        match parse_u64_at(rest, dp + 13u64) {
+            .Some((v, _)) => .Some(v),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if disk_kb is .Some(kb) {
+        if details.sort_space_type == .Some("Disk") {
+            let prev = details.sort_space_kb ?? 0u64
+            if kb > prev {
+                details.sort_space_kb = .Some(kb)
+            }
+        } else {
+            details.sort_space_type = .Some("Disk")
+            details.sort_space_kb = .Some(kb)
+        }
+    } else if details.sort_space_type != .Some("Disk") {
+        let mem_kb: Option<u64> = if find_sub(rest, 0u64, "Peak Memory:") is .Some(mp) {
+            match parse_u64_at(rest, mp + 12u64) {
+                .Some((v, _)) => .Some(v),
+                .None => .None,
+            }
+        } else if find_sub(rest, 0u64, "Average Memory:") is .Some(mp) {
+            match parse_u64_at(rest, mp + 15u64) {
+                .Some((v, _)) => .Some(v),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        if mem_kb is .Some(kb) {
+            let prev = details.sort_space_kb ?? 0u64
+            if details.sort_space_type is .None || kb > prev {
+                details.sort_space_type = .Some("Memory")
+                details.sort_space_kb = .Some(kb)
+            }
+        }
+    }
+    let mstart: Option<u64> = if find_sub(rest, 0u64, "Sort Methods:") is .Some(p) {
+        .Some(p + 13u64)
+    } else if find_sub(rest, 0u64, "Sort Method:") is .Some(p) {
+        .Some(p + 12u64)
+    } else {
+        .None
+    }
+    if mstart is .Some(ms) {
+        let mend = rest.len()
+        if find_sub(rest, ms, "Average ") is .Some(ap) && ap < mend {
+            mend = ap
+        }
+        if find_sub(rest, ms, "Peak ") is .Some(pp) && pp < mend {
+            mend = pp
+        }
+        let methods_str = trim_str(rest[ms..mend].clone())
+        if methods_str.len() > 0u64 {
+            let parts = split_top_level_commas(methods_str)
+            let picked: Option<str> = .None
+            for pm in parts {
+                if pm.starts_with("external") {
+                    picked = .Some(pm.clone())
+                    break
+                }
+            }
+            if picked is .Some(ext) {
+                details.sort_method = .Some(ext)
+            } else if details.sort_method is .None && parts.len() > 0u64 {
+                details.sort_method = .Some(parts[0u64].clone())
+            }
+        }
+    }
+}
+
+priv fn parse_batches_in_line(line: str, mut details: pgclot_core.model.NodeDetails) {
+    // Matches both "Buckets: 16384  Batches: 16  Memory Usage: 4096kB"
+    // and HashAggregate "[Planned Partitions: N  ]Batches: 16  Memory Usage: ...  Disk Usage: ..."
+    if find_sub(line, 0u64, "Batches:") is .Some(bp) {
+        if parse_u64_at(line, bp + 8u64) is .Some((b, _)) {
+            details.hash_batches = .Some(b)
+        }
+    }
+}
+
+priv fn upsert_worker(mut node: pgclot_core.model.RawNode, worker_num: u32) -> u64 {
+    let i = 0u64
+    while i < node.workers.len() {
+        if node.workers[i].worker_number == worker_num {
+            return i
+        }
+        i += 1u64
+    }
+    let idx = node.workers.len()
+    node.workers.push(pgclot_core.model.WorkerStats {
+        worker_number: worker_num,
+        actual_startup_time: .None,
+        actual_total_time: .None,
+        actual_rows: .None,
+        actual_loops: .None,
+        buffers: pgclot_core.model.Buffers.zero(),
+        io_timing: pgclot_core.model.IoTiming.zero(false),
+    })
+    idx
+}
+
+priv fn parse_worker_rest(rest: str, mut wk: pgclot_core.model.WorkerStats) {
+    let t = trim_str(rest)
+    if t == "(never executed)" || t == "never executed" {
+        wk.actual_startup_time = .Some(0.0)
+        wk.actual_total_time = .Some(0.0)
+        wk.actual_rows = .Some(0.0)
+        wk.actual_loops = .Some(0u64)
+        return
+    }
+    if find_sub(t, 0u64, "actual time=") is .Some(tp) {
+        if parse_f64_at(t, tp + 12u64) is .Some((st, p1)) {
+            wk.actual_startup_time = .Some(st)
+            if eq_at(t, p1, "..") {
+                if parse_f64_at(t, p1 + 2u64) is .Some((tt, _)) {
+                    wk.actual_total_time = .Some(tt)
+                }
+            }
+        }
+    }
+    if find_sub(t, 0u64, "rows=") is .Some(rp) {
+        if parse_f64_at(t, rp + 5u64) is .Some((r, _)) {
+            wk.actual_rows = .Some(r)
+        }
+    }
+    if find_sub(t, 0u64, "loops=") is .Some(lp) {
+        if parse_u64_at(t, lp + 6u64) is .Some((l, _)) {
+            wk.actual_loops = .Some(l)
+        }
+    }
+}
+
+priv fn parse_worker_header(line: str) -> Option<(u32, str)> {
+    if !line.starts_with("Worker ") {
+        return .None
+    }
+    let .Some((wn, p1)) = parse_u64_at(line, 7u64) else { return .None }
+    if p1 >= line.len() || line.byte(p1) != ':' {
+        return .None
+    }
+    .Some((clamp_u32(wn), trim_str(line[(p1 + 1u64)..line.len()].clone())))
+}
+
+priv fn parse_settings_line(rest: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let parts = split_top_level_commas(rest)
+    for part in parts {
+        if find_sub(part, 0u64, "=") is .Some(eqp) {
+            let k = trim_str(part[0u64..eqp].clone())
+            let v_raw = trim_str(part[(eqp + 1u64)..part.len()].clone())
+            let v = unquote_single_quoted(v_raw)
+            if k.len() > 0u64 {
+                out.push((k, v))
+            }
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
+}
+
+priv fn parse_trigger_line(line: str) -> Option<pgclot_core.model.TriggerInfo> {
+    if !line.starts_with("Trigger ") {
+        return .None
+    }
+    // Split on the rightmost ": time=" so trigger names containing colons still work.
+    let .Some(tp) = rfind_sub(line, ": time=") else { return .None }
+    let header = line[8u64..tp].clone()
+    let time_ms = 0.0
+    let called = 0u64
+    if parse_f64_at(line, tp + 7u64) is .Some((tm, _)) {
+        time_ms = tm
+    }
+    if find_sub(line, tp + 7u64, "calls=") is .Some(cp) {
+        if parse_u64_at(line, cp + 6u64) is .Some((c, _)) {
+            called = c
+        }
+    }
+    let relation: str = ""
+    let name_part = header.clone()
+    if rfind_sub(header, " on ") is .Some(onp) {
+        relation = unquote_sql_ident(header[(onp + 4u64)..header.len()].clone())
+        name_part = trim_right(header[0u64..onp].clone())
+    }
+    if name_part.starts_with("for constraint ") {
+        let cname = trim_str(name_part[15u64..name_part.len()].clone())
+        .Some(pgclot_core.model.TriggerInfo {
+            trigger_name: name_part.clone(),
+            relation,
+            constraint_name: .Some(cname),
+            time_ms,
+            called,
+        })
+    } else if rfind_sub(name_part, " for constraint ") is .Some(fcp) {
+        let tname = trim_right(name_part[0u64..fcp].clone())
+        let cname = trim_str(name_part[(fcp + 16u64)..name_part.len()].clone())
+        .Some(pgclot_core.model.TriggerInfo {
+            trigger_name: tname,
+            relation,
+            constraint_name: .Some(cname),
+            time_ms,
+            called,
+        })
+    } else {
+        .Some(pgclot_core.model.TriggerInfo {
+            trigger_name: name_part.clone(),
+            relation,
+            constraint_name: .None,
+            time_ms,
+            called,
+        })
+    }
+}
+
+priv fn parse_jit_timing_line(rest: str, mut jit: pgclot_core.model.JitInfo) {
+    if find_sub(rest, 0u64, "Generation ") is .Some(p) {
+        if parse_f64_at(rest, p + 11u64) is .Some((v, _)) {
+            jit.timing_generation_ms = v
+        }
+    }
+    if find_sub(rest, 0u64, "(Deform ") is .Some(p) {
+        if parse_f64_at(rest, p + 8u64) is .Some((v, _)) {
+            jit.timing_deform_ms = v
+        }
+    }
+    if find_sub(rest, 0u64, "Inlining ") is .Some(p) {
+        if parse_f64_at(rest, p + 9u64) is .Some((v, _)) {
+            jit.timing_inlining_ms = v
+        }
+    }
+    if find_sub(rest, 0u64, "Optimization ") is .Some(p) {
+        if parse_f64_at(rest, p + 13u64) is .Some((v, _)) {
+            jit.timing_optimization_ms = v
+        }
+    }
+    if find_sub(rest, 0u64, "Emission ") is .Some(p) {
+        if parse_f64_at(rest, p + 9u64) is .Some((v, _)) {
+            jit.timing_emission_ms = v
+        }
+    }
+    if find_sub(rest, 0u64, "Total ") is .Some(p) {
+        if parse_f64_at(rest, p + 6u64) is .Some((v, _)) {
+            jit.timing_total_ms = v
+        }
+    }
+}
+
+priv fn parse_jit_options_line(rest: str, mut jit: pgclot_core.model.JitInfo) {
+    let parts = split_top_level_commas(rest)
+    for part in parts {
+        if part.starts_with("Inlining ") {
+            jit.inlining = trim_str(part[9u64..part.len()].clone()) == "true"
+        } else if part.starts_with("Optimization ") {
+            jit.optimization = trim_str(part[13u64..part.len()].clone()) == "true"
+        } else if part.starts_with("Expressions ") {
+            jit.expressions = trim_str(part[12u64..part.len()].clone()) == "true"
+        } else if part.starts_with("Deforming ") {
+            jit.deforming = trim_str(part[10u64..part.len()].clone()) == "true"
+        }
+    }
+}
+
+priv fn parse_serialization_header(rest: str) -> pgclot_core.model.SerializationSummary {
+    let ser = pgclot_core.model.SerializationSummary.default_none()
+    if find_sub(rest, 0u64, "time=") is .Some(tp) {
+        if parse_f64_at(rest, tp + 5u64) is .Some((v, _)) {
+            ser.time_ms = v
+        }
+    }
+    if find_sub(rest, 0u64, "output=") is .Some(op) {
+        if parse_u64_at(rest, op + 7u64) is .Some((v, _)) {
+            ser.output_volume_kb = v
+        }
+    }
+    if find_sub(rest, 0u64, "format=") is .Some(fp) {
+        let fmt_tok = trim_str(rest[(fp + 7u64)..rest.len()].clone())
+        let sp = 0u64
+        while sp < fmt_tok.len() && fmt_tok.byte(sp) != ' ' && fmt_tok.byte(sp) != '\t' {
+            sp += 1u64
+        }
+        if sp > 0u64 {
+            ser.format = fmt_tok[0u64..sp].clone()
+        }
+    }
+    ser
+}
+
+priv fn is_footer_start(t: str) -> bool {
+    t.starts_with("Query Identifier:")
+        || t == "Planning:"
+        || t.starts_with("Planning Time:")
+        || t.starts_with("Execution Time:")
+        || t.starts_with("Settings:")
+        || t.starts_with("Trigger ")
+        || t == "JIT:"
+        || t.starts_with("Serialization:")
+}
+
+priv fn is_key_colon_line(t: str) -> bool {
+    let i = 0u64
+    let n = t.len()
+    if n == 0u64 {
+        return false
+    }
+    let first = t.byte(0u64)
+    if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) {
+        return false
+    }
+    while i < n && i < 40u64 {
+        let b = t.byte(i)
+        if b == ':' {
+            return i > 0u64 && (i + 1u64 == n || t.byte(i + 1u64) == ' ')
+        }
+        if b == '\'' || b == '"' || b == '(' || b == ')' || b == '=' {
+            return false
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_subplan_header(t: str) -> Option<(str, str)> {
+    if t.starts_with("CTE ") {
+        let rest = trim_str(t[4u64..t.len()].clone())
+        if rest.len() > 0u64 && !t.starts_with("CTE Scan") {
+            return .Some(("InitPlan", t.clone()))
+        }
+    }
+    if t.starts_with("InitPlan ") {
+        return .Some(("InitPlan", t.clone()))
+    }
+    if t.starts_with("SubPlan ") {
+        return .Some(("SubPlan", t.clone()))
+    }
+    .None
+}
+
+priv struct ExprQuoteState {
+    in_sq: bool,
+    sq_escape: bool,
+    in_dq: bool,
+    block_comment_depth: u32,
+    dollar_tag: str,
+}
+
+priv fn is_dq_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128u8
+}
+
+priv fn is_dq_ident_cont(b: u8) -> bool {
+    is_dq_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_sql_ident_cont(b: u8) -> bool {
+    is_dq_ident_cont(b) || b == '$'
+}
+
+priv fn match_dollar_tag_at(s: str, pos: u64) -> Option<str> {
+    let n = s.len()
+    if pos >= n || s.byte(pos) != '$' {
+        return .None
+    }
+    let i = pos + 1u64
+    if i < n && s.byte(i) == '$' {
+        return .Some(r"$$")
+    }
+    if i < n && is_dq_ident_start(s.byte(i)) {
+        i += 1u64
+        while i < n && is_dq_ident_cont(s.byte(i)) {
+            i += 1u64
+        }
+        if i < n && s.byte(i) == '$' {
+            return .Some(s[pos..(i + 1u64)].clone())
+        }
+    }
+    .None
+}
+
+priv fn advance_expr_quote_state(s: str, mut qs: ExprQuoteState) {
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if qs.block_comment_depth > 0u32 {
+            if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+                qs.block_comment_depth += 1u32
+                i += 2u64
+            } else if b == '*' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+                qs.block_comment_depth -= 1u32
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if qs.dollar_tag.len() > 0u64 {
+            let tlen = qs.dollar_tag.len()
+            if eq_at(s, i, qs.dollar_tag) {
+                qs.dollar_tag = ""
+                i += tlen
+                continue
+            }
+            i += 1u64
+        } else if qs.in_sq {
+            if qs.sq_escape && b == '\\' {
+                i += 2u64
+                continue
+            }
+            if b == '\'' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '\'' {
+                    i += 2u64
+                    continue
+                }
+                qs.in_sq = false
+                qs.sq_escape = false
+            }
+            i += 1u64
+        } else if qs.in_dq {
+            if b == '"' {
+                if i + 1u64 < n && s.byte(i + 1u64) == '"' {
+                    i += 2u64
+                    continue
+                }
+                qs.in_dq = false
+            }
+            i += 1u64
+        } else {
+            if b == '-' && i + 1u64 < n && s.byte(i + 1u64) == '-' {
+                break
+            } else if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+                qs.block_comment_depth = 1u32
+                i += 2u64
+            } else if b == '"' {
+                qs.in_dq = true
+                i += 1u64
+            } else if b == '\'' {
+                let esc = false
+                if i > 0u64 && (s.byte(i - 1u64) == 'e' || s.byte(i - 1u64) == 'E') {
+                    if i == 1u64 || !is_sql_ident_cont(s.byte(i - 2u64)) {
+                        esc = true
+                    }
+                }
+                qs.in_sq = true
+                qs.sq_escape = esc
+                i += 1u64
+            } else if b == '$' {
+                if (i == 0u64 || !is_sql_ident_cont(s.byte(i - 1u64)))
+                    && match_dollar_tag_at(s, i) is .Some(tag)
+                {
+                    let tlen = tag.len()
+                    qs.dollar_tag = tag
+                    i += tlen
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn is_in_open_quote(qs: ExprQuoteState) -> bool {
+    qs.in_sq || qs.in_dq || qs.block_comment_depth > 0u32 || qs.dollar_tag.len() > 0u64
+}
+
+priv fn empty_quote_state() -> ExprQuoteState {
+    ExprQuoteState { in_sq: false, sq_escape: false, in_dq: false, block_comment_depth: 0u32, dollar_tag: "" }
+}
+
+priv fn append_opt_expr(o: Option<str>, cont: str) -> Option<str> {
+    let s: str = match o {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    s.push("\n")
+    s.push(cont)
+    .Some(s)
+}
+
+priv fn append_to_last_expr(
+    mut node: pgclot_core.model.RawNode,
+    last_key: str,
+    cont: str,
+    mut last_list_raw: str,
+) {
+    if last_key == "Filter" {
+        node.details.filter = append_opt_expr(node.details.filter, cont)
+    } else if last_key == "Index Cond" {
+        node.details.index_cond = append_opt_expr(node.details.index_cond, cont)
+    } else if last_key == "Hash Cond" {
+        node.details.hash_cond = append_opt_expr(node.details.hash_cond, cont)
+    } else if last_key == "Merge Cond" {
+        node.details.merge_cond = append_opt_expr(node.details.merge_cond, cont)
+    } else if last_key == "Join Filter" {
+        node.details.join_filter = append_opt_expr(node.details.join_filter, cont)
+    } else if last_key == "Recheck Cond" {
+        node.details.recheck_cond = append_opt_expr(node.details.recheck_cond, cont)
+    } else if last_key == "One-Time Filter" {
+        node.details.one_time_filter = append_opt_expr(node.details.one_time_filter, cont)
+    } else if last_key == "Cache Key" {
+        node.details.cache_key = append_opt_expr(node.details.cache_key, cont)
+    } else if last_key == "Function Call" {
+        node.details.function_call = append_opt_expr(node.details.function_call, cont)
+    } else if last_key == "Sort Key" {
+        last_list_raw.push("\n")
+        last_list_raw.push(cont)
+        node.details.sort_key = .Some(split_top_level_commas(last_list_raw))
+    } else if last_key == "Group Key" {
+        last_list_raw.push("\n")
+        last_list_raw.push(cont)
+        node.details.group_key = .Some(split_top_level_commas(last_list_raw))
+    } else if last_key == "Output" {
+        last_list_raw.push("\n")
+        last_list_raw.push(cont)
+        node.details.output = .Some(split_top_level_commas(last_list_raw))
+    }
+}
+
+priv fn apply_node_property(
+    t: str,
+    mut ctx: ParseContext,
+    node_idx: u64,
+    mut last_list_raw: str,
+    mut qs: ExprQuoteState,
+) -> str {
+    // Returns the property key name if it was a text expression supporting continuation lines.
+    last_list_raw = ""
+    qs = empty_quote_state()
+    if t.starts_with("Buffers:") {
+        ctx.has_buffers = true
+        parse_buffers_line(t[8u64..t.len()].clone(), mut ctx.nodes[node_idx].node.buffers)
+        return ""
+    }
+    if t.starts_with("I/O Timings:") {
+        ctx.has_io_timing = true
+        parse_io_timings_line(t[12u64..t.len()].clone(), mut ctx.nodes[node_idx].node.io_timing)
+        return ""
+    }
+    if t.starts_with("WAL:") {
+        parse_wal_line(t[4u64..t.len()].clone(), mut ctx.nodes[node_idx].node.wal)
+        return ""
+    }
+    if t.starts_with("Filter:") {
+        let body = trim_str(t[7u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.filter = .Some(body)
+        return "Filter"
+    }
+    if t.starts_with("Index Cond:") {
+        let body = trim_str(t[11u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.index_cond = .Some(body)
+        return "Index Cond"
+    }
+    if t.starts_with("Hash Cond:") {
+        let body = trim_str(t[10u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.hash_cond = .Some(body)
+        return "Hash Cond"
+    }
+    if t.starts_with("Merge Cond:") {
+        let body = trim_str(t[11u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.merge_cond = .Some(body)
+        return "Merge Cond"
+    }
+    if t.starts_with("Join Filter:") {
+        let body = trim_str(t[12u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.join_filter = .Some(body)
+        return "Join Filter"
+    }
+    if t.starts_with("Recheck Cond:") {
+        let body = trim_str(t[13u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.recheck_cond = .Some(body)
+        return "Recheck Cond"
+    }
+    if t.starts_with("One-Time Filter:") {
+        let body = trim_str(t[16u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.one_time_filter = .Some(body)
+        return "One-Time Filter"
+    }
+    if t.starts_with("Cache Key:") {
+        let body = trim_str(t[10u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.cache_key = .Some(body)
+        return "Cache Key"
+    }
+    if t.starts_with("Function Call:") {
+        let body = trim_str(t[14u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        ctx.nodes[node_idx].node.details.function_call = .Some(body)
+        return "Function Call"
+    }
+    if t.starts_with("Sort Key:") {
+        let body = trim_str(t[9u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        last_list_raw = body.clone()
+        ctx.nodes[node_idx].node.details.sort_key = .Some(split_top_level_commas(body))
+        return "Sort Key"
+    }
+    if t.starts_with("Group Key:") {
+        let body = trim_str(t[10u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        last_list_raw = body.clone()
+        ctx.nodes[node_idx].node.details.group_key = .Some(split_top_level_commas(body))
+        return "Group Key"
+    }
+    if t.starts_with("Output:") {
+        let body = trim_str(t[7u64..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+        last_list_raw = body.clone()
+        ctx.nodes[node_idx].node.details.output = .Some(split_top_level_commas(body))
+        return "Output"
+    }
+    if t.starts_with("Rows Removed by Filter:") {
+        if parse_f64_at(t, 23u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.details.rows_removed_by_filter = .Some(v)
+        }
+        return ""
+    }
+    if t.starts_with("Rows Removed by Join Filter:") {
+        if parse_f64_at(t, 28u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.details.rows_removed_by_join_filter = .Some(v)
+        }
+        return ""
+    }
+    if t.starts_with("Rows Removed by Index Recheck:") {
+        if parse_f64_at(t, 30u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.details.rows_removed_by_index_recheck = .Some(v)
+        }
+        return ""
+    }
+    if t.starts_with("Sort Method:") {
+        parse_sort_method_line(trim_str(t[12u64..t.len()].clone()), mut ctx.nodes[node_idx].node.details)
+        return ""
+    }
+    if t.starts_with("Full-sort Groups:") || t.starts_with("Pre-sorted Groups:") {
+        parse_inc_sort_groups_line(t, mut ctx.nodes[node_idx].node.details)
+        return ""
+    }
+    if t.starts_with("Buckets:") || t.starts_with("Batches:") || t.starts_with("Planned Partitions:") {
+        parse_batches_in_line(t, mut ctx.nodes[node_idx].node.details)
+        return ""
+    }
+    if t.starts_with("Heap Blocks:") {
+        if find_sub(t, 12u64, "lossy=") is .Some(lp) {
+            if parse_u64_at(t, lp + 6u64) is .Some((v, _)) {
+                ctx.nodes[node_idx].node.details.lossy_heap_blocks = .Some(v)
+            }
+        }
+        return ""
+    }
+    if t.starts_with("Heap Fetches:") {
+        if parse_u64_at(t, 13u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.details.heap_fetches = .Some(v)
+        }
+        return ""
+    }
+    if t.starts_with("Subplans Removed:") {
+        if parse_u64_at(t, 17u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.details.subplans_removed = .Some(v)
+        }
+        return ""
+    }
+    if t.starts_with("Workers Planned:") {
+        if parse_u64_at(t, 16u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.workers_planned = clamp_u32(v)
+        }
+        return ""
+    }
+    if t.starts_with("Workers Launched:") {
+        if parse_u64_at(t, 17u64) is .Some((v, _)) {
+            ctx.nodes[node_idx].node.workers_launched = clamp_u32(v)
+        }
+        return ""
+    }
+    if t.starts_with("Single Copy:") {
+        let val = trim_str(t[12u64..t.len()].clone())
+        ctx.nodes[node_idx].node.single_copy = val == "true"
+        return ""
+    }
+    // Track open quotes for unknown expression properties (e.g. Remote SQL:, Presorted Key:)
+    if find_sub(t, 0u64, ":") is .Some(cp) {
+        let body = trim_str(t[(cp + 1u64)..t.len()].clone())
+        advance_expr_quote_state(body, mut qs)
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: Post-pass parent_relationship assignment and iterative tree build
+// ---------------------------------------------------------------------------
+
+priv fn is_join_node_type(t: str) -> bool {
+    t == "Nested Loop" || t == "Hash Join" || t == "Merge Join"
+}
+
+priv fn is_member_parent_type(t: str) -> bool {
+    t == "Append" || t == "Merge Append" || t == "BitmapAnd" || t == "BitmapOr" || t == "Custom Scan"
+}
+
+priv fn assign_parent_relationships(mut ctx: ParseContext) {
+    let i = 0u64
+    while i < ctx.nodes.len() {
+        let ptype = ctx.nodes[i].node.node_type.clone()
+        let ordinary_pos = 0u64
+        let c_idx_pos = 0u64
+        while c_idx_pos < ctx.nodes[i].children.len() {
+            let cid = ctx.nodes[i].children[c_idx_pos]
+            let existing = ctx.nodes[cid].node.parent_relationship.clone()
+            let is_special = match existing {
+                .Some(r) => r == "InitPlan" || r == "SubPlan",
+                .None => false,
+            }
+            if !is_special {
+                let rel = if is_join_node_type(ptype) || ptype == "Recursive Union" {
+                    if ordinary_pos == 0u64 { "Outer" } else { "Inner" }
+                } else if is_member_parent_type(ptype) {
+                    "Member"
+                } else if ptype == "Subquery Scan" {
+                    "Subquery"
+                } else {
+                    "Outer"
+                }
+                ctx.nodes[cid].node.parent_relationship = .Some(rel)
+                ordinary_pos += 1u64
+            }
+            c_idx_pos += 1u64
+        }
+        i += 1u64
+    }
+}
+
+@derive(Copy)
+priv struct BuildFrame {
+    node_idx: u64,
+    next_child: u64,
+}
+
+priv fn build_raw_tree(ctx: ParseContext) -> pgclot_core.model.RawNode {
+    // Iterative post-order assembly (safe up to MAX_PLAN_DEPTH = 128 and MAX_PLAN_NODES = 20_000).
+    let n = ctx.nodes.len()
+    let nodes = ctx.nodes
+    let built: Vec<Option<pgclot_core.model.RawNode>> = []
+    let i = 0u64
+    while i < n {
+        built.push(.None)
+        i += 1u64
+    }
+    let stack: Vec<BuildFrame> = []
+    stack.push(BuildFrame { node_idx: 0u64, next_child: 0u64 })
+    while stack.len() > 0u64 {
+        let top_pos = stack.len() - 1u64
+        let nidx = stack[top_pos].node_idx
+        let nc = stack[top_pos].next_child
+        if nc < nodes[nidx].children.len() {
+            let cid = nodes[nidx].children[nc]
+            stack[top_pos].next_child = nc + 1u64
+            stack.push(BuildFrame { node_idx: cid, next_child: 0u64 })
+        } else {
+            stack.truncate(stack.len() - 1u64)
+            let cur = nodes[nidx].node.clone()
+            let cpos = 0u64
+            while cpos < nodes[nidx].children.len() {
+                let cid = nodes[nidx].children[cpos]
+                if built[cid].clone() is .Some(cn) {
+                    cur.plans.push(cn)
+                }
+                cpos += 1u64
+            }
+            built[nidx] = .Some(cur)
+        }
+    }
+    match built[0u64].clone() {
+        .Some(r) => r,
+        .None => empty_raw_node(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+pub fn parse_explain_text(
+    raw_input: str,
+    opts: pgclot_core.parse_json.ParseOptions,
+) -> pgclot_core.model.RawPlanRoot fails { pgclot_core.model.CoreError } {
+    let lines = preprocess_raw_lines(raw_input, opts.max_input_bytes)?
+    if lines.len() == 0u64 {
+        fail pgclot_core.model.CoreError.EmptyInput
+    }
+    let first = lines[0u64].text.clone()
+    if first.starts_with("->") || !is_known_plan_head(first) {
+        fail pgclot_core.model.CoreError.InvalidInput {
+            message: "expected PostgreSQL EXPLAIN plan (JSON or plain text)",
+        }
+    }
+
+    let nodes: Vec<ParseNodeRec> = []
+    let triggers: Vec<pgclot_core.model.TriggerInfo> = []
+    let settings: Vec<(str, str)> = []
+    let ctx = ParseContext {
+        nodes,
+        has_buffers: false,
+        has_io_timing: false,
+        planning_time_ms: .None,
+        execution_time_ms: .None,
+        query_identifier: .None,
+        planning_memory_used_kb: .None,
+        planning_memory_allocated_kb: .None,
+        serialization: .None,
+        triggers,
+        jit: .None,
+        settings,
+    }
+
+    let root_node = parse_node_header(first)
+    let root_children: Vec<u64> = []
+    ctx.nodes.push(ParseNodeRec { node: root_node, children: root_children })
+
+    let stack: Vec<StackFrame> = []
+    stack.push(StackFrame { node_idx: 0u64, indent: 0u64 })
+    let pending: Option<PendingSubplan> = .None
+    let active_worker: Option<WorkerContext> = .None
+    let in_worker_jit = false
+    let worker_jit_indent = 0u64
+    let footer: FooterSection = .None
+    let last_expr_key = ""
+    let last_list_raw = ""
+    let qs = empty_quote_state()
+
+    let li = 1u64
+    while li < lines.len() {
+        let ind = lines[li].indent
+        let t = lines[li].text.clone()
+        li += 1u64
+
+        // While inside an open multi-line SQL literal/comment, keep appending to the active expression
+        // instead of letting literal body lines trigger footers, child nodes, or property transitions.
+        if is_in_open_quote(qs) {
+            let cur_idx = stack[stack.len() - 1u64].node_idx
+            advance_expr_quote_state(t, mut qs)
+            if last_expr_key.len() > 0u64 {
+                append_to_last_expr(mut ctx.nodes[cur_idx].node, last_expr_key, t, mut last_list_raw)
+            }
+            continue
+        }
+
+        // Check top-level footer start transitions (must be at root indent 0).
+        if ind == 0u64 && is_footer_start(t) {
+            active_worker = .None
+            in_worker_jit = false
+            last_expr_key = ""
+            last_list_raw = ""
+            qs = empty_quote_state()
+            if t.starts_with("Query Identifier:") {
+                footer = .None
+                ctx.query_identifier = .Some(trim_str(t[17u64..t.len()].clone()))
+            } else if t == "Planning:" {
+                footer = .Planning
+            } else if t.starts_with("Planning Time:") {
+                footer = .None
+                if parse_f64_at(t, 14u64) is .Some((v, _)) {
+                    ctx.planning_time_ms = .Some(v)
+                }
+            } else if t.starts_with("Execution Time:") {
+                footer = .None
+                if parse_f64_at(t, 15u64) is .Some((v, _)) {
+                    ctx.execution_time_ms = .Some(v)
+                }
+            } else if t.starts_with("Settings:") {
+                footer = .None
+                ctx.settings = parse_settings_line(t[9u64..t.len()].clone())
+            } else if t.starts_with("Trigger ") {
+                footer = .None
+                if parse_trigger_line(t) is .Some(tr) {
+                    ctx.triggers.push(tr)
+                }
+            } else if t == "JIT:" {
+                footer = .Jit
+                if ctx.jit is .None {
+                    ctx.jit = .Some(empty_jit())
+                }
+            } else if t.starts_with("Serialization:") {
+                footer = .Serialization
+                ctx.serialization = .Some(parse_serialization_header(t[14u64..t.len()].clone()))
+            }
+            continue
+        }
+
+        // If inside a footer section, handle indented footer details without leaking into nodes.
+        if footer != .None && ind > 0u64 {
+            match footer {
+                .Planning => {
+                    if t.starts_with("Buffers:") {
+                        ctx.has_buffers = true
+                    } else if t.starts_with("I/O Timings:") {
+                        ctx.has_io_timing = true
+                    } else if t.starts_with("Memory:") {
+                        if find_sub(t, 7u64, "used=") is .Some(up) {
+                            if parse_f64_at(t, up + 5u64) is .Some((v, _)) {
+                                ctx.planning_memory_used_kb = .Some(v)
+                            }
+                        }
+                        if find_sub(t, 7u64, "allocated=") is .Some(ap) {
+                            if parse_f64_at(t, ap + 10u64) is .Some((v, _)) {
+                                ctx.planning_memory_allocated_kb = .Some(v)
+                            }
+                        }
+                    } else if t.starts_with("WAL:") {
+                        // Planning WAL does not overwrite root_plan.wal
+                    }
+                },
+                .Serialization => {
+                    if t.starts_with("Buffers:") {
+                        ctx.has_buffers = true
+                    } else if t.starts_with("I/O Timings:") {
+                        ctx.has_io_timing = true
+                    }
+                },
+                .Jit => {
+                    if ctx.jit is .Some(j) {
+                        let jc = j
+                        if t.starts_with("Functions:") {
+                            if parse_u64_at(t, 10u64) is .Some((v, _)) {
+                                jc.functions = v
+                            }
+                        } else if t.starts_with("Options:") {
+                            parse_jit_options_line(t[8u64..t.len()].clone(), mut jc)
+                        } else if t.starts_with("Timing:") {
+                            parse_jit_timing_line(t[7u64..t.len()].clone(), mut jc)
+                        }
+                        ctx.jit = .Some(jc)
+                    }
+                },
+                .None => {},
+            }
+            continue
+        }
+        footer = .None
+
+        // Child node line: "-> <known plan head>"
+        if t.starts_with("-> ") && ind > 0u64 && is_known_plan_head(trim_left(t[3u64..t.len()].clone())) {
+            active_worker = .None
+            in_worker_jit = false
+            last_expr_key = ""
+            last_list_raw = ""
+            qs = empty_quote_state()
+            if ctx.nodes.len() >= pgclot_core.model.MAX_PLAN_NODES.to_u64() {
+                fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+            }
+            let new_node = parse_node_header(trim_left(t[3u64..t.len()].clone()))
+            let new_idx = ctx.nodes.len()
+            let owner_idx = 0u64
+            if pending.clone() is .Some(ps) {
+                owner_idx = ps.owner_idx
+                new_node.parent_relationship = .Some(ps.parent_rel)
+                new_node.subplan_name = .Some(ps.subplan_name)
+                pending = .None
+            } else {
+                while stack.len() > 1u64 && stack[stack.len() - 1u64].indent >= ind {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                owner_idx = stack[stack.len() - 1u64].node_idx
+            }
+            let empty_ch: Vec<u64> = []
+            ctx.nodes.push(ParseNodeRec { node: new_node, children: empty_ch })
+            ctx.nodes[owner_idx].children.push(new_idx)
+            stack.push(StackFrame { node_idx: new_idx, indent: ind })
+            if stack.len() > pgclot_core.model.MAX_PLAN_DEPTH.to_u64() {
+                fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_PLAN_DEPTH }
+            }
+            continue
+        }
+
+        // Subplan container headers: CTE / InitPlan / SubPlan (only when ind > 0)
+        if ind > 0u64 {
+            if is_subplan_header(t) is .Some((rel, spname)) {
+                active_worker = .None
+                in_worker_jit = false
+                last_expr_key = ""
+                last_list_raw = ""
+                qs = empty_quote_state()
+                // Immediately pop nodes at >= header_indent so SubPlan after regular children
+                // attaches to the true parent owner.
+                while stack.len() > 1u64 && stack[stack.len() - 1u64].indent >= ind {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                let owner_idx = stack[stack.len() - 1u64].node_idx
+                pending = .Some(PendingSubplan {
+                    owner_idx,
+                    parent_rel: rel,
+                    subplan_name: spname,
+                })
+                continue
+            }
+        }
+
+        let cur_idx = stack[stack.len() - 1u64].node_idx
+
+        // Check active worker context exit
+        if active_worker is .Some(wc) {
+            if ind <= wc.indent {
+                active_worker = .None
+                in_worker_jit = false
+            }
+        }
+
+        // Worker header: "Worker <N>: <rest>"
+        if parse_worker_header(t) is .Some((wn, wrest)) {
+            last_expr_key = ""
+            last_list_raw = ""
+            qs = empty_quote_state()
+            let wpos = upsert_worker(mut ctx.nodes[cur_idx].node, wn)
+            active_worker = .Some(WorkerContext { indent: ind, worker_number: wn })
+            if wrest == "JIT:" {
+                in_worker_jit = true
+                worker_jit_indent = ind
+            } else {
+                in_worker_jit = false
+                if wrest.starts_with("Sort Method:") {
+                    parse_sort_method_line(trim_str(wrest[12u64..wrest.len()].clone()), mut ctx.nodes[cur_idx].node.details)
+                } else if wrest.starts_with("Full-sort Groups:") || wrest.starts_with("Pre-sorted Groups:") {
+                    parse_inc_sort_groups_line(wrest, mut ctx.nodes[cur_idx].node.details)
+                } else if wrest.starts_with("Buffers:") {
+                    ctx.has_buffers = true
+                    parse_buffers_line(wrest[8u64..wrest.len()].clone(), mut ctx.nodes[cur_idx].node.workers[wpos].buffers)
+                } else if wrest.starts_with("I/O Timings:") {
+                    ctx.has_io_timing = true
+                    parse_io_timings_line(wrest[12u64..wrest.len()].clone(), mut ctx.nodes[cur_idx].node.workers[wpos].io_timing)
+                } else {
+                    parse_worker_rest(wrest, mut ctx.nodes[cur_idx].node.workers[wpos])
+                }
+            }
+            continue
+        }
+
+        // Lines nested inside an active Worker block (strictly indent > worker_indent)
+        if active_worker is .Some(wc) {
+            if in_worker_jit && ind > worker_jit_indent {
+                continue
+            }
+            in_worker_jit = false
+            let wpos = upsert_worker(mut ctx.nodes[cur_idx].node, wc.worker_number)
+            if t.starts_with("Buffers:") {
+                ctx.has_buffers = true
+                parse_buffers_line(t[8u64..t.len()].clone(), mut ctx.nodes[cur_idx].node.workers[wpos].buffers)
+            } else if t.starts_with("I/O Timings:") {
+                ctx.has_io_timing = true
+                parse_io_timings_line(t[12u64..t.len()].clone(), mut ctx.nodes[cur_idx].node.workers[wpos].io_timing)
+            } else if t.starts_with("Sort Method:") {
+                parse_sort_method_line(trim_str(t[12u64..t.len()].clone()), mut ctx.nodes[cur_idx].node.details)
+            } else if t.starts_with("Full-sort Groups:") || t.starts_with("Pre-sorted Groups:") {
+                parse_inc_sort_groups_line(t, mut ctx.nodes[cur_idx].node.details)
+            }
+            continue
+        }
+
+        // Normal node property or multi-line expression continuation
+        if is_key_colon_line(t) {
+            last_expr_key = apply_node_property(t, mut ctx, cur_idx, mut last_list_raw, mut qs)
+        } else if last_expr_key.len() > 0u64 {
+            advance_expr_quote_state(t, mut qs)
+            append_to_last_expr(mut ctx.nodes[cur_idx].node, last_expr_key, t, mut last_list_raw)
+        }
+    }
+
+    assign_parent_relationships(mut ctx)
+    let root_plan = build_raw_tree(ctx)
+
+    pgclot_core.model.RawPlanRoot {
+        input_format: "text",
+        plan: root_plan,
+        planning_time_ms: ctx.planning_time_ms,
+        execution_time_ms: ctx.execution_time_ms,
+        query_identifier: ctx.query_identifier,
+        planning_memory_used_kb: ctx.planning_memory_used_kb,
+        planning_memory_allocated_kb: ctx.planning_memory_allocated_kb,
+        serialization: ctx.serialization,
+        triggers: ctx.triggers,
+        jit: ctx.jit,
+        settings: ctx.settings,
+        has_buffers: ctx.has_buffers,
+        has_io_timing: ctx.has_io_timing,
+    }
+}

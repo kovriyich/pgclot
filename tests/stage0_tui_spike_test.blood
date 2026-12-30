@@ -1,0 +1,86 @@
+namespace pgclot_tests
+
+priv fn draw_model(state: u64, mut v: tui.View<u32>) {
+    v.text("state ${state}")
+}
+
+test "test_tui_mouse_disabled_10414" {
+    let cfg = tui.RunConfig { mouse: false, kitty: false, probes: false }
+    let caps = terminal.caps_for_env("xterm-256color", "", .None, .None, false)
+    let rt: tui.Runtime<u32> = tui.Runtime.new<u32>(80u16, 24u16, ui.tokens.Theme.Dark, caps, cfg)
+    let app = tui.TestApp<u32> { rt, now_ns: 0u64 }
+    app.draw { mut v => v.text("mouse disabled") }
+    let ansi = app.ansi_str()
+    assert !ansi.contains("\x1b[?1000h")
+    assert !ansi.contains("\x1b[?1002h")
+    assert !ansi.contains("\x1b[?1003h")
+    assert !ansi.contains("\x1b[?1006h")
+}
+
+test "test_tui_ru_key_mapping_and_resize" {
+    assert pgclot.adapters.tui.keys.normalize_ru_key(1081u32) == 'q'
+    assert pgclot.adapters.tui.keys.normalize_ru_key(1086u32) == 'j'
+    assert pgclot.adapters.tui.keys.normalize_ru_key(1083u32) == 'k'
+    assert pgclot.adapters.tui.keys.normalize_ru_key(1088u32) == 'h'
+    assert pgclot.adapters.tui.keys.normalize_ru_key(1076u32) == 'l'
+    let ev_y = terminal.Event.Key { code: 1081u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert !tui.matches_chord(tui.chord('q', 0u8), ev_y)
+    let cfg = tui.RunConfig { mouse: false, kitty: false, probes: false }
+    let caps = terminal.caps_for_env("xterm-256color", "", .None, .None, false)
+    let rt: tui.Runtime<u32> = tui.Runtime.new<u32>(80u16, 24u16, ui.tokens.Theme.Dark, caps, cfg)
+    let app = tui.TestApp<u32> { rt, now_ns: 0u64 }
+    let state = 0u64
+    app.draw { mut v => draw_model(state, mut v) }
+    assert app.contains("state 0")
+    let moved = 0u64
+    let codes: Vec<u32> = [1086u32, 1083u32, 1088u32, 1076u32, 1081u32]
+    for code in codes {
+        let _ = app.press(code, 0u8)
+        let mapped = pgclot.adapters.tui.keys.normalize_ru_key(code)
+        if mapped == 'j' || mapped == 'k' || mapped == 'h' || mapped == 'l' || mapped == 'q' {
+            moved += 1u64
+            state += 1u64
+        }
+    }
+    assert moved == 5u64
+    app.draw { mut v => draw_model(state, mut v) }
+    assert app.contains("state 5")
+    app.resize(80u16, 24u16)
+    app.draw { mut v => draw_model(state, mut v) }
+    app.resize(160u16, 50u16)
+    app.draw { mut v => draw_model(state, mut v) }
+    assert app.contains("state 5")
+    provide { std.sys.Host } {
+        let watched: Vec<std.sys.Signal> = [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]
+        let w = std.sys.Signals.open(watched)?
+        let recv_err: Option<std.sys.IoError> = Option.None
+        let pending: Option<std.sys.Signal> = try {
+            std.sys.Signals.try_recv(w)?
+        } catch {
+            e => {
+                recv_err = Option.Some(e)
+                Option.None
+            },
+        }
+        std.sys.Signals.close(move w)?
+        if recv_err is .Some(e) { fail e }
+        assert pending is .None
+    }
+}
+
+test "test_tui_pipe_and_missing_tty_graceful" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"Plan\":{}}\n")
+        let drained = std.sys.Stdio.read_all_bytes(1024u64)?
+        assert drained.len() == 12u64
+        assert std.sys.Stdio.Capture.stdin_left() == 0u64
+    }
+    provide { std.sys.Host } {
+        let missing_error = try {
+            let fd = std.sys.Fs.open("/nonexistent/pgclot/dev/tty", std.sys.OpenHow.Read)?
+            std.sys.Fs.close_quiet(move fd)
+            false
+        } catch { std.sys.IoError { .. } => true }
+        assert missing_error
+    }
+}

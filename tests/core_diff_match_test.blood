@@ -1,0 +1,481 @@
+namespace pgclot_core_diff_match_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze(s: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let raw = pgclot_core.parse_json.parse_explain_json(s, pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 })?
+    pgclot_core.metrics.compute_metrics(raw)
+}
+
+priv fn fixture(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    analyze(read_fixture(name)?)?
+}
+
+priv fn dp(a: pgclot_core.model.AnalysisResult, b: pgclot_core.model.AnalysisResult) -> pgclot_core.model.DiffResult {
+    pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+}
+
+// ---- synthetic estimate-only plan builders --------------------------------
+
+priv fn node(t: str, parent: str, rel: str, alias: str, idx: str, extra: str, kids: str) -> str {
+    let s: str = "{\"Node Type\":\""
+    s.push(t)
+    s.push("\",\"Total Cost\":10.0,\"Plan Rows\":10")
+    if parent.len() > 0u64 {
+        s.push(",\"Parent Relationship\":\"")
+        s.push(parent)
+        s.push("\"")
+    }
+    if rel.len() > 0u64 {
+        s.push(",\"Relation Name\":\"")
+        s.push(rel)
+        s.push("\"")
+    }
+    if alias.len() > 0u64 {
+        s.push(",\"Alias\":\"")
+        s.push(alias)
+        s.push("\"")
+    }
+    if idx.len() > 0u64 {
+        s.push(",\"Index Name\":\"")
+        s.push(idx)
+        s.push("\"")
+    }
+    s.push(extra)
+    if kids.len() > 0u64 {
+        s.push(",\"Plans\":[")
+        s.push(kids)
+        s.push("]")
+    }
+    s.push("}")
+    s
+}
+
+priv fn scan(t: str, parent: str, rel: str) -> str {
+    node(t, parent, rel, rel, "", "", "")
+}
+
+priv fn plan(root: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let s: str = "[{\"Plan\":"
+    s.push(root)
+    s.push("}]")
+    analyze(s)?
+}
+
+priv fn joinp(t: str, parent: str, outer: str, inner: str) -> str {
+    node(t, parent, "", "", "", ",\"Join Type\":\"Inner\"", "${outer},${inner}")
+}
+
+priv fn join(t: str, outer: str, inner: str) -> str {
+    joinp(t, "", outer, inner)
+}
+
+priv fn kinds(d: pgclot_core.model.DiffResult, k: pgclot_core.model.MatchKind) -> u64 {
+    let c = 0u64
+    for n in d.node_diffs {
+        if n.match_kind == k {
+            c += 1u64
+        }
+    }
+    c
+}
+
+priv fn mentions(d: pgclot_core.model.DiffResult, needle: str) -> bool {
+    for n in d.node_diffs {
+        if (n.label_a ?? "").contains(needle) || (n.label_b ?? "").contains(needle) || n.reason.contains(needle) {
+            return true
+        }
+    }
+    for n in d.regressions {
+        if (n.label_a ?? "").contains(needle) || (n.label_b ?? "").contains(needle) || n.reason.contains(needle) {
+            return true
+        }
+    }
+    for s in d.shape_changes {
+        if s.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+// ---- tests -----------------------------------------------------------------
+
+test "identical plans match exactly with no shape changes" {
+    provide { std.sys.Host } {
+        let a = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
+        let d = dp(a, a)
+        assert d.shape_changes.is_empty()
+        assert kinds(d, .Exact) == a.nodes.len()
+        assert d.regressions.is_empty()
+    }
+}
+
+test "index change on the same path is OperatorChanged not Exact" {
+    let a = plan(node("Index Scan", "", "t", "t", "idx_a", "", ""))?
+    let b = plan(node("Index Scan", "", "t", "t", "idx_b", "", ""))?
+    let d = dp(a, b)
+    assert kinds(d, .OperatorChanged) == 1u64
+    assert kinds(d, .Exact) == 0u64
+    assert d.shape_changes.len() == 1u64
+    assert d.shape_changes[0] == "t: Index Scan (idx_a) -> Index Scan (idx_b)"
+}
+
+test "seq scan to index scan shape change" {
+    provide { std.sys.Host } {
+        let d = dp(fixture("11_diff_pairs/01_seq_to_idx_a.json")?, fixture("11_diff_pairs/01_seq_to_idx_b.json")?)
+        assert d.shape_changes.len() == 1u64
+        assert d.shape_changes[0] == "orders: Seq Scan -> Index Scan (idx_orders_uid)"
+        assert d.node_diffs[0].label_a == .Some("Seq Scan on orders")
+        assert d.node_diffs[0].label_b == .Some("Index Scan on orders (idx_orders_uid)")
+        assert d.node_diffs[0].reason == "operator changed: Seq Scan -> Index Scan (idx_orders_uid)"
+        assert d.node_diffs[0].status == .Improved
+    }
+}
+
+test "transparent wrappers are added while the scan stays exact" {
+    provide { std.sys.Host } {
+        let d = dp(fixture("11_diff_pairs/02_added_sort_memoize_a.json")?, fixture("11_diff_pairs/02_added_sort_memoize_b.json")?)
+        assert kinds(d, .Added) == 2u64
+        assert kinds(d, .Exact) == 1u64
+        assert kinds(d, .Removed) == 0u64
+        assert d.shape_changes.len() == 2u64
+        assert d.shape_changes[0] == "+ Sort (B#0)"
+        assert d.shape_changes[1] == "+ Memoize (B#1)"
+    }
+}
+
+test "join reorder on fixture 03 yields exactly one shape change" {
+    provide { std.sys.Host } {
+        let d = dp(fixture("11_diff_pairs/03_join_reordered_a.json")?, fixture("11_diff_pairs/03_join_reordered_b.json")?)
+        assert kinds(d, .JoinReordered) == 1u64
+        assert kinds(d, .Structural) == 2u64
+        assert d.shape_changes.len() == 1u64
+        assert d.shape_changes[0] == "orders, users: Hash Join -> Hash Join (join reordered)"
+        for s in d.shape_changes {
+            assert !s.contains("Seq Scan -> Seq Scan")
+        }
+    }
+}
+
+test "hash join to nested loop with swapped sides is JoinReordered" {
+    let a = plan(join("Hash Join", scan("Seq Scan", "Outer", "t1"), node("Hash", "Inner", "", "", "", "", scan("Seq Scan", "Outer", "t2"))))?
+    let b = plan(join("Nested Loop", scan("Seq Scan", "Outer", "t2"), scan("Seq Scan", "Inner", "t1")))?
+    let d = dp(a, b)
+    assert kinds(d, .JoinReordered) == 1u64
+    assert d.shape_changes[0] == "t1, t2: Hash Join -> Nested Loop (join reordered)"
+}
+
+test "three-way reassociation is JoinReordered" {
+    let a = plan(join("Hash Join", joinp("Hash Join", "Outer", scan("Seq Scan", "Outer", "t1"), scan("Seq Scan", "Inner", "t2")), scan("Seq Scan", "Inner", "t3")))?
+    let b = plan(join("Hash Join", scan("Seq Scan", "Outer", "t1"), joinp("Hash Join", "Inner", scan("Seq Scan", "Outer", "t2"), scan("Seq Scan", "Inner", "t3"))))?
+    let d = dp(a, b)
+    assert kinds(d, .JoinReordered) >= 1u64
+    assert d.shape_changes.len() >= 1u64
+}
+
+test "self join keeps aliases apart" {
+    let e1 = node("Seq Scan", "Outer", "employees", "e1", "", "", "")
+    let e2 = node("Seq Scan", "Inner", "employees", "e2", "", "", "")
+    let e1i = node("Seq Scan", "Inner", "employees", "e1", "", "", "")
+    let e2o = node("Seq Scan", "Outer", "employees", "e2", "", "", "")
+    let a = plan(join("Nested Loop", e1, e2))?
+    let same_order = plan(join("Hash Join", e1, e2))?
+    let swapped = plan(join("Nested Loop", e2o, e1i))?
+    let d1 = dp(a, same_order)
+    assert kinds(d1, .OperatorChanged) == 1u64
+    assert kinds(d1, .JoinReordered) == 0u64
+    let d2 = dp(a, swapped)
+    assert kinds(d2, .JoinReordered) == 1u64
+    assert d2.shape_changes[0] == "employees (e1), employees (e2): Nested Loop -> Nested Loop (join reordered)"
+}
+
+test "aggregate and sort strategy changes use pass 2c" {
+    let a = plan(node("GroupAggregate", "", "", "", "", "", scan("Seq Scan", "Outer", "t")))?
+    let b = plan(node("HashAggregate", "", "", "", "", "", scan("Seq Scan", "Outer", "t")))?
+    let d = dp(a, b)
+    assert kinds(d, .OperatorChanged) == 1u64
+    assert kinds(d, .Exact) == 1u64
+    let a2 = plan(node("Sort", "", "", "", "", "", scan("Seq Scan", "Outer", "t")))?
+    let b2 = plan(node("Incremental Sort", "", "", "", "", "", scan("Seq Scan", "Outer", "t")))?
+    assert kinds(dp(a2, b2), .OperatorChanged) == 1u64
+    // parallel Finalize / Partial are told apart by Partial Mode
+    let fin = ",\"Partial Mode\":\"Finalize\""
+    let par = ",\"Partial Mode\":\"Partial\""
+    let a3 = plan(node("Aggregate", "", "", "", "", fin, node("Aggregate", "Outer", "", "", "", par, scan("Seq Scan", "Outer", "t"))))?
+    let b3 = plan(node("HashAggregate", "", "", "", "", fin, node("HashAggregate", "Outer", "", "", "", par, scan("Seq Scan", "Outer", "t"))))?
+    let d3 = dp(a3, b3)
+    assert kinds(d3, .OperatorChanged) == 2u64
+    assert d3.node_diffs[0].node_b_id == .Some(0u32)
+    assert d3.node_diffs[1].node_b_id == .Some(1u32)
+}
+
+test "structural fallback follows leaf jaccard threshold" {
+    let ap = node("Append", "", "", "", "", "", "${scan("Seq Scan", "Member", "t1")},${scan("Seq Scan", "Member", "t2")},${scan("Seq Scan", "Member", "t3")}")
+    let bp = node("Append", "", "", "", "", "", "${scan("Seq Scan", "Member", "t1")},${scan("Seq Scan", "Member", "t2")},${scan("Seq Scan", "Member", "t4")}")
+    let d = dp(plan(ap)?, plan(bp)?)
+    assert d.node_diffs[0].match_kind == .Structural
+    let cp = node("Append", "", "", "", "", "", "${scan("Seq Scan", "Member", "t5")},${scan("Seq Scan", "Member", "t6")}")
+    let d2 = dp(plan(ap)?, plan(cp)?)
+    assert d2.node_diffs[0].match_kind == .Removed
+}
+
+test "matching is one-to-one and Added/Removed have no skew" {
+    provide { std.sys.Host } {
+        let d = dp(fixture("06_cte_initplan_subplan.json")?, fixture("08_disk_spill_and_lossy.json")?)
+        let seen_a: Vec<u32> = []
+        let seen_b: Vec<u32> = []
+        for n in d.node_diffs {
+            if n.node_a_id is .Some(x) {
+                assert !seen_a.contains(x)
+                seen_a.push(x)
+            }
+            if n.node_b_id is .Some(y) {
+                assert !seen_b.contains(y)
+                seen_b.push(y)
+            }
+            if n.match_kind == .Added || n.match_kind == .Removed {
+                assert n.delta_row_skew == .None
+            }
+        }
+        assert seen_a.len() == d.plan_a_nodes.len()
+        assert seen_b.len() == d.plan_b_nodes.len()
+    }
+}
+
+test "leaf rel sets are data-flow only (bitmap, subquery, initplan)" {
+    provide { std.sys.Host } {
+        let a = fixture("06_cte_initplan_subplan.json")?
+        // identical plans stay exact even with InitPlan/SubPlan/CTE structure
+        let d = dp(a, a)
+        assert kinds(d, .Exact) == a.nodes.len()
+        let b = fixture("08_disk_spill_and_lossy.json")?
+        let d2 = dp(b, b)
+        assert kinds(d2, .Exact) == b.nodes.len()
+    }
+}
+
+test "estimate mode regressions use cost and guard zero baseline" {
+    let a = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Total Cost\":0.0,\"Plan Rows\":1}}]")?
+    let b = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Total Cost\":50.0,\"Plan Rows\":1}}]")?
+    let d = dp(a, b)
+    assert d.diff_mode == .Estimate
+    assert d.node_diffs[0].status == .Regressed
+    assert d.regressions.len() == 1u64
+    assert d.verdict == .Regressed
+}
+
+test "regressions are sorted by delta exclusive ms desc" {
+    provide { std.sys.Host } {
+        let d = dp(fixture("11_diff_pairs/04_spill_regression_a.json")?, fixture("11_diff_pairs/04_spill_regression_b.json")?)
+        assert d.regressions.len() >= 1u64
+        for i in 1..d.regressions.len() {
+            assert d.regressions[i - 1u64].delta_exclusive_ms >= d.regressions[i].delta_exclusive_ms
+        }
+        for r in d.regressions {
+            assert r.status == .Regressed
+        }
+    }
+}
+
+priv fn rename(mut p: pgclot_core.model.AnalysisResult, from: str, to: str) {
+    for i in 0..p.nodes.len() {
+        if p.nodes[i].relation == .Some(from.clone()) {
+            p.nodes[i].relation = .Some(to.clone())
+        }
+        if p.nodes[i].alias == .Some(from.clone()) {
+            p.nodes[i].alias = .Some(to.clone())
+        }
+        if p.nodes[i].index_name == .Some(from.clone()) {
+            p.nodes[i].index_name = .Some(to.clone())
+        }
+    }
+}
+
+test "rebuild_diff_labels leaves no original names" {
+    provide { std.sys.Host } {
+        let a = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
+        let b = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
+        let d = dp(a, b)
+        assert mentions(d, "orders")
+        let ra = a.clone()
+        let rb = b.clone()
+        rename(mut ra, "orders", "tbl_1")
+        rename(mut rb, "orders", "tbl_1")
+        rename(mut ra, "idx_orders_uid", "idx_1")
+        rename(mut rb, "idx_orders_uid", "idx_1")
+        let r = pgclot_core.diff_match.rebuild_diff_labels(d, ra, rb)
+        assert !mentions(r, "orders")
+        assert !mentions(r, "idx_orders_uid")
+        assert r.shape_changes[0] == "tbl_1: Seq Scan -> Index Scan (idx_1)"
+        let ja = fixture("11_diff_pairs/03_join_reordered_a.json")?
+        let jb = fixture("11_diff_pairs/03_join_reordered_b.json")?
+        let jd = dp(ja, jb)
+        assert mentions(jd, "users")
+        let xa = ja.clone()
+        let xb = jb.clone()
+        rename(mut xa, "orders", "tbl_1")
+        rename(mut xb, "orders", "tbl_1")
+        rename(mut xa, "users", "tbl_2")
+        rename(mut xb, "users", "tbl_2")
+        let jr = pgclot_core.diff_match.rebuild_diff_labels(jd, xa, xb)
+        assert !mentions(jr, "orders")
+        assert !mentions(jr, "users")
+        assert jr.shape_changes[0] == "tbl_1, tbl_2: Hash Join -> Hash Join (join reordered)"
+        let sd = dp(fixture("11_diff_pairs/04_spill_regression_a.json")?, fixture("11_diff_pairs/04_spill_regression_b.json")?)
+        assert sd.regressions.len() >= 1u64
+        let nreg = sd.regressions.len()
+        let sr = pgclot_core.diff_match.rebuild_diff_labels(sd, fixture("11_diff_pairs/04_spill_regression_a.json")?, fixture("11_diff_pairs/04_spill_regression_b.json")?)
+        assert sr.regressions.len() == nreg
+        let ea = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Total Cost\":10.0,\"Plan Rows\":1}}]")?
+        let eb = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Total Cost\":100.0,\"Plan Rows\":1}}]")?
+        let ed = dp(ea, eb)
+        assert ed.regressions.len() == 1u64
+        assert mentions(ed, "orders")
+        let ra2 = ea.clone()
+        let rb2 = eb.clone()
+        rename(mut ra2, "orders", "tbl_1")
+        rename(mut rb2, "orders", "tbl_1")
+        let er = pgclot_core.diff_match.rebuild_diff_labels(ed, ra2, rb2)
+        assert er.regressions.len() == 1u64
+        assert !mentions(er, "orders")
+        assert er.regressions[0].label_a == .Some("Seq Scan on tbl_1")
+    }
+}
+
+test "join type change and bitmap index change are not hidden" {
+    let t1 = scan("Seq Scan", "Outer", "t1")
+    let t2 = scan("Seq Scan", "Inner", "t2")
+    let left = ",\"Join Type\":\"Left\""
+    let a = plan(join("Hash Join", t1, t2))?
+    let b = plan(node("Hash Join", "", "", "", "", left, "${t1},${t2}"))?
+    let d = dp(a, b)
+    assert kinds(d, .Exact) < a.nodes.len()
+    let b2 = plan(node("Hash Join", "", "", "", "", left, "${scan("Seq Scan", "Outer", "t2")},${scan("Seq Scan", "Inner", "t1")}"))?
+    assert kinds(dp(a, b2), .Structural) == 2u64
+    assert dp(a, b2).node_diffs[0].match_kind != .Structural
+    let h1 = plan(node("Bitmap Heap Scan", "", "orders", "orders", "", "", node("Bitmap Index Scan", "Outer", "", "", "idx_a", "", "")))?
+    let h2 = plan(node("Bitmap Heap Scan", "", "orders", "orders", "", "", node("Bitmap Index Scan", "Outer", "", "", "idx_b", "", "")))?
+    assert dp(h1, h2).shape_changes.len() > 0u64
+}
+
+test "stage 1 leaf check is symmetric" {
+    let x = plan(node("Aggregate", "", "", "", "", "", node("Result", "Outer", "", "", "", "", "")))?
+    let y = plan(node("Aggregate", "", "", "", "", "", scan("Seq Scan", "Outer", "orders")))?
+    assert dp(x, y).node_diffs[0].match_kind == dp(y, x).node_diffs[0].match_kind
+    assert dp(x, y).node_diffs[0].match_kind != .Exact
+}
+
+test "u64 buffer deltas saturate instead of trapping" {
+    let big = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":9223372036854775808}}]"
+    let one = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1}}]"
+    let huge = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":10000000000000000000}}]"
+    let zero = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":0}}]"
+    let d1 = dp(analyze(big)?, analyze(one)?)
+    assert d1.node_diffs[0].status == .Improved
+    let d2 = dp(analyze(zero)?, analyze(huge)?)
+    assert d2.node_diffs[0].delta_exclusive_buffers > 0i64
+    assert d2.node_diffs[0].status == .Regressed
+    assert d2.verdict == .Regressed
+}
+
+test "CRIT-5: PG Aggregate strategy, partial mode, scan direction and default normalization" {
+    // 1. Real PG JSON Aggregate Strategy Sorted vs Hashed -> OperatorChanged (not Exact!)
+    let agg_sorted = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Sorted\",\"Partial Mode\":\"Simple\"", scan("Seq Scan", "Outer", "orders")))?
+    let agg_hashed = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Hashed\",\"Partial Mode\":\"Simple\"", scan("Seq Scan", "Outer", "orders")))?
+    let d1 = dp(agg_sorted, agg_hashed)
+    assert d1.node_diffs[0].match_kind == .OperatorChanged
+    assert d1.shape_changes.len() == 1u64
+    assert d1.shape_changes[0] == "Aggregate (Sorted) -> Aggregate (Hashed)"
+    assert d1.node_diffs[0].reason == "operator changed: Aggregate (Sorted) -> Aggregate (Hashed)"
+
+    // 2. Partial Mode change (Simple vs Partial) -> OperatorChanged
+    let agg_partial = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Sorted\",\"Partial Mode\":\"Partial\"", scan("Seq Scan", "Outer", "orders")))?
+    let d2 = dp(agg_sorted, agg_partial)
+    assert d2.node_diffs[0].match_kind == .OperatorChanged
+    assert d2.shape_changes[0] == "Aggregate (Sorted) -> Partial Aggregate (Sorted)"
+
+    // 3. Aggregate over Result (no scan leaves) still detects strategy change in Stage 5
+    let agg_res_s = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Sorted\"", node("Result", "Outer", "", "", "", "", "")))?
+    let agg_res_h = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Hashed\"", node("Result", "Outer", "", "", "", "", "")))?
+    let d3 = dp(agg_res_s, agg_res_h)
+    assert d3.node_diffs[0].match_kind == .OperatorChanged
+    assert d3.shape_changes[0] == "Aggregate (Sorted) -> Aggregate (Hashed)"
+
+    // 4. Omitted defaults normalize to Forward / Simple / Plain so JSON-vs-Text stays Exact
+    let agg_omitted = plan(node("Aggregate", "", "", "", "", "", node("Index Scan", "Outer", "orders", "orders", "ix", "", "")))?
+    let agg_explicit = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Plain\",\"Partial Mode\":\"Simple\"", node("Index Scan", "Outer", "orders", "orders", "ix", ",\"Scan Direction\":\"Forward\"", "")))?
+    let d4 = dp(agg_omitted, agg_explicit)
+    assert kinds(d4, .Exact) == 2u64
+    assert d4.shape_changes.is_empty()
+
+    // 5. Scan Direction Forward vs Backward -> OperatorChanged
+    let idx_fwd = plan(node("Index Scan", "", "orders", "orders", "ix", ",\"Scan Direction\":\"Forward\"", ""))?
+    let idx_bwd = plan(node("Index Scan", "", "orders", "orders", "ix", ",\"Scan Direction\":\"Backward\"", ""))?
+    let d5 = dp(idx_fwd, idx_bwd)
+    assert d5.node_diffs[0].match_kind == .OperatorChanged
+    assert d5.shape_changes[0] == "orders: Index Scan (ix) -> Index Scan Backward (ix)"
+}
+
+test "Medium #5: shape_for omits redundant prefix, pair_status uses min_buf_blocks, extra scan types" {
+    // 1. GroupAggregate -> HashAggregate omits redundant "HashAggregate: " prefix
+    let ga = plan(node("GroupAggregate", "", "", "", "", "", scan("Seq Scan", "Outer", "t")))?
+    let ha = plan(node("HashAggregate", "", "", "", "", "", scan("Seq Scan", "Outer", "t")))?
+    let d1 = dp(ga, ha)
+    assert d1.shape_changes[0] == "GroupAggregate -> HashAggregate"
+
+    // 2. pair_status respects opts.min_buf_blocks for temp_written instead of hardcoded 128
+    let ta = analyze("[{\"Plan\":{\"Node Type\":\"Sort\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":10,\"Temp Written Blocks\":0}}]")?
+    let tb = analyze("[{\"Plan\":{\"Node Type\":\"Sort\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":10,\"Temp Written Blocks\":200}}]")?
+    let high_thresh = pgclot_core.model.DiffOptions { min_ms: 1.0, min_buf_blocks: 500u64 }
+    let d_hi = pgclot_core.diff.diff_plans(ta, "A", tb, "B", high_thresh)
+    assert d_hi.node_diffs[0].status == .Unchanged
+    let low_thresh = pgclot_core.model.DiffOptions { min_ms: 1.0, min_buf_blocks: 50u64 }
+    let tb_small = analyze("[{\"Plan\":{\"Node Type\":\"Sort\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":10,\"Temp Written Blocks\":60}}]")?
+    let d_lo = pgclot_core.diff.diff_plans(ta, "A", tb_small, "B", low_thresh)
+    assert d_lo.node_diffs[0].status == .Regressed
+
+    // 3. Function Scan / Values Scan / Sample Scan / WorkTable Scan are recognized scans with leaf keys
+    let fa = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Sorted\"", node("Function Scan", "Outer", "", "gs", "", ",\"Function Name\":\"generate_series\",\"Function Call\":\"generate_series(1, 10)\"", "")))?
+    let fb = plan(node("Aggregate", "", "", "", "", ",\"Strategy\":\"Hashed\"", node("Function Scan", "Outer", "", "gs", "", ",\"Function Name\":\"generate_series\",\"Function Call\":\"generate_series(1, 10)\"", "")))?
+    let df = dp(fa, fb)
+    assert df.node_diffs[0].match_kind == .OperatorChanged
+    assert df.node_diffs[1].match_kind == .Exact
+
+    let va = plan(node("Values Scan", "", "", "*VALUES*", "", "", ""))?
+    assert pgclot_core.diff_match.rel_key(va.nodes[0]).starts_with("values")
+    let wa = plan(node("WorkTable Scan", "", "", "wt", "", "", ""))?
+    assert pgclot_core.diff_match.rel_key(wa.nodes[0]).starts_with("worktable")
+}
+
+test "HIGH-6: large same-relation unmatched scans diff completes quickly without O(N^3) blowup" {
+    let ba = std.text.Builder.new()
+    let bb = std.text.Builder.new()
+    ba.push_str("[{\"Plan\":{\"Node Type\":\"Append\",\"Total Cost\":100.0,\"Plan Rows\":10,\"Plans\":[")
+    bb.push_str("[{\"Plan\":{\"Node Type\":\"Append\",\"Total Cost\":100.0,\"Plan Rows\":10,\"Plans\":[")
+    let count = 600u64
+    for i in 0..count {
+        if i > 0u64 {
+            ba.push_byte(',')
+            bb.push_byte(',')
+        }
+        ba.push_str("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"same_tbl\",\"Alias\":\"same_tbl\",\"Filter\":\"(col_a_")
+        ba.push_u64(i)
+        ba.push_str(" IS TRUE)\",\"Total Cost\":1.0,\"Plan Rows\":1}")
+        bb.push_str("{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"same_tbl\",\"Alias\":\"same_tbl\",\"Index Name\":\"idx_b\",\"Filter\":\"(col_b_")
+        bb.push_u64(i)
+        bb.push_str(" < 2)\",\"Total Cost\":1.0,\"Plan Rows\":1}")
+    }
+    ba.push_str("]}}]")
+    bb.push_str("]}}]")
+    let pa = analyze(ba.finish())?
+    let pb = analyze(bb.finish())?
+    let d = dp(pa, pb)
+    assert d.plan_a_nodes.len() == count + 1u64
+    assert d.plan_b_nodes.len() == count + 1u64
+    // All 600 same-relation scans have disjoint predicates and different operator types -> unmatched
+    assert kinds(d, .Removed) == count
+    assert kinds(d, .Added) == count
+}

@@ -1,0 +1,1296 @@
+namespace pgclot_core.parse_json
+
+@derive(Copy)
+pub struct ParseOptions {
+    pub max_input_bytes: u64 = 16_777_216,
+}
+
+@derive(Copy)
+priv struct ParseState {
+    node_count: u32,
+    has_buffers: bool,
+    has_io_timing: bool,
+}
+
+pub fn effective_limit(limit: u64) -> u64 {
+    if limit == 0 {
+        pgclot_core.model.DEFAULT_MAX_INPUT_BYTES
+    } else if limit > pgclot_core.model.HARD_MAX_INPUT_BYTES {
+        pgclot_core.model.HARD_MAX_INPUT_BYTES
+    } else {
+        limit
+    }
+}
+
+priv fn is_json_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn first_non_space(s: str) -> Option<u64> {
+    let i = 0u64
+    while i < s.len() {
+        if !is_json_ws(s.byte(i)) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_bom(input: str) -> str {
+    if input.len() >= 3 && input.byte(0) == 0xEF && input.byte(1) == 0xBB && input.byte(2) == 0xBF {
+        let out: str = input[3..].clone()
+        out
+    } else {
+        input.clone()
+    }
+}
+
+priv fn ends_with_utf8_3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
+    let n = s.len()
+    n >= 3u64 && s.byte(n - 3u64) == b0 && s.byte(n - 2u64) == b1 && s.byte(n - 1u64) == b2
+}
+
+priv fn starts_with_utf8_3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
+    s.len() >= 3u64 && s.byte(0u64) == b0 && s.byte(1u64) == b1 && s.byte(2u64) == b2
+}
+
+priv fn is_unicode_box_char_at(t: str, i: u64) -> bool {
+    if i + 3u64 > t.len() {
+        return false
+    }
+    let b0 = t.byte(i)
+    let b1 = t.byte(i + 1u64)
+    let b2 = t.byte(i + 2u64)
+    // Box Drawings block U+2500..U+257F: E2 94 80..BF, E2 95 80..BF
+    b0 == 0xE2u8 && (b1 == 0x94u8 || b1 == 0x95u8) && b2 >= 0x80u8 && b2 <= 0xBFu8
+}
+
+priv fn is_separator_line(t: str) -> bool {
+    let has_marker = false
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == '-' || c == '+' || c == '=' {
+            has_marker = true
+            i += 1
+        } else if c == '|' || c == ' ' || c == '\t' {
+            i += 1
+        } else if is_unicode_box_char_at(t, i) {
+            has_marker = true
+            i += 3
+        } else {
+            return false
+        }
+    }
+    has_marker
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_row_count_footer(t: str) -> bool {
+    if t.len() < 2 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' {
+        return false
+    }
+    let inner: view str = t[1..(t.len() - 1)]
+    if inner == "1 row" {
+        return true
+    }
+    if inner.ends_with(" rows") && inner.len() > 5 {
+        let num: view str = inner[0..(inner.len() - 5)]
+        return is_all_digits(num)
+    }
+    false
+}
+
+priv fn eq_at(s: str, pos: u64, lit: str) -> bool {
+    if pos + lit.len() > s.len() {
+        return false
+    }
+    let i = 0u64
+    while i < lit.len() {
+        if s.byte(pos + i) != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_sub(s: str, start: u64, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return .Some(start)
+    }
+    if start + needle.len() > s.len() {
+        return .None
+    }
+    let limit = s.len() - needle.len()
+    let i = start
+    while i <= limit {
+        if eq_at(s, i, needle) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_auto_explain_header(t: str) -> bool {
+    if find_sub(t, 0u64, "LOG:") is .Some(lp) {
+        if find_sub(t, lp + 4u64, "duration:") is .Some(dp) {
+            if find_sub(t, dp + 9u64, "plan:") is .Some(_) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn looks_like_complete_json(s: str) -> bool {
+    let first_i = 0u64
+    let fi_opt = first_non_space(s)
+    let .Some(fi) = fi_opt else { return false }
+    first_i = fi
+    let n = s.len()
+    let last = n
+    while last > 0 {
+        let c = s.byte(last - 1)
+        if !is_json_ws(c) {
+            break
+        }
+        last -= 1
+    }
+    if last <= first_i {
+        return false
+    }
+    let first_c = s.byte(first_i)
+    let last_c = s.byte(last - 1)
+    let edges_ok = (first_c == '[' && last_c == ']') || (first_c == '{' && last_c == '}')
+    if !edges_ok {
+        return false
+    }
+    let p = 0u64
+    while p < n {
+        let e = p
+        while e < n && s.byte(e) != '\n' {
+            e += 1
+        }
+        let te = e
+        while te > p && (s.byte(te - 1) == ' ' || s.byte(te - 1) == '\t' || s.byte(te - 1) == '\r') {
+            te -= 1
+        }
+        if te > p && s.byte(te - 1) == '+' {
+            return false
+        }
+        // U+21B5 (↵): E2 86 B5
+        if te >= p + 3u64
+            && s.byte(te - 3u64) == 0xE2u8
+            && s.byte(te - 2u64) == 0x86u8
+            && s.byte(te - 1u64) == 0xB5u8
+        {
+            return false
+        }
+        // U+2026 (…): E2 80 A6
+        if te >= p + 3u64
+            && s.byte(te - 3u64) == 0xE2u8
+            && s.byte(te - 2u64) == 0x80u8
+            && s.byte(te - 1u64) == 0xA6u8
+        {
+            return false
+        }
+        p = if e < n { e + 1 } else { n }
+    }
+    true
+}
+
+pub fn strip_psql_wrapper(input: str, max_input_bytes: u64) -> str fails { pgclot_core.model.CoreError } {
+    let limit = effective_limit(max_input_bytes)
+    let input_len = input.len()
+    if input_len > limit {
+        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: input_len, limit_bytes: limit }
+    }
+    let text0 = strip_bom(input)
+    if looks_like_complete_json(text0) {
+        return text0
+    }
+    let out = std.text.Builder.new()
+    let pending_glue = false
+    let pending_ellipsis = false
+    let awaiting_auto_explain_json = false
+    let saw_auto_explain_non_json = false
+    let in_json_string = false
+    let escaped = false
+    let n = text0.len()
+    let p = 0u64
+    while p < n {
+        let e = p
+        while e < n && text0.byte(e) != '\n' {
+            e += 1
+        }
+        let line_end = if e > p && text0.byte(e - 1) == '\r' { e - 1 } else { e }
+        let raw: view str = text0[p..line_end]
+        p = if e < n { e + 1 } else { n }
+        let s0 = 0u64
+        let s1 = raw.len()
+        if s1 > s0 && raw.byte(s0) == '|' {
+            s0 += 1
+            if s1 > s0 && raw.byte(s0) == ' ' {
+                s0 += 1
+            }
+        } else if s1 >= s0 + 3u64
+            && raw.byte(s0) == 0xE2u8
+            && raw.byte(s0 + 1u64) == 0x94u8
+            && raw.byte(s0 + 2u64) == 0x82u8
+        {
+            s0 += 3
+            if s1 > s0 && raw.byte(s0) == ' ' {
+                s0 += 1
+            }
+        }
+        if s1 > s0 && raw.byte(s1 - 1) == '|' {
+            s1 -= 1
+            if s1 > s0 && raw.byte(s1 - 1) == ' ' {
+                s1 -= 1
+            }
+        } else if s1 >= s0 + 3u64
+            && raw.byte(s1 - 3u64) == 0xE2u8
+            && raw.byte(s1 - 2u64) == 0x94u8
+            && raw.byte(s1 - 1u64) == 0x82u8
+        {
+            s1 -= 3
+            if s1 > s0 && raw.byte(s1 - 1) == ' ' {
+                s1 -= 1
+            }
+        }
+        let content: view str = raw[s0..s1]
+        let trimmed = content.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        if trimmed == "QUERY PLAN" {
+            continue
+        }
+        if is_separator_line(trimmed) {
+            continue
+        }
+        if is_row_count_footer(trimmed) {
+            continue
+        }
+        if trimmed.starts_with("Time:") {
+            continue
+        }
+        if is_auto_explain_header(trimmed) {
+            awaiting_auto_explain_json = true
+            pending_glue = false
+            pending_ellipsis = false
+            continue
+        }
+        if awaiting_auto_explain_json {
+            let fc = trimmed.byte(0u64)
+            if fc == '{' || fc == '[' {
+                awaiting_auto_explain_json = false
+            } else {
+                saw_auto_explain_non_json = true
+                continue
+            }
+        }
+        // Strip leading U+2026 (…) when continuing a soft-wrapped line.
+        let piece_start = 0u64
+        let glue_from_ellipsis = false
+        if pending_ellipsis {
+            let ls = 0u64
+            while ls < content.len() && (content.byte(ls) == ' ' || content.byte(ls) == '\t') {
+                ls += 1u64
+            }
+            let after_ls: view str = content[ls..content.len()]
+            if starts_with_utf8_3(after_ls, 0xE2u8, 0x80u8, 0xA6u8) {
+                piece_start = ls + 3u64
+                glue_from_ellipsis = true
+            }
+            pending_ellipsis = false
+        }
+        let body: view str = content[piece_start..content.len()]
+        let cend = body.len()
+        // Check trailing U+2026 (…) soft-wrap marker (ignoring trailing padding spaces).
+        let rtrim_end = cend
+        while rtrim_end > 0u64
+            && (body.byte(rtrim_end - 1u64) == ' ' || body.byte(rtrim_end - 1u64) == '\t')
+        {
+            rtrim_end -= 1u64
+        }
+        let rtrimmed: view str = body[0u64..rtrim_end]
+        let has_ellipsis_end = ends_with_utf8_3(rtrimmed, 0xE2u8, 0x80u8, 0xA6u8)
+        let plus_ascii = !has_ellipsis_end && rtrim_end > 0u64 && body.byte(rtrim_end - 1u64) == '+'
+        let plus_utf8 = !has_ellipsis_end && !plus_ascii
+            && rtrim_end >= 3u64
+            && body.byte(rtrim_end - 3u64) == 0xE2u8
+            && body.byte(rtrim_end - 2u64) == 0x86u8
+            && body.byte(rtrim_end - 1u64) == 0xB5u8
+        let plus = plus_ascii || plus_utf8
+        let cont_len = if plus_utf8 { 3u64 } else { 1u64 }
+        let piece_end = cend
+        if has_ellipsis_end {
+            piece_end = rtrim_end - 3u64
+        } else if plus {
+            piece_end = rtrim_end - cont_len
+            let line_in = in_json_string
+            let line_esc = escaped
+            let z = 0u64
+            while z < rtrim_end - cont_len {
+                let zb = body.byte(z)
+                if line_in {
+                    if line_esc {
+                        line_esc = false
+                    } else if zb == '\\' {
+                        line_esc = true
+                    } else if zb == '"' {
+                        line_in = false
+                    }
+                } else if zb == '"' {
+                    line_in = true
+                }
+                z += 1
+            }
+            if !line_in {
+                while piece_end > 0
+                    && (body.byte(piece_end - 1) == ' ' || body.byte(piece_end - 1) == '\t')
+                {
+                    piece_end -= 1
+                }
+            }
+        }
+        let piece: view str = body[0..piece_end]
+        if glue_from_ellipsis {
+            pending_glue = false
+        } else if pending_glue {
+            pending_glue = false
+        } else if out.len() > 0 {
+            out.push_str("\n")
+        }
+        let q = 0u64
+        while q < piece.len() {
+            let b = piece.byte(q)
+            if in_json_string {
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == '"' {
+                    in_json_string = false
+                }
+            } else {
+                if b == '"' {
+                    in_json_string = true
+                }
+            }
+            q += 1
+        }
+        out.push_str(piece)
+        if has_ellipsis_end {
+            pending_ellipsis = true
+        } else if plus {
+            pending_glue = true
+        }
+    }
+    let cleaned = out.finish()
+    if first_non_space(cleaned) is .None {
+        if saw_auto_explain_non_json {
+            fail pgclot_core.model.CoreError.PlainTextUnsupported
+        }
+        fail pgclot_core.model.CoreError.EmptyInput
+    }
+    let fc_opt = first_non_space(cleaned)
+    if fc_opt is .Some(fc) {
+        let ch = cleaned.byte(fc)
+        if ch != '[' && ch != '{' {
+            fail pgclot_core.model.CoreError.PlainTextUnsupported
+        }
+    }
+    cleaned
+}
+
+priv fn str_eq_range(json: str, start: u64, end: u64, lit: str) -> bool {
+    if end < start || end - start != lit.len() {
+        return false
+    }
+    let i = 0u64
+    while i < lit.len() {
+        if json.byte(start + i) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn extract_qid_value(json: str, colon_pos: u64) -> Option<str> {
+    let n = json.len()
+    let mut_k = colon_pos + 1
+    while mut_k < n && is_json_ws(json.byte(mut_k)) {
+        mut_k += 1
+    }
+    if mut_k >= n {
+        return .None
+    }
+    let c = json.byte(mut_k)
+    if c == '"' {
+        let q = mut_k + 1
+        let esc = false
+        while q < n {
+            let b = json.byte(q)
+            if esc {
+                esc = false
+                q += 1
+            } else if b == '\\' {
+                esc = true
+                q += 1
+            } else if b == '"' {
+                let raw_tok: view str = json[mut_k..(q + 1)]
+                let decoded = try {
+                    let d = std.json.Doc.parse(raw_tok)?
+                    d.root().as_str()
+                } catch {
+                    std.json.Bad { .. } => .None,
+                }
+                return decoded
+            } else {
+                q += 1
+            }
+        }
+        return .None
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        let start = mut_k
+        let q = mut_k
+        if q < n && json.byte(q) == '-' {
+            q += 1
+        }
+        let digits_start = q
+        while q < n && json.byte(q) >= '0' && json.byte(q) <= '9' {
+            q += 1
+        }
+        if q == digits_start {
+            return .None
+        }
+        // Reject float/scientific or malformed numeric tokens instead of truncating.
+        if q < n {
+            let next_b = json.byte(q)
+            if !(is_json_ws(next_b) || next_b == ',' || next_b == '}' || next_b == ']') {
+                return .None
+            }
+        }
+        let out: str = json[start..q].clone()
+        return .Some(out)
+    }
+    .None
+}
+
+pub fn prescan_json_limits(json: str) -> Option<str> fails { pgclot_core.model.CoreError } {
+    let n = json.len()
+    let root_depth: u32 = if first_non_space(json) is .Some(fi) {
+        let c = json.byte(fi)
+        if c == '{' {
+            1u32
+        } else if c == '[' {
+            2u32
+        } else {
+            0u32
+        }
+    } else {
+        0u32
+    }
+    let pos = 0u64
+    let depth = 0u32
+    let container_count = 0u64
+    let value_count = 0u64
+    let line = 1u32
+    let in_string = false
+    let escaped = false
+    let str_start = 0u64
+    let root_active = false
+    let root_seen = false
+    let qid: Option<str> = .None
+    while pos < n {
+        let b = json.byte(pos)
+        if in_string {
+            if escaped {
+                escaped = false
+                pos += 1
+            } else if b == '\\' {
+                escaped = true
+                pos += 1
+            } else if b == '"' {
+                in_string = false
+                if qid is .None && root_depth > 0 && root_active && depth == root_depth {
+                    if str_eq_range(json, str_start, pos, "Query Identifier") {
+                        let k = pos + 1
+                        let ck = k
+                        while ck < n && is_json_ws(json.byte(ck)) {
+                            ck += 1
+                        }
+                        if ck < n && json.byte(ck) == ':' {
+                            let v = extract_qid_value(json, ck)
+                            if v is .Some(vs) {
+                                qid = .Some(vs)
+                            }
+                        }
+                    }
+                }
+                pos += 1
+            } else {
+                if b == '\n' {
+                    line += 1
+                }
+                pos += 1
+            }
+        } else if b == '"' {
+            in_string = true
+            escaped = false
+            str_start = pos + 1
+            pos += 1
+        } else if b == '{' || b == '[' {
+            let nd = depth + 1
+            if nd > pgclot_core.model.MAX_JSON_DEPTH {
+                fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_JSON_DEPTH }
+            }
+            depth = nd
+            container_count += 1
+            value_count += 1
+            if container_count > pgclot_core.model.MAX_JSON_CONTAINERS
+                || value_count > pgclot_core.model.MAX_JSON_VALUES
+            {
+                fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+            }
+            if b == '{' && root_depth > 0 && depth == root_depth && !root_seen {
+                root_active = true
+                root_seen = true
+            }
+            pos += 1
+        } else if b == '}' || b == ']' {
+            if depth == 0 {
+                fail pgclot_core.model.CoreError.InvalidJson {
+                    line,
+                    byte: pos,
+                    message: "unexpected closing bracket",
+                }
+            }
+            depth -= 1
+            if root_depth > 0 && depth < root_depth {
+                root_active = false
+            }
+            pos += 1
+        } else if b == ',' {
+            value_count += 1
+            if value_count > pgclot_core.model.MAX_JSON_VALUES {
+                fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+            }
+            pos += 1
+        } else {
+            if b == '\n' {
+                line += 1
+            }
+            pos += 1
+        }
+    }
+    qid
+}
+
+priv fn invalid_msg(message: str) -> pgclot_core.model.CoreError {
+    pgclot_core.model.CoreError.InvalidJson { line: 0u32, byte: 0u64, message: message.clone() }
+}
+
+priv fn opt_str(n: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    v.as_str()
+}
+
+priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    match v.as_f64() {
+        .Some(f) => {
+            if !f.is_finite() {
+                .None
+            } else if f < 0.0 {
+                .Some(0.0)
+            } else {
+                .Some(f)
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn opt_u64(n: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    match v.as_u64() {
+        .Some(x) => .Some(x),
+        .None => match v.as_i64() {
+            .Some(i) => if i >= 0 { .Some(i.to_u64()) } else { .None },
+            .None => match v.as_f64() {
+                .Some(f) => {
+                    if f.is_finite() && f >= 0.0 && f == f.trunc() && f < 18446744073709551616.0 {
+                        .Some(f.to_u64())
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            },
+        },
+    }
+}
+
+priv fn opt_u32(n: std.json.DocNode, key: str) -> Option<u32> {
+    match opt_u64(n, key) {
+        .Some(v) => {
+            let max32 = std.u32.MAX.to_u64()
+            if v > max32 { .Some(std.u32.MAX) } else { .Some(v.to_u32()) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    v.as_bool()
+}
+
+priv fn req_str(n: std.json.DocNode, key: str) -> str fails { pgclot_core.model.CoreError } {
+    let .Some(v) = n.get(key) else {
+        fail invalid_msg("missing required field")
+    }
+    let .Some(s) = v.as_str() else {
+        fail invalid_msg("required field is not a string")
+    }
+    s
+}
+
+priv fn opt_str_array(n: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    let .Some(v) = n.get(key) else { return .None }
+    if v.is_null() || !v.is_array() {
+        return .None
+    }
+    let out: Vec<str> = []
+    let it = v.elems()
+    while it.next(v) is .Some(e) {
+        out.push(e.as_str() ?? "")
+    }
+    .Some(out)
+}
+
+priv fn has_non_null_key(n: std.json.DocNode, key: str) -> bool {
+    match n.get(key) {
+        .Some(v) => !v.is_null(),
+        .None => false,
+    }
+}
+
+priv fn has_buffer_keys(n: std.json.DocNode) -> bool {
+    has_non_null_key(n, "Shared Hit Blocks") || has_non_null_key(n, "Shared Read Blocks")
+        || has_non_null_key(n, "Shared Dirtied Blocks") || has_non_null_key(n, "Shared Written Blocks")
+        || has_non_null_key(n, "Local Hit Blocks") || has_non_null_key(n, "Local Read Blocks")
+        || has_non_null_key(n, "Local Dirtied Blocks") || has_non_null_key(n, "Local Written Blocks")
+        || has_non_null_key(n, "Temp Read Blocks") || has_non_null_key(n, "Temp Written Blocks")
+}
+
+priv fn has_io_keys(n: std.json.DocNode) -> bool {
+    has_non_null_key(n, "Shared I/O Read Time") || has_non_null_key(n, "Shared I/O Write Time")
+        || has_non_null_key(n, "Local I/O Read Time") || has_non_null_key(n, "Local I/O Write Time")
+        || has_non_null_key(n, "I/O Read Time") || has_non_null_key(n, "I/O Write Time")
+        || has_non_null_key(n, "Temp I/O Read Time") || has_non_null_key(n, "Temp I/O Write Time")
+}
+
+priv fn has_wal_keys(n: std.json.DocNode) -> bool {
+    has_non_null_key(n, "WAL Records") || has_non_null_key(n, "WAL FPI")
+        || has_non_null_key(n, "WAL Bytes")
+}
+
+priv fn parse_wal(n: std.json.DocNode) -> pgclot_core.model.WalStats {
+    pgclot_core.model.WalStats {
+        records: opt_u64(n, "WAL Records") ?? 0,
+        fpi: opt_u64(n, "WAL FPI") ?? 0,
+        bytes: opt_u64(n, "WAL Bytes") ?? 0,
+    }
+}
+
+priv fn parse_buffers(n: std.json.DocNode, mut st: ParseState) -> pgclot_core.model.Buffers {
+    if has_buffer_keys(n) {
+        st.has_buffers = true
+    }
+    pgclot_core.model.Buffers {
+        shared_hit: opt_u64(n, "Shared Hit Blocks") ?? 0,
+        shared_read: opt_u64(n, "Shared Read Blocks") ?? 0,
+        shared_dirtied: opt_u64(n, "Shared Dirtied Blocks") ?? 0,
+        shared_written: opt_u64(n, "Shared Written Blocks") ?? 0,
+        local_hit: opt_u64(n, "Local Hit Blocks") ?? 0,
+        local_read: opt_u64(n, "Local Read Blocks") ?? 0,
+        local_dirtied: opt_u64(n, "Local Dirtied Blocks") ?? 0,
+        local_written: opt_u64(n, "Local Written Blocks") ?? 0,
+        temp_read: opt_u64(n, "Temp Read Blocks") ?? 0,
+        temp_written: opt_u64(n, "Temp Written Blocks") ?? 0,
+    }
+}
+
+priv fn parse_io_timing(n: std.json.DocNode, mut st: ParseState) -> pgclot_core.model.IoTiming {
+    let has_modern = has_non_null_key(n, "Shared I/O Read Time")
+        || has_non_null_key(n, "Shared I/O Write Time")
+        || has_non_null_key(n, "Local I/O Read Time")
+        || has_non_null_key(n, "Local I/O Write Time")
+    let has_legacy = has_non_null_key(n, "I/O Read Time") || has_non_null_key(n, "I/O Write Time")
+    let has_temp = has_non_null_key(n, "Temp I/O Read Time") || has_non_null_key(n, "Temp I/O Write Time")
+    if has_modern || has_legacy || has_temp {
+        st.has_io_timing = true
+    }
+    if has_modern {
+        pgclot_core.model.IoTiming {
+            shared_read: opt_f64(n, "Shared I/O Read Time") ?? 0.0,
+            shared_write: opt_f64(n, "Shared I/O Write Time") ?? 0.0,
+            local_read: opt_f64(n, "Local I/O Read Time") ?? 0.0,
+            local_write: opt_f64(n, "Local I/O Write Time") ?? 0.0,
+            temp_read: opt_f64(n, "Temp I/O Read Time") ?? 0.0,
+            temp_write: opt_f64(n, "Temp I/O Write Time") ?? 0.0,
+            io_legacy_combined: false,
+        }
+    } else if has_legacy {
+        pgclot_core.model.IoTiming {
+            shared_read: opt_f64(n, "I/O Read Time") ?? 0.0,
+            shared_write: opt_f64(n, "I/O Write Time") ?? 0.0,
+            local_read: 0.0,
+            local_write: 0.0,
+            temp_read: opt_f64(n, "Temp I/O Read Time") ?? 0.0,
+            temp_write: opt_f64(n, "Temp I/O Write Time") ?? 0.0,
+            io_legacy_combined: true,
+        }
+    } else if has_temp {
+        pgclot_core.model.IoTiming {
+            shared_read: 0.0,
+            shared_write: 0.0,
+            local_read: 0.0,
+            local_write: 0.0,
+            temp_read: opt_f64(n, "Temp I/O Read Time") ?? 0.0,
+            temp_write: opt_f64(n, "Temp I/O Write Time") ?? 0.0,
+            io_legacy_combined: false,
+        }
+    } else {
+        pgclot_core.model.IoTiming.zero(false)
+    }
+}
+
+priv fn parse_inc_sort_group(
+    grp: std.json.DocNode,
+    mut sort_method: Option<str>,
+    mut sort_space_type: Option<str>,
+    mut sort_space_kb: Option<u64>,
+) {
+    if grp.is_null() || !grp.is_object() {
+        return
+    }
+    if grp.get("Sort Space Disk") is .Some(disk) && !disk.is_null() && disk.is_object() {
+        let kb = match opt_u64(disk, "Peak Sort Space Used") {
+            .Some(v) => v,
+            .None => opt_u64(disk, "Average Sort Space Used") ?? 0u64,
+        }
+        if sort_space_type == .Some("Disk") {
+            let prev = sort_space_kb ?? 0u64
+            if kb > prev {
+                sort_space_kb = .Some(kb)
+            }
+        } else {
+            sort_space_type = .Some("Disk")
+            sort_space_kb = .Some(kb)
+        }
+    } else if opt_str(grp, "Sort Space Type") == .Some("Disk") {
+        let kb = opt_u64(grp, "Sort Space Used") ?? 0u64
+        if sort_space_type == .Some("Disk") {
+            let prev = sort_space_kb ?? 0u64
+            if kb > prev {
+                sort_space_kb = .Some(kb)
+            }
+        } else {
+            sort_space_type = .Some("Disk")
+            sort_space_kb = .Some(kb)
+        }
+    } else if sort_space_type != .Some("Disk") {
+        if grp.get("Sort Space Memory") is .Some(mem) && !mem.is_null() && mem.is_object() {
+            let kb = match opt_u64(mem, "Peak Sort Space Used") {
+                .Some(v) => v,
+                .None => opt_u64(mem, "Average Sort Space Used") ?? 0u64,
+            }
+            let prev = sort_space_kb ?? 0u64
+            if sort_space_type is .None || kb > prev {
+                sort_space_type = .Some("Memory")
+                sort_space_kb = .Some(kb)
+            }
+        }
+    }
+    if opt_str_array(grp, "Sort Methods Used") is .Some(methods) {
+        for m in methods {
+            if m.starts_with("external") {
+                sort_method = .Some(m.clone())
+                return
+            }
+        }
+        if sort_method is .None && methods.len() > 0u64 {
+            sort_method = .Some(methods[0u64].clone())
+        }
+    }
+}
+
+priv fn parse_details(n: std.json.DocNode) -> pgclot_core.model.NodeDetails {
+    let sort_method = opt_str(n, "Sort Method")
+    let sort_space_type = opt_str(n, "Sort Space Type")
+    let sort_space_kb = opt_u64(n, "Sort Space Used")
+    if sort_space_type is .None {
+        if n.get("Full-sort Groups") is .Some(fg) {
+            parse_inc_sort_group(fg, mut sort_method, mut sort_space_type, mut sort_space_kb)
+        }
+        if n.get("Pre-sorted Groups") is .Some(pg) {
+            parse_inc_sort_group(pg, mut sort_method, mut sort_space_type, mut sort_space_kb)
+        }
+    }
+    if n.get("Workers") is .Some(workers) && !workers.is_null() && workers.is_array() {
+        let wit = workers.elems()
+        while wit.next(workers) is .Some(wn) {
+            if wn.is_object() {
+                if wn.get("Full-sort Groups") is .Some(fg) {
+                    parse_inc_sort_group(fg, mut sort_method, mut sort_space_type, mut sort_space_kb)
+                }
+                if wn.get("Pre-sorted Groups") is .Some(pg) {
+                    parse_inc_sort_group(pg, mut sort_method, mut sort_space_type, mut sort_space_kb)
+                }
+                if opt_str(wn, "Sort Space Type") == .Some("Disk") {
+                    let kb = opt_u64(wn, "Sort Space Used") ?? 0u64
+                    if sort_space_type == .Some("Disk") {
+                        let prev = sort_space_kb ?? 0u64
+                        if kb > prev {
+                            sort_space_kb = .Some(kb)
+                        }
+                    } else {
+                        sort_space_type = .Some("Disk")
+                        sort_space_kb = .Some(kb)
+                    }
+                    if opt_str(wn, "Sort Method") is .Some(wm) {
+                        if wm.starts_with("external") || sort_method is .None {
+                            sort_method = .Some(wm)
+                        }
+                    }
+                } else if sort_method is .None && sort_space_type is .None {
+                    if opt_str(wn, "Sort Method") is .Some(wm) {
+                        sort_method = .Some(wm)
+                        sort_space_type = opt_str(wn, "Sort Space Type")
+                        sort_space_kb = opt_u64(wn, "Sort Space Used")
+                    }
+                }
+            }
+        }
+    }
+    pgclot_core.model.NodeDetails {
+        filter: opt_str(n, "Filter"),
+        index_cond: opt_str(n, "Index Cond"),
+        hash_cond: opt_str(n, "Hash Cond"),
+        merge_cond: opt_str(n, "Merge Cond"),
+        join_filter: opt_str(n, "Join Filter"),
+        recheck_cond: opt_str(n, "Recheck Cond"),
+        one_time_filter: opt_str(n, "One-Time Filter"),
+        sort_key: opt_str_array(n, "Sort Key"),
+        group_key: opt_str_array(n, "Group Key"),
+        cache_key: opt_str(n, "Cache Key"),
+        function_call: opt_str(n, "Function Call"),
+        output: opt_str_array(n, "Output"),
+        rows_removed_by_filter: opt_f64(n, "Rows Removed by Filter"),
+        rows_removed_by_join_filter: opt_f64(n, "Rows Removed by Join Filter"),
+        rows_removed_by_index_recheck: opt_f64(n, "Rows Removed by Index Recheck"),
+        sort_method,
+        sort_space_type,
+        sort_space_kb,
+        hash_batches: opt_u64(n, "Hash Batches"),
+        lossy_heap_blocks: opt_u64(n, "Lossy Heap Blocks"),
+        heap_fetches: opt_u64(n, "Heap Fetches"),
+        subplans_removed: opt_u64(n, "Subplans Removed"),
+        join_type: opt_str(n, "Join Type"),
+        strategy: opt_str(n, "Strategy"),
+        scan_direction: opt_str(n, "Scan Direction"),
+        partial_mode: opt_str(n, "Partial Mode"),
+    }
+}
+
+priv fn parse_worker(wn: std.json.DocNode, mut st: ParseState) -> pgclot_core.model.WorkerStats {
+    let buffers = parse_buffers(wn, mut st)
+    let io_timing = parse_io_timing(wn, mut st)
+    pgclot_core.model.WorkerStats {
+        worker_number: opt_u32(wn, "Worker Number") ?? 0,
+        actual_startup_time: opt_f64(wn, "Actual Startup Time"),
+        actual_total_time: opt_f64(wn, "Actual Total Time"),
+        actual_rows: opt_f64(wn, "Actual Rows"),
+        actual_loops: opt_u64(wn, "Actual Loops"),
+        buffers,
+        io_timing,
+    }
+}
+
+priv fn parse_workers(
+    n: std.json.DocNode,
+    mut st: ParseState,
+) -> Vec<pgclot_core.model.WorkerStats> fails { pgclot_core.model.CoreError } {
+    let out: Vec<pgclot_core.model.WorkerStats> = []
+    let .Some(v) = n.get("Workers") else { return out }
+    if v.is_null() || !v.is_array() {
+        return out
+    }
+    let it = v.elems()
+    while it.next(v) is .Some(wn) {
+        if !wn.is_object() {
+            fail invalid_msg("worker entry is not an object")
+        }
+        out.push(parse_worker(wn, mut st))
+    }
+    out
+}
+
+priv fn parse_node(
+    node: std.json.DocNode,
+    depth: u32,
+    mut st: ParseState,
+) -> pgclot_core.model.RawNode fails { pgclot_core.model.CoreError } {
+    if depth >= pgclot_core.model.MAX_PLAN_DEPTH {
+        fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_PLAN_DEPTH }
+    }
+    if st.node_count >= pgclot_core.model.MAX_PLAN_NODES {
+        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+    }
+    st.node_count += 1
+    let raw_node_type = req_str(node, "Node Type")?
+    let parent_relationship = opt_str(node, "Parent Relationship")
+    let subplan_name = opt_str(node, "Subplan Name")
+    let cte_name = opt_str(node, "CTE Name")
+    let relation_name = opt_str(node, "Relation Name")
+    let schema = opt_str(node, "Schema")
+    let alias = opt_str(node, "Alias")
+    let index_name = opt_str(node, "Index Name")
+    let parallel_aware = opt_bool(node, "Parallel Aware") ?? false
+    let node_type = if raw_node_type.starts_with("Parallel ") {
+        parallel_aware = true
+        let stripped: str = raw_node_type[9u64..raw_node_type.len()].clone()
+        stripped
+    } else {
+        raw_node_type
+    }
+    let single_copy = opt_bool(node, "Single Copy") ?? false
+    let startup_cost = opt_f64(node, "Startup Cost") ?? 0.0
+    let total_cost = opt_f64(node, "Total Cost") ?? 0.0
+    let plan_rows = opt_f64(node, "Plan Rows") ?? 0.0
+    let plan_width = opt_u64(node, "Plan Width") ?? 0
+    let actual_startup_time = opt_f64(node, "Actual Startup Time")
+    let actual_total_time = opt_f64(node, "Actual Total Time")
+    let actual_rows = opt_f64(node, "Actual Rows")
+    let actual_loops = opt_u64(node, "Actual Loops")
+    let buffers = parse_buffers(node, mut st)
+    let io_timing = parse_io_timing(node, mut st)
+    let wal = parse_wal(node)
+    let details = parse_details(node)
+    let workers_planned = opt_u32(node, "Workers Planned") ?? 0
+    let workers_launched = opt_u32(node, "Workers Launched") ?? 0
+    let workers = parse_workers(node, mut st)?
+    let children: Vec<pgclot_core.model.RawNode> = []
+    let plans_opt = node.get("Plans")
+    if plans_opt is .Some(plans_node) {
+        if plans_node.is_array() {
+            let pit = plans_node.elems()
+            while pit.next(plans_node) is .Some(child) {
+                if !child.is_object() {
+                    fail invalid_msg("Plan element is not an object")
+                }
+                let parsed = parse_node(child, depth + 1, mut st)?
+                children.push(parsed)
+            }
+        } else if !plans_node.is_null() {
+            fail invalid_msg("Plans is not an array")
+        }
+    }
+    pgclot_core.model.RawNode {
+        node_type,
+        parent_relationship,
+        subplan_name,
+        cte_name,
+        relation_name,
+        schema,
+        alias,
+        index_name,
+        parallel_aware,
+        single_copy,
+        startup_cost,
+        total_cost,
+        plan_rows,
+        plan_width,
+        actual_startup_time,
+        actual_total_time,
+        actual_rows,
+        actual_loops,
+        buffers,
+        io_timing,
+        wal,
+        details,
+        workers_planned,
+        workers_launched,
+        workers,
+        plans: children,
+    }
+}
+
+priv fn parse_triggers(
+    root: std.json.DocNode,
+) -> Vec<pgclot_core.model.TriggerInfo> fails { pgclot_core.model.CoreError } {
+    let out: Vec<pgclot_core.model.TriggerInfo> = []
+    let .Some(v) = root.get("Triggers") else { return out }
+    if v.is_null() || !v.is_array() {
+        return out
+    }
+    let it = v.elems()
+    while it.next(v) is .Some(tn) {
+        if !tn.is_object() {
+            fail invalid_msg("Trigger entry is not an object")
+        }
+        out.push(pgclot_core.model.TriggerInfo {
+            trigger_name: opt_str(tn, "Trigger Name") ?? "",
+            relation: opt_str(tn, "Relation") ?? "",
+            constraint_name: opt_str(tn, "Constraint Name"),
+            time_ms: opt_f64(tn, "Time") ?? 0.0,
+            called: opt_u64(tn, "Called") ?? 0,
+        })
+    }
+    out
+}
+
+priv fn parse_jit(root: std.json.DocNode) -> Option<pgclot_core.model.JitInfo> {
+    let .Some(v) = root.get("JIT") else { return .None }
+    if v.is_null() || !v.is_object() {
+        return .None
+    }
+    let functions = opt_u64(v, "Functions") ?? 0
+    let inlining = false
+    let optimization = false
+    let expressions = false
+    let deforming = false
+    let options_opt = v.get("Options")
+    if options_opt is .Some(opts_node) && opts_node.is_object() {
+        inlining = opt_bool(opts_node, "Inlining") ?? false
+        optimization = opt_bool(opts_node, "Optimization") ?? false
+        expressions = opt_bool(opts_node, "Expressions") ?? false
+        deforming = opt_bool(opts_node, "Deforming") ?? false
+    }
+    let generation = 0.0
+    let inlining_ms = 0.0
+    let optimization_ms = 0.0
+    let emission_ms = 0.0
+    let deform_ms = 0.0
+    let total_ms = 0.0
+    let timing_opt = v.get("Timing")
+    if timing_opt is .Some(tm) && tm.is_object() {
+        generation = opt_f64(tm, "Generation") ?? 0.0
+        inlining_ms = opt_f64(tm, "Inlining") ?? 0.0
+        optimization_ms = opt_f64(tm, "Optimization") ?? 0.0
+        emission_ms = opt_f64(tm, "Emission") ?? 0.0
+        deform_ms = opt_f64(tm, "Deform") ?? 0.0
+        total_ms = opt_f64(tm, "Total") ?? 0.0
+    }
+    .Some(pgclot_core.model.JitInfo {
+        functions,
+        inlining,
+        optimization,
+        expressions,
+        deforming,
+        timing_generation_ms: generation,
+        timing_inlining_ms: inlining_ms,
+        timing_optimization_ms: optimization_ms,
+        timing_emission_ms: emission_ms,
+        timing_deform_ms: deform_ms,
+        timing_total_ms: total_ms,
+    })
+}
+
+priv fn parse_settings(root: std.json.DocNode) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(v) = root.get("Settings") else { return out }
+    if v.is_null() || !v.is_object() {
+        return out
+    }
+    let it = v.fields()
+    while it.next(v) is .Some(f) {
+        let key = f.key_str()
+        let val = f.value.as_str() ?? ""
+        out.push((key, val))
+    }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
+}
+
+priv fn parse_planning_memory(
+    root: std.json.DocNode,
+    mut st: ParseState,
+) -> (Option<f64>, Option<f64>) {
+    let used: Option<f64> = .None
+    let allocated: Option<f64> = .None
+    let .Some(planning) = root.get("Planning") else { return (used, allocated) }
+    if planning.is_null() || !planning.is_object() {
+        return (used, allocated)
+    }
+    if has_buffer_keys(planning) {
+        st.has_buffers = true
+    }
+    if has_io_keys(planning) {
+        st.has_io_timing = true
+    }
+    let mem_opt = planning.get("Memory")
+    let mem_node = if mem_opt is .Some(m) && m.is_object() { m } else { planning }
+    let used_opt = opt_f64(mem_node, "Memory Used")
+    used = match used_opt {
+        .Some(x) => .Some(x),
+        .None => opt_f64(mem_node, "Used"),
+    }
+    let alloc_opt = opt_f64(mem_node, "Memory Allocated")
+    allocated = match alloc_opt {
+        .Some(x) => .Some(x),
+        .None => opt_f64(mem_node, "Allocated"),
+    }
+    (used, allocated)
+}
+
+priv fn parse_serialization(
+    root: std.json.DocNode,
+    mut st: ParseState,
+) -> Option<pgclot_core.model.SerializationSummary> {
+    let .Some(ser) = root.get("Serialization") else { return .None }
+    if ser.is_null() || !ser.is_object() {
+        return .None
+    }
+    if has_buffer_keys(ser) {
+        st.has_buffers = true
+    }
+    if has_io_keys(ser) {
+        st.has_io_timing = true
+    }
+    .Some(pgclot_core.model.SerializationSummary {
+        format: opt_str(ser, "Format") ?? "text",
+        time_ms: opt_f64(ser, "Time") ?? 0.0,
+        output_volume_kb: opt_u64(ser, "Output Volume") ?? 0,
+    })
+}
+
+priv fn query_id_from_node(n: std.json.DocNode) -> Option<str> {
+    let .Some(v) = n.get("Query Identifier") else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    match v.as_i64() {
+        .Some(i) => {
+            let out: str = ""
+            out.push_i64(i)
+            .Some(out)
+        },
+        .None => v.as_str(),
+    }
+}
+
+pub fn parse_explain_json(
+    input: str,
+    opts: ParseOptions,
+) -> pgclot_core.model.RawPlanRoot fails { pgclot_core.model.CoreError } {
+    let limit = effective_limit(opts.max_input_bytes)
+    let input_len = input.len()
+    if input_len > limit {
+        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: input_len, limit_bytes: limit }
+    }
+    let json = strip_psql_wrapper(input, opts.max_input_bytes)?
+    let qid_prescan = prescan_json_limits(json)?
+    let doc = try {
+        std.json.Doc.parse_with(json, std.json.ParseOptions { max_depth: 300u64 })?
+    } catch {
+        e => {
+            let bytes = std.bytes.of_str(json)
+            let loc = e.location(bytes)
+            fail pgclot_core.model.CoreError.InvalidJson {
+                line: loc.line.to_u32(),
+                byte: loc.offset,
+                message: e.format(),
+            }
+        },
+    }
+    let root = doc.root()
+    let root_obj = if root.is_array() {
+        if root.len() == 0 {
+            fail invalid_msg("root array is empty")
+        }
+        let first = root.at(0u64) ?? root
+        if !first.is_object() {
+            fail invalid_msg("root array element is not an object")
+        }
+        first
+    } else if root.is_object() {
+        root
+    } else {
+        fail invalid_msg("root JSON value is not an object")
+    }
+    let plan_opt = root_obj.get("Plan")
+    let .Some(plan_node) = plan_opt else {
+        fail invalid_msg("missing Plan field")
+    }
+    if !plan_node.is_object() {
+        fail invalid_msg("Plan is not an object")
+    }
+    let st = ParseState { node_count: 0, has_buffers: false, has_io_timing: false }
+    let root_plan = parse_node(plan_node, 0u32, mut st)?
+    if !has_wal_keys(plan_node) && has_wal_keys(root_obj) {
+        root_plan.wal = parse_wal(root_obj)
+    }
+    let planning_memory = parse_planning_memory(root_obj, mut st)
+    let planning_memory_used = planning_memory.0
+    let planning_memory_allocated = planning_memory.1
+    let serialization = parse_serialization(root_obj, mut st)
+    let triggers = parse_triggers(root_obj)?
+    let jit = parse_jit(root_obj)
+    let settings = parse_settings(root_obj)
+    let query_identifier: Option<str> = match qid_prescan {
+        .Some(q) => Option.Some(q),
+        .None => query_id_from_node(root_obj),
+    }
+    pgclot_core.model.RawPlanRoot {
+        input_format: "json",
+        plan: root_plan,
+        planning_time_ms: opt_f64(root_obj, "Planning Time"),
+        execution_time_ms: opt_f64(root_obj, "Execution Time"),
+        query_identifier,
+        planning_memory_used_kb: planning_memory_used,
+        planning_memory_allocated_kb: planning_memory_allocated,
+        serialization,
+        triggers,
+        jit,
+        settings,
+        has_buffers: st.has_buffers,
+        has_io_timing: st.has_io_timing,
+    }
+}

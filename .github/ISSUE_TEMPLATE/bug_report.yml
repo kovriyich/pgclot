@@ -1,0 +1,52 @@
+name: Bug report
+description: Something in pgclot is broken or behaves oddly.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy notice:** Issues are public. Never paste unredacted production SQL, database credentials, DSNs, or raw plans. Run `pgclot analyze plan.json --redact-all --format json` before attaching a plan.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Command run and minimal steps to reproduce the issue.
+    validations:
+      required: true
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did it happen?
+      options:
+        - CLI (analyze / diff / export)
+        - Agent mode (--format json / SKILL.md)
+        - CI gate (--ci)
+        - Interactive TUI (open)
+        - Standalone HTML viewer (--web / export --format html)
+        - psql runner (run)
+        - History database (history)
+        - Install / Build from source / Homebrew
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, architecture, PostgreSQL version (14-18), and `pgclot --version`.
+      placeholder: macOS 15 arm64, PostgreSQL 17.2, pgclot 1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Redacted plan or output
+      description: Optional redacted JSON plan or stderr output.
+    validations:
+      required: false

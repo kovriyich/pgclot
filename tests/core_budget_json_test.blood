@@ -1,0 +1,373 @@
+namespace pgclot_core_budget_json_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze_fx(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(read_fixture(name)?, pgclot_core.AnalyzeOptions.default())?
+}
+
+priv fn assert_valid_json(s: str) {
+    let ok = try {
+        let _ = std.json.Doc.parse(s)?
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert ok
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    std.text.repeat(s, n)
+}
+
+test "budget below 200 fails fast and byte_limit is overflow safe" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Result\",\"Plan Rows\":1,\"Total Cost\":1.0}}]"
+    let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    let bad_vals: Vec<u64> = [0u64, 1u64, 199u64]
+    for bv in bad_vals {
+        let got = try {
+            let _ = pgclot_core.format_analysis_json(plan, .Some(bv))?
+            false
+        } catch {
+            pgclot_core.model.CoreError.InvalidBudget { budget, min_budget } => {
+                let e = pgclot_core.model.CoreError.InvalidBudget { budget, min_budget }
+                let want: str = "budget "
+                want.push_u64(bv)
+                want.push(" too small: minimum is 200 tokens (760 bytes)")
+                budget == bv && min_budget == 200u64 && e.display() == want
+            },
+            pgclot_core.model.CoreError.PlainTextUnsupported
+            | pgclot_core.model.CoreError.EmptyInput
+            | pgclot_core.model.CoreError.InvalidJson { .. }
+            | pgclot_core.model.CoreError.InputTooLarge { .. }
+            | pgclot_core.model.CoreError.DepthLimitExceeded { .. }
+            | pgclot_core.model.CoreError.NodeLimitExceeded { .. }
+            | pgclot_core.model.CoreError.SqlValidationError { .. }
+            | pgclot_core.model.CoreError.IncompatibleFlags { .. }
+            | pgclot_core.model.CoreError.InvalidInput { .. } => false,
+        }
+        assert got
+    }
+    assert pgclot_core.budget_json.budget_byte_limit(200u64) == 760u64
+    assert pgclot_core.budget_json.budget_byte_limit(300u64) == 1140u64
+    assert pgclot_core.budget_json.budget_byte_limit(600u64) == 2280u64
+    let max_u64 = 18446744073709551615u64
+    assert pgclot_core.budget_json.budget_byte_limit(max_u64) > 0u64
+}
+
+test "guardrail 1 analysis budget 200 300 600 on heavy fixtures" {
+    provide { std.sys.Host } {
+        let p07 = analyze_fx("07_partitions_250_nodes.json")?
+        p07.meta.label = repeat_str("L", 2500u64)
+        p07.meta.pg_version = repeat_str("18.1-custom-build-", 8u64)
+        p07.meta.tags = ["tag-alpha", "tag-beta", "tag-gamma"]
+
+        let p08 = analyze_fx("08_disk_spill_and_lossy.json")?
+        p08.meta.label = repeat_str("S", 2500u64)
+        p08.meta.pg_version = repeat_str("17.4-custom-build-", 8u64)
+
+        let budgets: Vec<u64> = [200u64, 300u64, 600u64]
+        for b in budgets {
+            let lim = pgclot_core.budget_json.budget_byte_limit(b)
+            let j07 = pgclot_core.format_analysis_json(p07, .Some(b))?
+            assert j07.len() <= lim
+            assert_valid_json(j07)
+            assert j07.contains("\"schema_version\":\"1.0\"")
+            assert j07.contains("\"kind\":\"plan\"")
+            assert j07.contains("\"truncated\":true")
+
+            let j08 = pgclot_core.format_analysis_json(p08, .Some(b))?
+            assert j08.len() <= lim
+            assert_valid_json(j08)
+            assert j08.contains("\"schema_version\":\"1.0\"")
+            assert j08.contains("\"kind\":\"plan\"")
+            assert j08.contains("\"truncated\":true")
+        }
+    }
+}
+
+test "guardrail 1 dense diff budget 200 300 600 preserves null delta_pct and critical advice" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/04_spill_regression_a.json")?
+        let b = analyze_fx("11_diff_pairs/04_spill_regression_b.json")?
+        let d = pgclot_core.diff.diff_plans(
+            a,
+            repeat_str("a", 120u64),
+            b,
+            repeat_str("b", 120u64),
+            pgclot_core.model.DiffOptions.default(),
+        )
+        // Add dense advice/shapes/regressions
+        let extra_added: Vec<pgclot_core.model.AdviceRef> = [
+            pgclot_core.model.AdviceRef { code: "TEMP_DISK_SPILL", severity: .Critical, node_id: .Some(0u32) },
+            pgclot_core.model.AdviceRef { code: "SEQ_SCAN_LARGE", severity: .Warn, node_id: .Some(1u32) },
+            pgclot_core.model.AdviceRef { code: "ROW_ESTIMATE_SKEW", severity: .Warn, node_id: .Some(2u32) },
+            pgclot_core.model.AdviceRef { code: "PARALLEL_WORKERS_STARVED", severity: .Info, node_id: .Some(3u32) },
+            pgclot_core.model.AdviceRef { code: "INCOMPLETE_TELEMETRY", severity: .Info, node_id: .None },
+        ]
+        d.advice_added = extra_added.clone()
+        d.advice_resolved = extra_added
+        let shapes: Vec<str> = []
+        for i in 0..10u64 {
+            let s: str = "shape change #"
+            s.push_u64(i)
+            shapes.push(s)
+        }
+        d.shape_changes = shapes
+        if d.node_diffs.len() > 0u64 {
+            let regs: Vec<pgclot_core.model.NodeDiff> = []
+            for _ in 0..10u64 {
+                regs.push(d.node_diffs[0].clone())
+            }
+            d.regressions = regs
+        }
+
+        let budgets: Vec<u64> = [200u64, 300u64, 600u64]
+        for bv in budgets {
+            let lim = pgclot_core.budget_json.budget_byte_limit(bv)
+            let j = pgclot_core.format_diff_json(d, .Some(bv))?
+            assert j.len() <= lim
+            assert_valid_json(j)
+            assert j.contains("\"a\":0")
+            assert j.contains("\"delta_pct\":null")
+            assert !j.contains("NaN")
+            assert !j.contains("Infinity")
+            assert !j.contains("-0.0")
+            if bv >= 300u64 {
+                assert j.contains("TEMP_DISK_SPILL")
+            }
+        }
+    }
+}
+
+test "step 4 extreme stress at budget 200 stays valid and within 760 bytes" {
+    provide { std.sys.Host } {
+        let p = analyze_fx("07_partitions_250_nodes.json")?
+        p.meta.label = repeat_str("привет\"\x01", 80u64)
+        p.meta.pg_version = repeat_str("pg\"\x01", 50u64)
+        let advs: Vec<pgclot_core.model.Advice> = []
+        for i in 0..50u64 {
+            advs.push(pgclot_core.model.Advice {
+                code: "TEST_RULE",
+                severity: .Warn,
+                node_id: .Some(i.to_u32()),
+                title: "Очень длинный заголовок совета",
+                detail: "Подробное описание проблемы с кавычками \" и управляющим символом \x01",
+                metric_value: 1.0e12,
+            })
+        }
+        p.advices = advs
+        let j = pgclot_core.format_analysis_json(p, .Some(200u64))?
+        assert j.len() <= 760u64
+        assert_valid_json(j)
+        assert j.contains("\"truncated\":true")
+
+        let a = analyze_fx("07_partitions_250_nodes.json")?
+        let b = analyze_fx("08_disk_spill_and_lossy.json")?
+        let bad_ref = repeat_str("x\"\x01", 100u64)
+        let d = pgclot_core.diff.diff_plans(a, bad_ref, b, bad_ref, pgclot_core.model.DiffOptions.default())
+        let dj = pgclot_core.format_diff_json(d, .Some(200u64))?
+        assert dj.len() <= 760u64
+        assert_valid_json(dj)
+        assert dj.contains("\"truncated\":true")
+    }
+}
+
+test "omit-empty preserves zero ids, shared_hit_ratio 0.0 and diff_summary fields" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Shared Hit Blocks\":0,\"Shared Read Blocks\":10},\"Execution Time\":1.0}]"
+    let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    assert plan.summary.buffers.shared_hit_ratio == .Some(0.0)
+    let j = pgclot_core.format_analysis_json(plan, .Some(600u64))?
+    assert_valid_json(j)
+    assert j.contains("\"schema_version\":\"1.0\"")
+    assert j.contains("\"kind\":\"plan\"")
+    assert j.contains("\"truncated\":")
+    assert j.contains("\"id\":0")
+    assert j.contains("\"node_id\":0")
+    assert j.contains("\"shared_hit_ratio\":0")
+}
+
+test "utf8-safe json-aware truncation handles cyrillic and control bytes" {
+    let cyr = "привет мир тест"
+    assert pgclot_core.budget_json.truncate_utf8(cyr, 0u64) == ""
+    assert pgclot_core.budget_json.truncate_utf8(cyr, 2u64).len() <= 2u64
+    assert pgclot_core.budget_json.truncate_utf8(cyr, 24u64).len() <= 24u64
+    assert pgclot_core.budget_json.truncate_json_utf8(cyr, 24u64).len() <= 24u64
+    let ctrl = repeat_str("\x01\"", 20u64)
+    let t = pgclot_core.budget_json.truncate_json_utf8(ctrl, 24u64)
+    let wrapped: str = "{\"s\":"
+    // Check escaping length via full round-trip through std.json
+    let plan = pgclot_core.analyze_input("[{\"Plan\":{\"Node Type\":\"Result\",\"Plan Rows\":1,\"Total Cost\":1.0}}]", pgclot_core.AnalyzeOptions.default())?
+    plan.meta.pg_version = t
+    let j = pgclot_core.format_analysis_json(plan, .Some(600u64))?
+    assert_valid_json(j)
+    let _ = wrapped
+}
+
+test "full json mode includes spec fields and omits internal fields" {
+    provide { std.sys.Host } {
+        let p09 = analyze_fx("09_pg17_pg18_features.json")?
+        let j = pgclot_core.format_analysis_json(p09, .None)?
+        assert_valid_json(j)
+        assert j.contains("\"settings\":{\"effective_cache_size\":\"4GB\",\"work_mem\":\"16MB\"}")
+        assert j.contains("\"io_timing_inclusive_ms\"")
+        assert j.contains("\"io_timing_exclusive_ms\"")
+        assert j.contains("\"io_wall_ms\"")
+        assert j.contains("\"attribution\"")
+        assert j.contains("\"query_identifier\":\"-5093509354952238597\"")
+        assert !j.contains("\"has_io_timing\"")
+        assert !j.contains("\"cte_def_node_id\"")
+
+        let d = pgclot_core.diff.diff_plans(p09, "a", p09, "b", pgclot_core.model.DiffOptions.default())
+        let dj = pgclot_core.format_diff_json(d, .None)?
+        assert_valid_json(dj)
+        assert dj.contains("\"plan_a_nodes\"")
+        assert dj.contains("\"plan_b_nodes\"")
+        assert dj.contains("\"ref\":\"a\"")
+        assert dj.contains("\"ref\":\"b\"")
+    }
+}
+
+test "review fix 13: binary search scales on 4000-node plan" {
+    let b = std.text.Builder.new()
+    b.push_str("[{\"Plan\":{\"Node Type\":\"Append\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1.0,\"Plan Width\":4,\"Actual Total Time\":100.0,\"Actual Rows\":1.0,\"Actual Loops\":1,\"Plans\":[")
+    let i = 0u64
+    while i < 3999u64 {
+        if i > 0u64 {
+            b.push_byte(',')
+        }
+        b.push_str("{\"Node Type\":\"Result\",\"Startup Cost\":0.0,\"Total Cost\":1.0,\"Plan Rows\":1.0,\"Plan Width\":4,\"Actual Total Time\":0.02,\"Actual Rows\":1.0,\"Actual Loops\":1}")
+        i += 1u64
+    }
+    b.push_str("]},\"Execution Time\":100.0}]")
+    let plan = pgclot_core.analyze_input(b.finish(), pgclot_core.AnalyzeOptions.default())?
+    assert plan.nodes.len() == 4000u64
+    let j = pgclot_core.format_analysis_json(plan, .Some(50000u64))?
+    assert j.len() <= pgclot_core.budget_json.budget_byte_limit(50000u64)
+    assert_valid_json(j)
+    assert j.contains("\"nodes\":[")
+}
+
+test "review fix 14: budget diff plan_a_nodes and plan_b_nodes are compact omit-empty" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/01_seq_to_idx_a.json")?
+        let b = analyze_fx("11_diff_pairs/01_seq_to_idx_b.json")?
+        let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
+        let j = pgclot_core.format_diff_json(d, .Some(5000u64))?
+        assert_valid_json(j)
+        assert j.contains("\"plan_a_nodes\":[")
+        assert j.contains("\"plan_b_nodes\":[")
+        assert !j.contains("\"sort_method\":null")
+        assert !j.contains("\"temp_read\":0")
+    }
+}
+
+test "review fix 15: tiny non-zero exclusive_ms rounding to 0 is omitted" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":0.001,\"Shared Hit Blocks\":1},\"Execution Time\":10.0}]"
+    let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    let j = pgclot_core.format_analysis_json(plan, .Some(600u64))?
+    assert_valid_json(j)
+    assert !j.contains("\"exclusive_ms\":0,")
+    assert !j.contains("\"exclusive_ms\":0}")
+}
+
+test "review fix 16: emergency tier 2 keeps both execution_ms and delta_pct null metric" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/04_spill_regression_a.json")?
+        let b = analyze_fx("11_diff_pairs/04_spill_regression_b.json")?
+        let d = pgclot_core.diff.diff_plans(a, "ref_a_long_name_for_stress", b, "ref_b_long_name_for_stress", pgclot_core.model.DiffOptions.default())
+        // Force emergency tier 2 with huge finite floats across non-essential metrics.
+        d.diff_summary.planning_ms = pgclot_core.model.MetricDelta.compute(1.23456789e150, 9.87654321e150)
+        d.diff_summary.total_buffers = pgclot_core.model.MetricDelta.compute(1.23456789e150, 9.87654321e150)
+        d.diff_summary.shared_read_blocks = pgclot_core.model.MetricDelta.compute(1.23456789e150, 9.87654321e150)
+        d.diff_summary.local_blocks = pgclot_core.model.MetricDelta.compute(1.23456789e150, 9.87654321e150)
+        d.diff_summary.root_rows_actual = pgclot_core.model.MetricDelta.compute(1.23456789e150, 9.87654321e150)
+        d.diff_summary.root_total_cost = pgclot_core.model.MetricDelta.compute(1.23456789e150, 9.87654321e150)
+        let j = pgclot_core.format_diff_json(d, .Some(200u64))?
+        assert j.len() <= 760u64
+        assert_valid_json(j)
+        assert j.contains("\"execution_ms\":")
+        assert j.contains("\"temp_written_blocks\":")
+        assert j.contains("\"delta_pct\":null")
+    }
+}
+
+test "HIGH-13 and HIGH-14: full mode preserves truncated/omitted_nodes, diff emits redacted, estimate budget emits delta_total_cost" {
+    let raw_a = "[{\"Plan\":{\"Node Type\":\"Append\",\"Total Cost\":200.0,\"Plan Rows\":10,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"small_t\",\"Alias\":\"small_t\",\"Total Cost\":10.0,\"Plan Rows\":1},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"big_t\",\"Alias\":\"big_t\",\"Total Cost\":190.0,\"Plan Rows\":10}]}}]"
+    let raw_b = "[{\"Plan\":{\"Node Type\":\"Append\",\"Total Cost\":600.0,\"Plan Rows\":10,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"small_t\",\"Alias\":\"small_t\",\"Total Cost\":12.0,\"Plan Rows\":1},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"big_t\",\"Alias\":\"big_t\",\"Total Cost\":588.0,\"Plan Rows\":10}]}}]"
+    let pa = pgclot_core.analyze_input(raw_a, pgclot_core.AnalyzeOptions.default())?
+    let pb = pgclot_core.analyze_input(raw_b, pgclot_core.AnalyzeOptions.default())?
+
+    // Full mode preserves truncated / omitted_nodes on AnalysisResult
+    let pt = pa.clone()
+    pt.truncated = true
+    pt.omitted_nodes = 17u32
+    let jt = pgclot_core.format_analysis_json(pt, .None)?
+    assert_valid_json(jt)
+    assert jt.contains("\"truncated\":true")
+    assert jt.contains("\"omitted_nodes\":17")
+
+    // Full mode preserves truncated / omitted_nodes and redacted on DiffResult
+    let d = pgclot_core.diff_analyses(
+        pa,
+        pb,
+        pgclot_core.DiffRequest {
+            ref_a: "a",
+            ref_b: "b",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: .LiteralsOnly,
+        },
+    )
+    d.truncated = true
+    d.omitted_nodes = 9u32
+    let dfull = pgclot_core.format_diff_json(d, .None)?
+    assert_valid_json(dfull)
+    assert dfull.contains("\"redacted\":true")
+    assert dfull.contains("\"truncated\":true")
+    assert dfull.contains("\"omitted_nodes\":9")
+
+    // Estimate budget mode emits redacted and delta_total_cost sorted by abs(delta_total_cost)
+    let dbud = pgclot_core.format_diff_json(d, .Some(600u64))?
+    assert_valid_json(dbud)
+    assert dbud.len() <= pgclot_core.budget_json.budget_byte_limit(600u64)
+    assert dbud.contains("\"redacted\":true")
+    assert dbud.contains("\"delta_total_cost\":")
+    // big_t (+398) / Append (+400) must appear before small_t (+2)
+    let pos_big = std.text.find(dbud, "398") ?? 999999u64
+    let pos_small = std.text.find(dbud, "small_t") ?? 999999u64
+    assert pos_big < pos_small
+}
+
+test "HIGH-13: binary search budget fallback handles large advice and shape_change counts quickly" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Execution Time\":10.0}]"
+    let p = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    let advs: Vec<pgclot_core.model.Advice> = []
+    for i in 0..400u64 {
+        advs.push(pgclot_core.model.Advice {
+            code: "BULK_ADVICE",
+            severity: .Warn,
+            node_id: .Some(i.to_u32()),
+            title: "Bulk advice title",
+            detail: "Detailed explanation of bulk advice item for fallback binary search testing.",
+            metric_value: 1.0,
+        })
+    }
+    p.advices = advs
+    let j = pgclot_core.format_analysis_json(p, .Some(800u64))?
+    assert_valid_json(j)
+    assert j.len() <= pgclot_core.budget_json.budget_byte_limit(800u64)
+    assert j.contains("\"truncated\":true")
+
+    let d = pgclot_core.diff.diff_plans(p, "a", p, "b", pgclot_core.model.DiffOptions.default())
+    let shapes: Vec<str> = []
+    for i in 0..400u64 {
+        let s: str = "bulk_shape_change_description_number_"
+        s.push_u64(i)
+        shapes.push(s)
+    }
+    d.shape_changes = shapes
+    let dj = pgclot_core.format_diff_json(d, .Some(800u64))?
+    assert_valid_json(dj)
+    assert dj.len() <= pgclot_core.budget_json.budget_byte_limit(800u64)
+    assert dj.contains("\"truncated\":true")
+}

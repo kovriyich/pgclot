@@ -1,0 +1,489 @@
+namespace pgclot_core_redact_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze_str(s: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(s, pgclot_core.AnalyzeOptions.default())?
+}
+
+priv fn sample_12_fields_json() -> str {
+    let parts: Vec<str> = [
+        "[{\"Plan\":{",
+        "\"Node Type\":\"Seq Scan\",",
+        "\"Relation Name\":\"orders\",",
+        "\"Schema\":\"public\",",
+        "\"Alias\":\"orders\",",
+        "\"Index Name\":\"idx_orders_uid\",",
+        "\"Startup Cost\":0.0,\"Total Cost\":100.0,\"Plan Rows\":10.0,\"Plan Width\":32,",
+        "\"Actual Startup Time\":0.1,\"Actual Total Time\":20.0,\"Actual Rows\":10.0,\"Actual Loops\":1,",
+        "\"Filter\":\"(user_email = 'secret@mail.com' AND amt > 42999)\",",
+        "\"Index Cond\":\"(user_id IN (10, 20, 30))\",",
+        "\"Hash Cond\":\"(status IN ('a'::text, 'b'::text))\",",
+        "\"Merge Cond\":\"(token = '550e8400-e29b-41d4-a716-446655440000')\",",
+        "\"Join Filter\":\"(note = E'it\\\\'s secret')\",",
+        "\"Recheck Cond\":\"(payload = $$tag$$secret$$tag$$)\",",
+        "\"One-Time Filter\":\"(tenant_id = 42999)\",",
+        "\"Function Call\":\"my_fn('secret@mail.com', 42999)\",",
+        "\"Sort Key\":[\"user_email DESC\", \"(code = 'secret@mail.com')\"],",
+        "\"Group Key\":[\"user_id\", \"(flag = 42999)\"],",
+        "\"Cache Key\":\"(user_email || 'secret@mail.com')\",",
+        "\"Output\":[\"user_email\", \"'secret@mail.com'::character varying\"],",
+        "\"Shared Hit Blocks\":10,\"Shared Read Blocks\":2,",
+        "\"Plans\":[{",
+        "\"Node Type\":\"Result\",\"Parent Relationship\":\"InitPlan\",\"Subplan Name\":\"CTE active_users\",",
+        "\"Startup Cost\":0.0,\"Total Cost\":1.0,\"Plan Rows\":1.0,\"Plan Width\":4,",
+        "\"Actual Startup Time\":0.0,\"Actual Total Time\":1.0,\"Actual Rows\":1.0,\"Actual Loops\":1,",
+        "\"Filter\":\"(email = 'inner@mail.com')\"",
+        "}]}",
+        ",\"Triggers\":[{\"Trigger Name\":\"trg_audit_orders\",\"Relation\":\"orders\",\"Constraint Name\":\"chk_orders_secret\",\"Time\":1.2,\"Called\":3}],",
+        "\"Settings\":{\"work_mem\":\"16MB\",\"enable_seqscan\":\"off\",\"application_name\":\"billing-acme\",\"search_path\":\"tenant_acme,public\"},",
+        "\"Planning Time\":0.5,\"Execution Time\":21.0}]",
+    ]
+    std.text.join(parts, "")
+}
+
+priv fn join_reordered_a() -> str {
+    "[{\"Plan\":{\"Node Type\":\"Hash Join\",\"Join Type\":\"Inner\",\"Startup Cost\":0.0,\"Total Cost\":100.0,\"Plan Rows\":10.0,\"Plan Width\":32,\"Actual Startup Time\":0.1,\"Actual Total Time\":20.0,\"Actual Rows\":10.0,\"Actual Loops\":1,\"Hash Cond\":\"(orders.user_id = users.id)\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"orders\",\"Schema\":\"public\",\"Alias\":\"orders\",\"Filter\":\"(orders.email = 'alice@acme.test')\",\"Startup Cost\":0.0,\"Total Cost\":50.0,\"Plan Rows\":5.0,\"Plan Width\":16,\"Actual Startup Time\":0.1,\"Actual Total Time\":10.0,\"Actual Rows\":5.0,\"Actual Loops\":1,\"Shared Hit Blocks\":10},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"users\",\"Schema\":\"public\",\"Alias\":\"users\",\"Filter\":\"(users.email = 'bob@acme.test')\",\"Startup Cost\":0.0,\"Total Cost\":50.0,\"Plan Rows\":5.0,\"Plan Width\":16,\"Actual Startup Time\":0.1,\"Actual Total Time\":10.0,\"Actual Rows\":5.0,\"Actual Loops\":1,\"Shared Hit Blocks\":10}],\"Shared Hit Blocks\":20},\"Execution Time\":20.0,\"Planning Time\":0.5}]"
+}
+
+priv fn join_reordered_b() -> str {
+    "[{\"Plan\":{\"Node Type\":\"Hash Join\",\"Join Type\":\"Inner\",\"Startup Cost\":0.0,\"Total Cost\":120.0,\"Plan Rows\":10.0,\"Plan Width\":32,\"Actual Startup Time\":0.1,\"Actual Total Time\":25.0,\"Actual Rows\":10.0,\"Actual Loops\":1,\"Hash Cond\":\"(users.id = orders.user_id)\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"users\",\"Schema\":\"public\",\"Alias\":\"users\",\"Filter\":\"(users.email = 'bob@acme.test')\",\"Startup Cost\":0.0,\"Total Cost\":50.0,\"Plan Rows\":5.0,\"Plan Width\":16,\"Actual Startup Time\":0.1,\"Actual Total Time\":10.0,\"Actual Rows\":5.0,\"Actual Loops\":1,\"Shared Hit Blocks\":10},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"orders\",\"Schema\":\"public\",\"Alias\":\"orders\",\"Filter\":\"(orders.email = 'alice@acme.test')\",\"Startup Cost\":0.0,\"Total Cost\":50.0,\"Plan Rows\":5.0,\"Plan Width\":16,\"Actual Startup Time\":0.1,\"Actual Total Time\":10.0,\"Actual Rows\":5.0,\"Actual Loops\":1,\"Shared Hit Blocks\":10},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"SubPlan\",\"Subplan Name\":\"SubPlan 1\",\"Relation Name\":\"payments\",\"Schema\":\"public\",\"Alias\":\"payments\",\"Filter\":\"(payments.code = 'pay-1')\",\"Startup Cost\":0.0,\"Total Cost\":20.0,\"Plan Rows\":1.0,\"Plan Width\":8,\"Actual Startup Time\":0.1,\"Actual Total Time\":5.0,\"Actual Rows\":1.0,\"Actual Loops\":1,\"Shared Hit Blocks\":5}],\"Shared Hit Blocks\":25},\"Execution Time\":25.0,\"Planning Time\":0.5}]"
+}
+
+priv fn assert_no_secrets_in_node_literals(n: pgclot_core.model.PlanNode) {
+    let secrets: Vec<str> = [
+        "secret@mail.com",
+        "42999",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "it's secret",
+        "$$tag$$secret$$tag$$",
+        "inner@mail.com",
+    ]
+    let d = n.details
+    let exprs: Vec<str> = []
+    if d.filter is .Some(s) { exprs.push(s.clone()) }
+    if d.index_cond is .Some(s) { exprs.push(s.clone()) }
+    if d.hash_cond is .Some(s) { exprs.push(s.clone()) }
+    if d.merge_cond is .Some(s) { exprs.push(s.clone()) }
+    if d.join_filter is .Some(s) { exprs.push(s.clone()) }
+    if d.recheck_cond is .Some(s) { exprs.push(s.clone()) }
+    if d.one_time_filter is .Some(s) { exprs.push(s.clone()) }
+    if d.function_call is .Some(s) { exprs.push(s.clone()) }
+    if d.cache_key is .Some(s) { exprs.push(s.clone()) }
+    if d.sort_key is .Some(v) { for s in v { exprs.push(s.clone()) } }
+    if d.group_key is .Some(v) { for s in v { exprs.push(s.clone()) } }
+    if d.output is .Some(v) { for s in v { exprs.push(s.clone()) } }
+    for e in exprs {
+        for sec in secrets {
+            assert !e.contains(sec)
+        }
+    }
+}
+
+test "validate_redact_with_save forbids save with redact-all" {
+    let rejected = try {
+        pgclot_core.validate_redact_with_save(.All, true)?
+        false
+    } catch {
+        pgclot_core.model.CoreError.IncompatibleFlags { .. } => true,
+        other => fail other,
+    }
+    assert rejected
+    pgclot_core.validate_redact_with_save(.LiteralsOnly, true)?
+    pgclot_core.validate_redact_with_save(.All, false)?
+    pgclot_core.validate_redact_with_save(.None, true)?
+}
+
+test "redact literals covers all 12 expression fields and fails closed" {
+    let plan = analyze_str(sample_12_fields_json())?
+    let red = pgclot_core.redact_analysis(move plan, .LiteralsOnly)
+    assert red.redacted
+    let root = red.nodes[0]
+    assert root.relation == .Some("orders")
+    assert root.index_name == .Some("idx_orders_uid")
+    assert_no_secrets_in_node_literals(root)
+    assert_no_secrets_in_node_literals(red.nodes[1])
+    // IN lists collapsed to single placeholder preserving ::type cast
+    assert (root.details.index_cond ?? "").contains("IN (<N>)")
+    assert (root.details.hash_cond ?? "").contains("IN ('***'::text)")
+    // Settings strict allowlist
+    for kv in red.meta.settings {
+        if kv.0 == "work_mem" { assert kv.1 == "16MB" }
+        if kv.0 == "enable_seqscan" { assert kv.1 == "off" }
+        if kv.0 == "application_name" { assert kv.1 == "'***'" }
+        if kv.0 == "search_path" { assert kv.1 == "'***'" }
+    }
+    // Fail-closed on malformed/unterminated token
+    let bad1 = pgclot_core.redact.redact_sql_literals("x = 'unterminated secret")
+    assert bad1 == "'***'"
+    assert !bad1.contains("secret")
+    let bad2 = pgclot_core.redact.redact_sql_literals("val = $")
+    assert bad2 == "'***'"
+}
+
+test "redact_raw_json_literals handles psql wrapper, errors, settings and lossless qid" {
+    provide { std.sys.Host } {
+        let raw_psql = read_fixture("10_psql_wrapped_json.txt")?
+        let out_psql = pgclot_core.redact_raw_json_for_save(raw_psql, pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+        let parsed_ok = try {
+            let _ = std.json.Doc.parse(out_psql)?
+            true
+        } catch { std.json.Bad { .. } => false }
+        assert parsed_ok
+
+        let plain = read_fixture("10b_plain_text_rejected.txt")?
+        let is_plain = try {
+            let _ = pgclot_core.redact_raw_json_for_save(plain, pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+            false
+        } catch {
+            pgclot_core.model.CoreError.PlainTextUnsupported => true,
+            other => fail other,
+        }
+        assert is_plain
+
+        let too_big = try {
+            let _ = pgclot_core.redact_raw_json_for_save(raw_psql, 10u64)?
+            false
+        } catch {
+            pgclot_core.model.CoreError.InputTooLarge { .. } => true,
+            other => fail other,
+        }
+        assert too_big
+
+        let f09 = read_fixture("09_pg17_pg18_features.json")?
+        let red09 = pgclot_core.redact_raw_json_for_save(f09, pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+        assert red09.contains("-5093509354952238597")
+        assert red09.contains("\"work_mem\": \"16MB\"")
+        assert !red09.contains("(user_id = 42)")
+        assert red09.contains("(user_id = <N>)")
+
+        let red12 = pgclot_core.redact_raw_json_for_save(sample_12_fields_json(), pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+        let doc12_ok = try {
+            let _ = std.json.Doc.parse(red12)?
+            true
+        } catch { std.json.Bad { .. } => false }
+        assert doc12_ok
+        assert !red12.contains("secret@mail.com")
+        assert !red12.contains("billing-acme")
+        assert !red12.contains("tenant_acme")
+        assert red12.contains("\"work_mem\":\"16MB\"")
+        assert red12.contains("\"enable_seqscan\":\"off\"")
+    }
+}
+
+test "redact-all single pass hides all identifiers and preserves <N> and PG types" {
+    let opts = pgclot_core.AnalyzeOptions.default()
+    opts.meta_overrides.tags = ["orders-prod-acme"]
+    opts.meta_overrides.label = .Some("orders report 42")
+    let plan = pgclot_core.analyze_input(sample_12_fields_json(), opts)?
+    let red = pgclot_core.redact_analysis(move plan, .All)
+    assert red.redacted
+    assert red.meta.label == ""
+    assert red.meta.tags.len() == 0u64
+
+    let json = pgclot_core.format_analysis_json(red, .None)?
+    let forbidden: Vec<str> = [
+        "orders",
+        "idx_orders_uid",
+        "user_email",
+        "trg_audit_orders",
+        "chk_orders_secret",
+        "active_users",
+        "orders-prod-acme",
+        "orders report",
+        "billing-acme",
+        "tenant_acme",
+        "secret@mail.com",
+        "42999",
+        "<col_",
+    ]
+    for bad in forbidden {
+        assert !json.contains(bad)
+    }
+    // <N> is intact (not corrupted into <col_k>) and PG types preserved
+    assert json.contains("<N>")
+    assert json.contains("::character varying")
+    // CTE from Subplan Name was pseudonymized
+    assert (red.nodes[1].subplan_name ?? "").starts_with("CTE cte_")
+    // Determinism
+    let plan2 = pgclot_core.analyze_input(sample_12_fields_json(), opts)?
+    let red2 = pgclot_core.redact_analysis(move plan2, .All)
+    let json2 = pgclot_core.format_analysis_json(red2, .None)?
+    assert json == json2
+}
+
+test "diff redact-all uses joint A union B table on join reorder" {
+    let pa = analyze_str(join_reordered_a())?
+    let pb = analyze_str(join_reordered_b())?
+    let req = pgclot_core.DiffRequest {
+        ref_a: "plan_a",
+        ref_b: "plan_b",
+        diff_opts: pgclot_core.model.DiffOptions.default(),
+        redact: .All,
+    }
+    let rd = pgclot_core.diff_analyses_with_plans(pa, pb, req)
+    // Sorted union of {orders, payments, users}: orders->tbl_1, payments->tbl_2, users->tbl_3
+    assert rd.plan_a.nodes[1].relation == .Some("tbl_1")
+    assert rd.plan_a.nodes[2].relation == .Some("tbl_3")
+    assert rd.plan_b.nodes[1].relation == .Some("tbl_3")
+    assert rd.plan_b.nodes[2].relation == .Some("tbl_1")
+    assert rd.plan_b.nodes[3].relation == .Some("tbl_2")
+    assert rd.diff.plan_a_nodes[1].relation == .Some("tbl_1")
+    assert rd.diff.plan_b_nodes[2].relation == .Some("tbl_1")
+    assert rd.diff.redacted
+    assert rd.diff.node_diffs.any { d => d.match_kind == .JoinReordered }
+    let j = pgclot_core.format_diff_json(rd.diff, .None)?
+    assert j.contains("\"redacted\":true")
+    let jb = pgclot_core.format_diff_json(rd.diff, .Some(600u64))?
+    assert jb.contains("\"redacted\":true")
+    assert !j.contains("orders")
+    assert !j.contains("users")
+    assert !j.contains("payments")
+    assert !j.contains("alice@acme.test")
+    assert !j.contains("bob@acme.test")
+}
+
+test "diff redact literals-only updates diff.plan_a_nodes and plan_b_nodes" {
+    let pa = analyze_str(sample_12_fields_json())?
+    let pb = analyze_str(sample_12_fields_json())?
+    let req = pgclot_core.DiffRequest {
+        ref_a: "@before-idx",
+        ref_b: "@after-idx",
+        diff_opts: pgclot_core.model.DiffOptions.default(),
+        redact: .LiteralsOnly,
+    }
+    let rd = pgclot_core.diff_analyses_with_plans(pa, pb, req)
+    assert rd.diff.redacted
+    let j = pgclot_core.format_diff_json(rd.diff, .None)?
+    assert j.contains("\"redacted\":true")
+    assert rd.diff.a.ref_name == "@before-idx"
+    assert rd.diff.b.ref_name == "@after-idx"
+    assert_no_secrets_in_node_literals(rd.diff.plan_a_nodes[0])
+    assert_no_secrets_in_node_literals(rd.diff.plan_b_nodes[0])
+    assert rd.diff.plan_a_nodes[0].relation == .Some("orders")
+    assert rd.diff.plan_b_nodes[0].relation == .Some("orders")
+}
+
+test "review fix 1: redact_raw_json_literals redacts non-listed node keys and Query Text" {
+    let raw = "[{\"Query Text\":\"SELECT * FROM users WHERE email = 'qt-secret@acme.test' AND id = 998877\",\"Query Identifier\":-5093509354952238597,\"Plan\":{\"Node Type\":\"Foreign Scan\",\"Relation Name\":\"remote_users\",\"Remote SQL\":\"SELECT id FROM public.users WHERE ((ssn = 'ssn-777003'))\",\"TID Cond\":\"(ctid = '(777002,1)'::tid)\",\"Order By\":\"(loc <-> 'secret-point')\",\"Run Condition\":\"(amt < 555444)\",\"Sampling Parameters\":[\"'seed-123'\",42],\"Repeatable Seed\":\"999111\",\"Filter\":\"(status = 'open')\"}}]"
+    let out = pgclot_core.redact_raw_json_for_save(raw, pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    let ok = try {
+        let _ = std.json.Doc.parse(out)?
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert ok
+    assert out.contains("\"Node Type\":\"Foreign Scan\"")
+    assert out.contains("\"Relation Name\":\"remote_users\"")
+    assert out.contains("-5093509354952238597")
+    let leaks: Vec<str> = [
+        "qt-secret@acme.test",
+        "998877",
+        "ssn-777003",
+        "777002",
+        "secret-point",
+        "555444",
+        "seed-123",
+        "999111",
+        "open",
+    ]
+    for sec in leaks {
+        assert !out.contains(sec)
+    }
+}
+
+test "review fix 2: diff redact-all scrubs ref_a and ref_b" {
+    let pa = analyze_str(join_reordered_a())?
+    let pb = analyze_str(join_reordered_b())?
+    let rd = pgclot_core.diff_analyses_with_plans(
+        pa,
+        pb,
+        pgclot_core.DiffRequest {
+            ref_a: "@orders-prod-acme",
+            ref_b: "/tmp/secret_orders_plan.json",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: .All,
+        },
+    )
+    assert rd.diff.a.ref_name == "a"
+    assert rd.diff.b.ref_name == "b"
+    let j = pgclot_core.format_diff_json(rd.diff, .None)?
+    let md = pgclot_core.format_diff_md(rd.diff, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert !j.contains("@orders-prod-acme")
+    assert !j.contains("secret_orders_plan")
+    assert !md.contains("@orders-prod-acme")
+    assert !md.contains("secret_orders_plan")
+}
+
+test "review fix 3: comments and glued numeric literals are redacted" {
+    let s1 = pgclot_core.redact.redact_sql_literals("/* user='bob@acme.com' */ SELECT a FROM t -- tenant=acme-777")
+    assert !s1.contains("bob@acme.com")
+    assert !s1.contains("acme-777")
+    assert s1.contains("/* *** */")
+    let s2 = pgclot_core.redact.redact_sql_literals("x = 1_234_567 AND y = 0x7FFF AND z = 0b1010")
+    assert !s2.contains("234")
+    assert !s2.contains("567")
+    assert !s2.contains("7FFF")
+    assert !s2.contains("x7")
+    assert !s2.contains("1010")
+    assert s2 == "x = <N> AND y = <N> AND z = <N>"
+}
+
+test "review fix 4: IN lists with DATE, Param and NULL collapse to one placeholder" {
+    let d1 = pgclot_core.redact.redact_sql_literals("dt IN (DATE '2025-01-01', DATE '2025-01-02', DATE '2025-01-03')")
+    assert d1 == "dt IN (DATE '***')"
+    let d2 = pgclot_core.redact.redact_sql_literals("id IN (1, 2, $1)")
+    assert d2 == "id IN (<N>)"
+    let d3 = pgclot_core.redact.redact_sql_literals("id IN (NULL, 1, 2)")
+    assert d3 == "id IN (<N>)"
+}
+
+test "review fix 5: redact-all keeps distinct catalog case for Orders vs orders" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Hash Join\",\"Join Type\":\"Inner\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1.0,\"Plan Width\":8,\"Actual Total Time\":1.0,\"Actual Rows\":1.0,\"Actual Loops\":1,\"Hash Cond\":\"(\\\"Orders\\\".id = orders.id)\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"Orders\",\"Schema\":\"public\",\"Alias\":\"Orders\",\"Filter\":\"(\\\"Orders\\\".id = 1)\",\"Startup Cost\":0.0,\"Total Cost\":5.0,\"Plan Rows\":1.0,\"Plan Width\":4,\"Actual Total Time\":0.5,\"Actual Rows\":1.0,\"Actual Loops\":1},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"orders\",\"Schema\":\"public\",\"Alias\":\"orders\",\"Filter\":\"(orders.id = 2)\",\"Startup Cost\":0.0,\"Total Cost\":5.0,\"Plan Rows\":1.0,\"Plan Width\":4,\"Actual Total Time\":0.5,\"Actual Rows\":1.0,\"Actual Loops\":1}]},\"Execution Time\":1.0}]"
+    let plan = analyze_str(raw)?
+    let red = pgclot_core.redact_analysis(move plan, .All)
+    assert red.nodes[1].relation != red.nodes[2].relation
+    let t_upper = red.nodes[1].relation ?? ""
+    let t_lower = red.nodes[2].relation ?? ""
+    assert (red.nodes[0].details.hash_cond ?? "").contains("${t_upper}.col_")
+    assert (red.nodes[0].details.hash_cond ?? "").contains("${t_lower}.col_")
+    assert !((red.nodes[1].details.filter ?? "").contains("col_0"))
+}
+
+test "review fix 6: redact-all preserves pg_catalog.text and maps IN custom enum without col_0" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"items\",\"Schema\":\"public\",\"Alias\":\"items\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1.0,\"Plan Width\":8,\"Actual Total Time\":1.0,\"Actual Rows\":1.0,\"Actual Loops\":1,\"Filter\":\"((name = 'foo'::pg_catalog.text) AND (kind IN ('a'::my_custom_enum, 'b'::my_custom_enum)))\"},\"Execution Time\":1.0}]"
+    let plan = analyze_str(raw)?
+    let red = pgclot_core.redact_analysis(move plan, .All)
+    let flt = red.nodes[0].details.filter ?? ""
+    assert flt.contains("::pg_catalog.text")
+    assert !flt.contains("::pg_catalog.col_")
+    assert !flt.contains("my_custom_enum")
+    assert !flt.contains("col_0")
+    assert !flt.contains("name")
+    assert flt.contains("IN ('***'::col_")
+}
+
+test "CRIT-1, CRIT-2, CRIT-4, CRIT-6: UTF-8 settings, dollar quotes, -> continuation, and $$ multiline redaction" {
+    // CRIT-1: non-ASCII setting value in redact_raw_text_literals
+    let utf8_plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\nSettings: application_name = 'приложение', work_mem = '16MB'"
+    let red_utf8 = pgclot_core.redact_raw_input_for_save(utf8_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_utf8.contains("приложение")
+    assert red_utf8.contains("'16MB'")
+
+    // CRIT-2: UTF-8 multibyte character inside tagged and untagged dollar quotes
+    let dq_tagged = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (note = $$t$$€secret€$$t$$)"
+    let red_dq1 = pgclot_core.redact_raw_input_for_save(dq_tagged, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_dq1.contains("€secret€")
+
+    // CRIT-6: multiline untagged $$...$$ containing structural-looking line
+    let dq_untagged = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (note = $$$$\n    Buffers: sk-live-secret-12345\n    €\n    $$$$)\n  Buffers: shared hit=5"
+    let red_dq2 = pgclot_core.redact_raw_input_for_save(dq_untagged, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_dq2.contains("sk-live-secret-12345")
+    assert red_dq2.contains("Buffers: shared hit=5")
+
+    // CRIT-4: JSON operator `-> ` continuation line must be redacted, not treated as child node
+    let arrow_plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (payload\n    -> 'secret_token_field' = 'sk-live-999')\n  ->  Seq Scan on child_t  (cost=0.00..5.00 rows=1 width=4)"
+    let red_arrow = pgclot_core.redact_raw_input_for_save(arrow_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_arrow.contains("secret_token_field")
+    assert !red_arrow.contains("sk-live-999")
+    assert red_arrow.contains("->  Seq Scan on child_t")
+}
+
+test "CRIT-3: fail-closed Root JSON key allowlist redacts Query Parameters and unknown root keys" {
+    let raw = r#"[{"Query Parameters":"$1 = 'sk-live-secret', $2 = 42999","Extra Note":"user='bob@acme.test'","Custom Obj":{"nested":"secret-val"},"Planning Time":0.5,"Execution Time":1.0,"Query Identifier":-5093509354952238597,"Plan":{"Node Type":"Result"}}]"#
+    let out = pgclot_core.redact_raw_json_for_save(raw, pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !out.contains("sk-live-secret")
+    assert !out.contains("42999")
+    assert !out.contains("bob@acme.test")
+    assert !out.contains("secret-val")
+    assert out.contains("$1 = '***', $2 = <N>")
+    assert out.contains("-5093509354952238597")
+    assert out.contains("\"Planning Time\":0.5")
+}
+
+test "HIGH-4 & HIGH-12: context-scoped PG type/builtin allowlists and prefixed string/glued numbers" {
+    let raw = r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"users","Schema":"public","Alias":"users","Startup Cost":0.0,"Total Cost":10.0,"Plan Rows":1.0,"Plan Width":8,"Actual Total Time":1.0,"Actual Rows":1.0,"Actual Loops":1,"Filter":"(name = 'alice' AND date > DATE '2025-01-01' AND age > 18 AND age(created_at) > INTERVAL '1 day' AND length = 10 AND CAST(name AS character varying(20)) = 'bob' AND created_at < current_date AND bits = B'0101' AND hx = X'FF')"},"Execution Time":1.0}]"#
+    let plan = analyze_str(raw)?
+    let red = pgclot_core.redact_analysis(move plan, .All)
+    let flt = red.nodes[0].details.filter ?? ""
+    // Unqualified column names `name`, `date`, `age`, `length`, `bits`, `hx` must NOT leak
+    assert !flt.contains("name =")
+    assert !flt.contains("date >")
+    assert !flt.contains("age >")
+    assert !flt.contains("length =")
+    assert !flt.contains("CAST(name")
+    assert !flt.contains("bits =")
+    assert !flt.contains("hx =")
+    // Syntactically valid PG builtins, typed literals, and CAST types MUST be preserved
+    assert flt.contains("DATE '***'")
+    assert flt.contains("INTERVAL '***'")
+    assert flt.contains("age(col_")
+    assert flt.contains("CAST(col_")
+    assert flt.contains("AS character varying(<N>)")
+    assert flt.contains("current_date")
+    // Prefixed B'...' / X'...' redact to '***' without stray col_k prefix
+    assert !flt.contains("col_'***'")
+
+    // HIGH-12: glued number + keyword does NOT swallow keyword
+    assert pgclot_core.redact.redact_sql_literals("SELECT 1from users") == "SELECT <N>from users"
+}
+
+test "Medium #1 & #7: Incremental Sort groups preserved in text redact; LiteralsOnly preserves label and tags" {
+    let inc = "Incremental Sort  (cost=10.0..50.0 rows=100 width=16) (actual time=1.0..12.0 rows=100 loops=1)\n  Full-sort Groups: 10  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 32kB\n  Pre-sorted Groups: 5  Sort Methods: quicksort, external merge  Average Disk: 1024kB  Peak Disk: 4096kB"
+    let red_inc = pgclot_core.redact_raw_input_for_save(inc, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert red_inc.contains("Peak Disk: 4096kB")
+
+    let opts = pgclot_core.AnalyzeOptions.default()
+    opts.meta_overrides.label = .Some("bob's run")
+    opts.meta_overrides.tags = ["release-2026"]
+    let p = pgclot_core.analyze_input(sample_12_fields_json(), opts)?
+    let red = pgclot_core.redact_analysis(move p, .LiteralsOnly)
+    assert red.meta.label == "bob's run"
+    assert red.meta.tags.len() == 1u64
+    assert red.meta.tags[0] == "release-2026"
+}
+
+test "Blocker #1, #2, #3 & P2 #1: dot-chain comment redaction, non-ASCII dollar tags, $-idents, trailing-dot floats" {
+    // Blocker #1: comment inside dot-chain must be redacted under both --redact-all and --redact
+    let raw = r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"users","Schema":"public","Alias":"users","Startup Cost":0.0,"Total Cost":10.0,"Plan Rows":1.0,"Plan Width":8,"Actual Total Time":1.0,"Actual Rows":1.0,"Actual Loops":1,"Filter":"((users/* SECRET_TOKEN=hunter2 */.email = 'x') AND (public/* s1 */.users/* s2 */.email = 'y'))"},"Execution Time":1.0}]"#
+    let plan1 = analyze_str(raw)?
+    let red_all = pgclot_core.redact_analysis(move plan1, .All)
+    let flt_all = red_all.nodes[0].details.filter ?? ""
+    assert !flt_all.contains("SECRET_TOKEN")
+    assert !flt_all.contains("hunter2")
+    assert !flt_all.contains("s1")
+    assert !flt_all.contains("s2")
+    assert !flt_all.contains("users")
+    assert !flt_all.contains("email")
+    assert flt_all.contains("/* *** */")
+
+    let plan2 = analyze_str(raw)?
+    let red_lit = pgclot_core.redact_analysis(move plan2, .LiteralsOnly)
+    let flt_lit = red_lit.nodes[0].details.filter ?? ""
+    assert !flt_lit.contains("SECRET_TOKEN")
+    assert !flt_lit.contains("hunter2")
+    assert flt_lit.contains("/* *** */")
+
+    // Blocker #2: non-ASCII dollar-quote tags ($é$, $тег$) stay inside quote state across lines
+    let non_ascii_dq = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (note = $$é$$\n    Buffers: secret_password_12345\n    Execution Time: 9999.0 ms\n    $$é$$ AND body = $$тег$$\n    Buffers: secret_cyrillic_98765\n    $$тег$$)\n  Buffers: shared hit=5\nExecution Time: 2.0 ms"
+    let red_nadq = pgclot_core.redact_raw_input_for_save(non_ascii_dq, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_nadq.contains("secret_password_12345")
+    assert !red_nadq.contains("secret_cyrillic_98765")
+    assert !red_nadq.contains("9999.0")
+    assert red_nadq.contains("Buffers: shared hit=5")
+    assert red_nadq.contains("Execution Time: 2.0 ms")
+
+    // Blocker #3: unquoted identifiers containing $ (price$usd$) must not open dollar-quote state
+    let ident_dollar = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (price$$usd$$ = 'secret_val' AND col1$$eur$$ = 'other_secret')\n  ->  Seq Scan on child_t  (cost=0.00..5.00 rows=1 width=4)\n  Buffers: shared hit=7\nExecution Time: 3.0 ms"
+    let red_id = pgclot_core.redact_raw_input_for_save(ident_dollar, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
+    assert !red_id.contains("secret_val")
+    assert !red_id.contains("other_secret")
+    assert red_id.contains("->  Seq Scan on child_t")
+    assert red_id.contains("Buffers: shared hit=7")
+    assert red_id.contains("Execution Time: 3.0 ms")
+
+    // P2 #1: trailing-dot scientific floats must not leak exponent digits
+    let red_flt = pgclot_core.redact.redact_sql_literals("x = 123.e42 AND y = 123.E+99 AND z = 0.e-7")
+    assert red_flt == "x = <N> AND y = <N> AND z = <N>"
+}

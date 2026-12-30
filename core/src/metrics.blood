@@ -1,0 +1,387 @@
+namespace pgclot_core.metrics
+
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn fmin(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn node_removed_filter_total(n: pgclot_core.model.PlanNode) -> f64 {
+    if n.rows.loops == 0u64 {
+        return 0.0
+    }
+    (n.details.rows_removed_by_filter ?? 0.0) * n.rows.loops.to_f64()
+}
+
+pub fn node_discard_ratio(n: pgclot_core.model.PlanNode) -> f64 {
+    let removed = node_removed_filter_total(n)
+    let denom = removed + n.rows.actual_total
+    if denom == 0.0 {
+        0.0
+    } else {
+        removed / denom
+    }
+}
+
+pub fn exclusive_buffers_total(n: pgclot_core.model.PlanNode) -> u64 {
+    n.buffers_exclusive.total_blocks()
+}
+
+pub fn bottleneck_target(n: pgclot_core.model.PlanNode) -> str {
+    let rel = n.relation ?? ""
+    let idx = n.index_name ?? ""
+    let out: str = ""
+    if rel.len() > 0u64 && idx.len() > 0u64 {
+        out.push(rel)
+        out.push(" (")
+        out.push(idx)
+        out.push(")")
+    } else if rel.len() > 0u64 {
+        let al = n.alias ?? ""
+        if al.len() > 0u64 && al != rel {
+            out.push(rel)
+            out.push(" (")
+            out.push(al)
+            out.push(")")
+        } else {
+            out.push(rel)
+        }
+    } else if idx.len() > 0u64 {
+        out.push(idx)
+    } else if (n.cte_name ?? "").len() > 0u64 {
+        out.push("CTE ")
+        out.push(n.cte_name ?? "")
+    } else {
+        out.push(n.subplan_name ?? "")
+    }
+    out
+}
+
+priv fn buf_add(a: pgclot_core.model.Buffers, b: pgclot_core.model.Buffers) -> pgclot_core.model.Buffers {
+    pgclot_core.model.Buffers {
+        shared_hit: std.u64.saturating_add(a.shared_hit, b.shared_hit),
+        shared_read: std.u64.saturating_add(a.shared_read, b.shared_read),
+        shared_dirtied: std.u64.saturating_add(a.shared_dirtied, b.shared_dirtied),
+        shared_written: std.u64.saturating_add(a.shared_written, b.shared_written),
+        local_hit: std.u64.saturating_add(a.local_hit, b.local_hit),
+        local_read: std.u64.saturating_add(a.local_read, b.local_read),
+        local_dirtied: std.u64.saturating_add(a.local_dirtied, b.local_dirtied),
+        local_written: std.u64.saturating_add(a.local_written, b.local_written),
+        temp_read: std.u64.saturating_add(a.temp_read, b.temp_read),
+        temp_written: std.u64.saturating_add(a.temp_written, b.temp_written),
+    }
+}
+
+priv fn sub_clamped(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+priv fn buf_sub(a: pgclot_core.model.Buffers, b: pgclot_core.model.Buffers) -> pgclot_core.model.Buffers {
+    pgclot_core.model.Buffers {
+        shared_hit: sub_clamped(a.shared_hit, b.shared_hit),
+        shared_read: sub_clamped(a.shared_read, b.shared_read),
+        shared_dirtied: sub_clamped(a.shared_dirtied, b.shared_dirtied),
+        shared_written: sub_clamped(a.shared_written, b.shared_written),
+        local_hit: sub_clamped(a.local_hit, b.local_hit),
+        local_read: sub_clamped(a.local_read, b.local_read),
+        local_dirtied: sub_clamped(a.local_dirtied, b.local_dirtied),
+        local_written: sub_clamped(a.local_written, b.local_written),
+        temp_read: sub_clamped(a.temp_read, b.temp_read),
+        temp_written: sub_clamped(a.temp_written, b.temp_written),
+    }
+}
+
+priv fn io_add(a: pgclot_core.model.IoTiming, b: pgclot_core.model.IoTiming) -> pgclot_core.model.IoTiming {
+    pgclot_core.model.IoTiming {
+        shared_read: a.shared_read + b.shared_read,
+        shared_write: a.shared_write + b.shared_write,
+        local_read: a.local_read + b.local_read,
+        local_write: a.local_write + b.local_write,
+        temp_read: a.temp_read + b.temp_read,
+        temp_write: a.temp_write + b.temp_write,
+        io_legacy_combined: a.io_legacy_combined,
+    }
+}
+
+priv fn io_sub(a: pgclot_core.model.IoTiming, b: pgclot_core.model.IoTiming) -> pgclot_core.model.IoTiming {
+    pgclot_core.model.IoTiming {
+        shared_read: fmax(0.0, a.shared_read - b.shared_read),
+        shared_write: fmax(0.0, a.shared_write - b.shared_write),
+        local_read: fmax(0.0, a.local_read - b.local_read),
+        local_write: fmax(0.0, a.local_write - b.local_write),
+        temp_read: fmax(0.0, a.temp_read - b.temp_read),
+        temp_write: fmax(0.0, a.temp_write - b.temp_write),
+        io_legacy_combined: a.io_legacy_combined,
+    }
+}
+
+priv fn io_min_total(a: pgclot_core.model.IoTiming, b: pgclot_core.model.IoTiming) -> f64 {
+    fmin(a.shared_read, b.shared_read) + fmin(a.shared_write, b.shared_write)
+        + fmin(a.local_read, b.local_read) + fmin(a.local_write, b.local_write)
+        + fmin(a.temp_read, b.temp_read) + fmin(a.temp_write, b.temp_write)
+}
+
+priv fn mark_excluded(
+    links: Vec<pgclot_core.metrics_time.NodeTreeLink>,
+    start: u32,
+    mut excluded: Vec<bool>,
+) {
+    let stack: Vec<u32> = []
+    stack.push(start)
+    while stack.len() > 0u64 {
+        let cur = (stack.pop() ?? 0u32).to_u64()
+        if excluded[cur] {
+            continue
+        }
+        excluded[cur] = true
+        for c in links[cur].children_ids {
+            stack.push(c)
+        }
+        if links[cur].cte_subtract_def_id is .Some(x) {
+            stack.push(x)
+        }
+    }
+}
+
+priv fn cmp_f64_desc(x: f64, y: f64) -> Ordering {
+    if x > y {
+        .Less
+    } else if x < y {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u64_desc(x: u64, y: u64) -> Ordering {
+    if x > y {
+        .Less
+    } else if x < y {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u32_asc(x: u32, y: u32) -> Ordering {
+    if x < y {
+        .Less
+    } else if x > y {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_analyzed(nodes: Vec<pgclot_core.model.PlanNode>, a: u32, b: u32) -> Ordering {
+    let na = nodes[a.to_u64()]
+    let nb = nodes[b.to_u64()]
+    let o1 = cmp_f64_desc(na.time.exclusive_ms, nb.time.exclusive_ms)
+    if o1 != .Equal {
+        return o1
+    }
+    let o2 = cmp_u64_desc(exclusive_buffers_total(na), exclusive_buffers_total(nb))
+    if o2 != .Equal {
+        return o2
+    }
+    cmp_u32_asc(a, b)
+}
+
+priv fn cmp_estimate(nodes: Vec<pgclot_core.model.PlanNode>, a: u32, b: u32) -> Ordering {
+    let na = nodes[a.to_u64()]
+    let nb = nodes[b.to_u64()]
+    let o1 = cmp_f64_desc(na.cost.total, nb.cost.total)
+    if o1 != .Equal {
+        return o1
+    }
+    let o2 = cmp_f64_desc(na.rows.planned, nb.rows.planned)
+    if o2 != .Equal {
+        return o2
+    }
+    cmp_u32_asc(a, b)
+}
+
+pub fn compute_metrics(raw: pgclot_core.model.RawPlanRoot) -> pgclot_core.model.AnalysisResult {
+    compute_metrics_with_sql(raw, .None)
+}
+
+pub fn compute_metrics_with_sql(
+    raw: pgclot_core.model.RawPlanRoot,
+    sql: Option<str>,
+) -> pgclot_core.model.AnalysisResult {
+    let t = pgclot_core.metrics_time.compute_tree_and_time(raw)
+    let nodes = t.nodes
+    let links = t.links
+    let analyzed = t.is_analyzed
+    let count = nodes.len()
+
+    if analyzed {
+        for i in 0..count {
+            if nodes[i].rows.loops == 0u64 {
+                continue
+            }
+            let sub_b = pgclot_core.model.Buffers.zero()
+            let sub_io = pgclot_core.model.IoTiming.zero(nodes[i].io_timing_inclusive_ms.io_legacy_combined)
+            for c in links[i].subtracted_child_ids {
+                sub_b = buf_add(sub_b, nodes[c.to_u64()].buffers_inclusive)
+                sub_io = io_add(sub_io, nodes[c.to_u64()].io_timing_inclusive_ms)
+            }
+            if links[i].cte_subtract_def_id is .Some(d) {
+                sub_b = buf_add(sub_b, nodes[d.to_u64()].buffers_inclusive)
+                sub_io = io_add(sub_io, nodes[d.to_u64()].io_timing_inclusive_ms)
+            }
+            nodes[i].buffers_exclusive = buf_sub(nodes[i].buffers_inclusive, sub_b)
+            nodes[i].io_timing_exclusive_ms = io_sub(nodes[i].io_timing_inclusive_ms, sub_io)
+            nodes[i].io_wall_ms = nodes[i].io_timing_exclusive_ms.total_ms() / links[i].effective_participants.to_f64()
+        }
+    }
+
+    let root_io = nodes[0].io_timing_inclusive_ms
+    let root_io_total = root_io.total_ms()
+    let io_wall = 0.0
+    if analyzed && root_io_total > 0.0 && std.f64.is_finite(root_io_total) {
+        let raw_wall = 0.0
+        let excluded: Vec<bool> = std.Vec.filled(count, false)
+        let pend_s: Vec<u32> = []
+        let pend_v: Vec<f64> = []
+        for d in t.cte_initplan_ids {
+            let di = d.to_u64()
+            if nodes[di].rows.loops == 0u64 {
+                continue
+            }
+            let owner: Option<u32> = .None
+            for j in 0..count {
+                if links[j].cte_subtract_def_id == .Some(d) {
+                    owner = .Some(j.to_u32())
+                }
+            }
+            if owner is .Some(s) {
+                let si = s.to_u64()
+                if nodes[si].io_timing_inclusive_ms.total_ms() < nodes[di].io_timing_inclusive_ms.total_ms() {
+                    mark_excluded(links, d, mut excluded)
+                    pend_s.push(s)
+                    pend_v.push(io_min_total(nodes[si].io_timing_inclusive_ms, nodes[di].io_timing_inclusive_ms)
+                        / links[si].effective_participants.to_f64())
+                }
+            } else {
+                mark_excluded(links, d, mut excluded)
+            }
+        }
+        for i in 0..count {
+            if !excluded[i] {
+                raw_wall += nodes[i].io_wall_ms
+            }
+        }
+        for k in 0..pend_s.len() {
+            if !excluded[pend_s[k].to_u64()] {
+                raw_wall += pend_v[k]
+            }
+        }
+        io_wall = fmin(fmax(0.0, raw_wall), root_io_total)
+    }
+
+    let root_b = nodes[0].buffers_inclusive
+    let summary_buffers = pgclot_core.model.SummaryBuffers {
+        shared_hit: root_b.shared_hit,
+        shared_read: root_b.shared_read,
+        shared_dirtied: root_b.shared_dirtied,
+        shared_written: root_b.shared_written,
+        local_hit: root_b.local_hit,
+        local_read: root_b.local_read,
+        local_dirtied: root_b.local_dirtied,
+        local_written: root_b.local_written,
+        temp_read: root_b.temp_read,
+        temp_written: root_b.temp_written,
+        shared_hit_ratio: root_b.shared_hit_ratio(),
+        temp_spill_bytes: root_b.temp_spill_bytes(),
+    }
+
+    let triggers_ms = 0.0
+    for tr in raw.triggers {
+        triggers_ms += tr.time_ms
+    }
+    let jit_ms = 0.0
+    if raw.jit is .Some(j) {
+        jit_ms = j.timing_total_ms
+    }
+    let serialization = match raw.serialization {
+        .Some(s) => s.clone(),
+        .None => pgclot_core.model.SerializationSummary.default_none(),
+    }
+    let summary = pgclot_core.model.PlanSummary {
+        execution_ms: if analyzed { t.root_total_ms } else { 0.0 },
+        planning_ms: raw.planning_time_ms ?? 0.0,
+        planning_memory_used_kb: raw.planning_memory_used_kb ?? 0.0,
+        planning_memory_allocated_kb: raw.planning_memory_allocated_kb ?? 0.0,
+        triggers_ms,
+        jit_ms,
+        serialization,
+        node_count: count.to_u32(),
+        max_depth: t.max_depth,
+        root_rows_actual: if analyzed { nodes[0].rows.actual_total } else { 0.0 },
+        root_rows_planned: nodes[0].rows.planned,
+        root_total_cost: nodes[0].cost.total,
+        buffers: summary_buffers,
+        io_timing_ms: root_io,
+        io_wall_ms: io_wall,
+        wal: nodes[0].wal,
+    }
+
+    let ids: Vec<u32> = []
+    for i in 0..count {
+        if !analyzed || nodes[i].rows.loops > 0u64 {
+            ids.push(i.to_u32())
+        }
+    }
+    if analyzed {
+        ids.sort_by { a, b => cmp_analyzed(nodes, a, b) }
+    } else {
+        ids.sort_by { a, b => cmp_estimate(nodes, a, b) }
+    }
+    let top: Vec<pgclot_core.model.Bottleneck> = []
+    let limit = if ids.len() < 10u64 { ids.len() } else { 10u64 }
+    for k in 0..limit {
+        let n = nodes[ids[k].to_u64()]
+        top.push(pgclot_core.model.Bottleneck {
+            node_id: n.id,
+            node_type: n.node_type.clone(),
+            target: bottleneck_target(n),
+            exclusive_ms: if analyzed { n.time.exclusive_ms } else { 0.0 },
+            time_pct: if analyzed { n.time.time_pct } else { 0.0 },
+            exclusive_buffers: if analyzed { exclusive_buffers_total(n) } else { 0u64 },
+        })
+    }
+
+    let fp = pgclot_core.fingerprint.compute_query_fingerprint(sql, raw)
+    let advices: Vec<pgclot_core.model.Advice> = []
+    let tags: Vec<str> = []
+    pgclot_core.model.AnalysisResult {
+        schema_version: "1.0",
+        kind: "plan",
+        input_format: raw.input_format.clone(),
+        is_analyzed: analyzed,
+        has_buffers: raw.has_buffers,
+        has_io_timing: raw.has_io_timing,
+        redacted: false,
+        truncated: false,
+        omitted_nodes: 0u32,
+        meta: pgclot_core.model.PlanMeta {
+            run_id: .None,
+            query_fingerprint: fp.fingerprint,
+            fp_source: fp.fp_source,
+            tags,
+            label: "",
+            pg_version: "",
+            query_identifier: raw.query_identifier.clone(),
+            settings: raw.settings.clone(),
+        },
+        summary,
+        top_bottlenecks: top,
+        advices,
+        nodes,
+        triggers: raw.triggers.clone(),
+        jit: raw.jit,
+    }
+}

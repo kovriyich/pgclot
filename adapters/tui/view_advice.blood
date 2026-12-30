@@ -1,0 +1,494 @@
+namespace pgclot.adapters.tui.view_advice
+
+// Screen 3: advices + Top-10 bottlenecks (SPEC §2.3). Uses `plan.top_bottlenecks` for default
+// ranking and `Vec.sort_by` with NaN-safe tie-breakers for re-sorting.
+
+@derive(Eq, Copy)
+pub enum AdviceSort {
+    Time,
+    Buffers,
+    Cost,
+}
+
+pub struct BottleneckRow {
+    pub node_id: u32,
+    pub node_type: str,
+    pub target: str,
+    pub exclusive_ms: f64,
+    pub time_pct: f64,
+    pub exclusive_buffers: u64,
+    pub skew: Option<f64>,
+    pub cost: f64,
+    pub planned: f64,
+}
+
+pub struct AdviceViewState {
+    pub is_loaded: bool,
+    pub is_analyzed: bool,
+    pub advices: Vec<pgclot_core.model.Advice>,
+    pub eligible: Vec<BottleneckRow>,
+    pub top_nodes: Vec<BottleneckRow>,
+    pub sort_by: AdviceSort,
+    pub selected_index: u64,
+    pub scroll_offset: u64,
+    pub viewport_rows: u64,
+    pub viewport_cols: u64,
+    pub hint: str,
+}
+
+pub const TOP_N: u64 = 10
+
+pub fn AdviceViewState.empty() -> AdviceViewState {
+    AdviceViewState {
+        is_loaded: false,
+        is_analyzed: false,
+        advices: [],
+        eligible: [],
+        top_nodes: [],
+        sort_by: AdviceSort.Time,
+        selected_index: 0u64,
+        scroll_offset: 0u64,
+        viewport_rows: 20u64,
+        viewport_cols: 80u64,
+        hint: "",
+    }
+}
+
+priv fn cmp_advice(a: pgclot_core.model.Advice, b: pgclot_core.model.Advice) -> Ordering {
+    let ra = a.severity.rank()
+    let rb = b.severity.rank()
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    if a.code < b.code { return .Less }
+    if a.code > b.code { return .Greater }
+    let na = match a.node_id {
+        .Some(x) => x,
+        .None => 4294967295u32,
+    }
+    let nb = match b.node_id {
+        .Some(x) => x,
+        .None => 4294967295u32,
+    }
+    if na < nb { .Less } else if na > nb { .Greater } else { .Equal }
+}
+
+/// NaN-safe descending float comparison (non-finite values sort after finite values).
+priv fn cmp_f64_desc(x: f64, y: f64) -> Ordering {
+    let fx = std.f64.is_finite(x)
+    let fy = std.f64.is_finite(y)
+    if fx && !fy { return .Less }
+    if !fx && fy { return .Greater }
+    if !fx && !fy { return .Equal }
+    if x > y { .Less } else if x < y { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64_desc(x: u64, y: u64) -> Ordering {
+    if x > y { .Less } else if x < y { .Greater } else { .Equal }
+}
+
+priv fn cmp_u32_asc(x: u32, y: u32) -> Ordering {
+    if x < y { .Less } else if x > y { .Greater } else { .Equal }
+}
+
+priv fn cmp_bottleneck(a: BottleneckRow, b: BottleneckRow, by: AdviceSort) -> Ordering {
+    match by {
+        .Time => {
+            let c1 = cmp_f64_desc(a.exclusive_ms, b.exclusive_ms)
+            if c1 != .Equal { return c1 }
+            let c2 = cmp_u64_desc(a.exclusive_buffers, b.exclusive_buffers)
+            if c2 != .Equal { return c2 }
+            cmp_u32_asc(a.node_id, b.node_id)
+        },
+        .Buffers => {
+            let c1 = cmp_u64_desc(a.exclusive_buffers, b.exclusive_buffers)
+            if c1 != .Equal { return c1 }
+            let c2 = cmp_f64_desc(a.exclusive_ms, b.exclusive_ms)
+            if c2 != .Equal { return c2 }
+            cmp_u32_asc(a.node_id, b.node_id)
+        },
+        .Cost => {
+            let c1 = cmp_f64_desc(a.cost, b.cost)
+            if c1 != .Equal { return c1 }
+            let c2 = cmp_f64_desc(a.planned, b.planned)
+            if c2 != .Equal { return c2 }
+            cmp_u32_asc(a.node_id, b.node_id)
+        },
+    }
+}
+
+priv fn sort_value(r: BottleneckRow, by: AdviceSort) -> f64 {
+    match by {
+        .Time => r.exclusive_ms,
+        .Buffers => r.exclusive_buffers.to_f64(),
+        .Cost => r.cost,
+    }
+}
+
+priv fn rebuild_top(mut s: AdviceViewState) {
+    let idxs: Vec<u64> = []
+    let i = 0u64
+    while i < s.eligible.len() {
+        idxs.push(i)
+        i += 1u64
+    }
+    let by = s.sort_by
+    idxs.sort_by { a, b => cmp_bottleneck(s.eligible[a], s.eligible[b], by) }
+    let top: Vec<BottleneckRow> = []
+    let lim = if idxs.len() < TOP_N { idxs.len() } else { TOP_N }
+    let k = 0u64
+    while k < lim {
+        top.push(s.eligible[idxs[k]].clone())
+        k += 1u64
+    }
+    s.top_nodes = top
+}
+
+pub fn AdviceViewState.from_plan(plan: pgclot_core.model.AnalysisResult) -> AdviceViewState {
+    let st = AdviceViewState.empty()
+    st.is_loaded = true
+    st.is_analyzed = plan.is_analyzed
+    st.sort_by = if plan.is_analyzed { AdviceSort.Time } else { AdviceSort.Cost }
+    let advs = plan.advices.clone()
+    advs.sort_by { a, b => cmp_advice(a, b) }
+    st.advices = advs
+
+    let by_id = std.BTreeMap.new<u32, u64>()
+    let idx = 0u64
+    while idx < plan.nodes.len() {
+        by_id.insert(plan.nodes[idx].id, idx)
+        let n = plan.nodes[idx]
+        if !plan.is_analyzed || n.rows.loops != 0u64 {
+            st.eligible.push(BottleneckRow {
+                node_id: n.id,
+                node_type: n.node_type.clone(),
+                target: pgclot_core.metrics.bottleneck_target(n),
+                exclusive_ms: n.time.exclusive_ms,
+                time_pct: n.time.time_pct,
+                exclusive_buffers: pgclot_core.metrics.exclusive_buffers_total(n),
+                skew: n.rows.skew_factor,
+                cost: n.cost.total,
+                planned: n.rows.planned,
+            })
+        }
+        idx += 1u64
+    }
+
+    if plan.top_bottlenecks.len() > 0u64 {
+        let top: Vec<BottleneckRow> = []
+        let lim = if plan.top_bottlenecks.len() < TOP_N { plan.top_bottlenecks.len() } else { TOP_N }
+        let k = 0u64
+        while k < lim {
+            let b = plan.top_bottlenecks[k]
+            let (skew, cost, planned): (Option<f64>, f64, f64) = match by_id.get_cloned(b.node_id) {
+                .Some(ni) => (plan.nodes[ni].rows.skew_factor, plan.nodes[ni].cost.total, plan.nodes[ni].rows.planned),
+                .None => (Option.None, 0.0, 0.0),
+            }
+            top.push(BottleneckRow {
+                node_id: b.node_id,
+                node_type: b.node_type.clone(),
+                target: b.target.clone(),
+                exclusive_ms: b.exclusive_ms,
+                time_pct: b.time_pct,
+                exclusive_buffers: b.exclusive_buffers,
+                skew,
+                cost,
+                planned,
+            })
+            k += 1u64
+        }
+        st.top_nodes = top
+    } else {
+        rebuild_top(mut st)
+    }
+    st
+}
+
+pub fn AdviceViewState.total_items(s: AdviceViewState) -> u64 {
+    s.advices.len() + s.top_nodes.len()
+}
+
+priv fn compute_scroll(s: AdviceViewState, cols: u64, rows: u64) -> u64 {
+    let h = if rows == 0u64 { 1u64 } else { rows }
+    let disp = display(s, cols)
+    if disp.len() <= h || s.selected_index == 0u64 {
+        return 0u64
+    }
+    let sel_start = 0u64
+    let sel_end = 0u64
+    let found = false
+    let i = 0u64
+    while i < disp.len() {
+        if disp[i].1 == s.selected_index {
+            if !found {
+                sel_start = i
+                found = true
+            }
+            sel_end = i
+        }
+        i += 1u64
+    }
+    let sc = s.scroll_offset
+    if found {
+        if sel_start < sc {
+            sc = sel_start
+        } else if sel_end >= sc + h {
+            if sel_end - sel_start + 1u64 <= h {
+                sc = sel_end + 1u64 - h
+            } else {
+                sc = sel_start
+            }
+        }
+    }
+    if sc + h > disp.len() {
+        sc = disp.len() - h
+    }
+    sc
+}
+
+pub fn AdviceViewState.set_viewport(mut s: AdviceViewState, cols: u64, rows: u64) {
+    s.viewport_cols = cols
+    s.viewport_rows = if rows == 0u64 { 1u64 } else { rows }
+    s.scroll_offset = compute_scroll(s, cols, rows)
+}
+
+pub fn AdviceViewState.cycle_sort(mut s: AdviceViewState) {
+    if !s.is_analyzed {
+        s.hint = "Estimate-only plan: sort stays on cost.total (no time/buffers data)."
+        return
+    }
+    s.sort_by = if s.sort_by == AdviceSort.Time { AdviceSort.Buffers } else { AdviceSort.Time }
+    rebuild_top(mut s)
+    let n = s.total_items()
+    if s.selected_index >= n {
+        s.selected_index = if n == 0u64 { 0u64 } else { n - 1u64 }
+    }
+    s.scroll_offset = compute_scroll(s, s.viewport_cols, s.viewport_rows)
+    s.hint = if s.sort_by == AdviceSort.Time { "Sorted by exclusive time." } else { "Sorted by exclusive buffers." }
+}
+
+pub fn AdviceViewState.move_down(mut s: AdviceViewState) {
+    let n = s.total_items()
+    if n > 0u64 && s.selected_index + 1u64 < n {
+        s.selected_index += 1u64
+        s.scroll_offset = compute_scroll(s, s.viewport_cols, s.viewport_rows)
+    }
+}
+
+pub fn AdviceViewState.move_up(mut s: AdviceViewState) {
+    if s.selected_index > 0u64 {
+        s.selected_index -= 1u64
+        s.scroll_offset = compute_scroll(s, s.viewport_cols, s.viewport_rows)
+    }
+}
+
+pub fn AdviceViewState.jump_top(mut s: AdviceViewState) {
+    s.selected_index = 0u64
+    s.scroll_offset = 0u64
+}
+
+pub fn AdviceViewState.jump_bottom(mut s: AdviceViewState) {
+    let n = s.total_items()
+    s.selected_index = if n == 0u64 { 0u64 } else { n - 1u64 }
+    s.scroll_offset = compute_scroll(s, s.viewport_cols, s.viewport_rows)
+}
+
+/// `Some(node)` when the selected row points at a node, `None` for plan-level advice or nothing.
+pub fn AdviceViewState.selected_jump_node_id(s: AdviceViewState) -> Option<u32> {
+    let na = s.advices.len()
+    if s.selected_index < na {
+        return s.advices[s.selected_index].node_id
+    }
+    let ti = s.selected_index - na
+    if ti < s.top_nodes.len() {
+        return Option.Some(s.top_nodes[ti].node_id)
+    }
+    Option.None
+}
+
+pub fn AdviceViewState.selected_is_plan_level(s: AdviceViewState) -> bool {
+    s.selected_index < s.advices.len() && s.advices[s.selected_index].node_id.is_none()
+}
+
+priv fn count_sev(s: AdviceViewState, sev: pgclot_core.model.Severity) -> u64 {
+    let n = 0u64
+    for a in s.advices {
+        if a.severity == sev { n += 1u64 }
+    }
+    n
+}
+
+priv fn skew_text(sk: Option<f64>) -> str {
+    match sk {
+        .Some(f) => pgclot.adapters.tui.text.fmt_skew(f),
+        .None => "-",
+    }
+}
+
+/// Display rows `(line, owner item index or u64::MAX)`. Wrapped detail lines carry their parent
+/// advice index so scrolling keeps the entire selected advice + detail visible.
+priv fn display(s: AdviceViewState, cols: u64) -> Vec<(pgclot.adapters.tui.text.Line, u64)> {
+    let none = std.u64.MAX
+    let out: Vec<(pgclot.adapters.tui.text.Line, u64)> = []
+    let c = count_sev(s, pgclot_core.model.Severity.Critical)
+    let w = count_sev(s, pgclot_core.model.Severity.Warn)
+    let i = count_sev(s, pgclot_core.model.Severity.Info)
+    let head = pgclot.adapters.tui.text.Line.new()
+    head.add_bold("Advices (${s.advices.len()}: ", pgclot.adapters.tui.text.C_DEF)
+    head.add_bold("${c} critical", if c > 0u64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_GRAY })
+    head.add(", ", pgclot.adapters.tui.text.C_FAINT)
+    head.add_bold("${w} warn", if w > 0u64 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_GRAY })
+    head.add(", ", pgclot.adapters.tui.text.C_FAINT)
+    head.add("${i} info", if i > 0u64 { pgclot.adapters.tui.text.C_BLUE } else { pgclot.adapters.tui.text.C_GRAY })
+    head.add(")", pgclot.adapters.tui.text.C_DEF)
+    out.push((head, none))
+    if s.advices.len() == 0u64 {
+        out.push((pgclot.adapters.tui.text.Line.plain("No heuristic advices triggered for this plan."), none))
+    }
+    let k = 0u64
+    while k < s.advices.len() {
+        let a = s.advices[k]
+        let l = pgclot.adapters.tui.text.Line.new()
+        if k == s.selected_index {
+            l.add_bold("▎", pgclot.adapters.tui.text.C_BLOOD)
+        } else {
+            l.add(" ", pgclot.adapters.tui.text.C_DEF)
+        }
+        let (tag, fg) = match a.severity {
+            .Critical => ("[CRIT] ", pgclot.adapters.tui.text.C_RED),
+            .Warn => ("[WARN] ", pgclot.adapters.tui.text.C_YELLOW),
+            .Info => ("[INFO] ", pgclot.adapters.tui.text.C_BLUE),
+        }
+        l.add_bold(tag, fg)
+        let where_ = match a.node_id {
+            .Some(nid) => "node #${nid}",
+            .None => "plan",
+        }
+        l.add("${a.code} (${where_}): ${pgclot.adapters.tui.text.sanitize(a.title)}", pgclot.adapters.tui.text.C_DEF)
+        let fl = l.fit(cols)
+        if k == s.selected_index { fl.set_selected() }
+        out.push((fl, k))
+        if k == s.selected_index && a.detail.len() > 0u64 {
+            let wrap_w = if cols > 6u64 { cols - 6u64 } else { 1u64 }
+            let dlines = pgclot.adapters.tui.text.wrap_text(a.detail, wrap_w)
+            for dl in dlines {
+                let d = pgclot.adapters.tui.text.Line.new()
+                d.add("    │ ", pgclot.adapters.tui.text.C_FAINT)
+                d.add(dl, pgclot.adapters.tui.text.C_GRAY)
+                out.push((d.fit(cols), k))
+            }
+        }
+        k += 1u64
+    }
+    out.push((pgclot.adapters.tui.text.Line.new(), none))
+    let th = pgclot.adapters.tui.text.Line.new()
+    let by = match s.sort_by {
+        .Time => "exclusive time",
+        .Buffers => "exclusive buffers",
+        .Cost => "cost",
+    }
+    th.add_bold("Top-${TOP_N} Bottlenecks", pgclot.adapters.tui.text.C_BLOOD)
+    th.add("  (by ${by})", pgclot.adapters.tui.text.C_GRAY)
+    out.push((th, none))
+    let wide = cols >= 100u64
+    let op_w = if wide { 22u64 } else { 16u64 }
+    let tgt_w = if wide { 20u64 } else { 14u64 }
+    let hdr = pgclot.adapters.tui.text.Line.new()
+    let prefix_h = "  #  Node   ${pgclot.adapters.tui.text.pad_end("Operator", op_w)}  ${pgclot.adapters.tui.text.pad_end("Target", tgt_w)}"
+    hdr.add(prefix_h, pgclot.adapters.tui.text.C_GRAY)
+    if s.is_analyzed {
+        if wide { hdr.add("  Share", pgclot.adapters.tui.text.C_GRAY) }
+        hdr.add("  ${pgclot.adapters.tui.text.pad_start("Excl ms", 10u64)}  ${pgclot.adapters.tui.text.pad_start("%", 6u64)}  ${pgclot.adapters.tui.text.pad_start("Excl Buf", 10u64)}  ${pgclot.adapters.tui.text.pad_start("Skew", 7u64)}", pgclot.adapters.tui.text.C_GRAY)
+    } else {
+        hdr.add("  ${pgclot.adapters.tui.text.pad_start("Cost", 10u64)}  ${pgclot.adapters.tui.text.pad_start("Skew", 7u64)}", pgclot.adapters.tui.text.C_GRAY)
+    }
+    out.push((hdr.fit(cols), none))
+    out.push((pgclot.adapters.tui.text.hairline(cols), none))
+    let na = s.advices.len()
+    let r = 0u64
+    let max_val = 0.0
+    for b in s.top_nodes {
+        let v = sort_value(b, s.sort_by)
+        if std.f64.is_finite(v) && v > max_val { max_val = v }
+    }
+    while r < s.top_nodes.len() {
+        let b = s.top_nodes[r]
+        let l = pgclot.adapters.tui.text.Line.new()
+        if na + r == s.selected_index {
+            l.add_bold("▎", pgclot.adapters.tui.text.C_BLOOD)
+        } else {
+            l.add(" ", pgclot.adapters.tui.text.C_DEF)
+        }
+        l.add("${pgclot.adapters.tui.text.pad_start("${r + 1u64}", 2u64)}  ", pgclot.adapters.tui.text.C_GRAY)
+        l.add("${pgclot.adapters.tui.text.pad_end("#${b.node_id}", 6u64)} ", pgclot.adapters.tui.text.C_DEF)
+        l.add_bold("${pgclot.adapters.tui.text.pad_end(pgclot.adapters.tui.text.sanitize(b.node_type), op_w)}  ", pgclot.adapters.tui.text.C_DEF)
+        let tgt = if b.target.len() > 0u64 { pgclot.adapters.tui.text.sanitize(b.target) } else { "-" }
+        l.add("${pgclot.adapters.tui.text.pad_end(tgt, tgt_w)}", pgclot.adapters.tui.text.C_CYAN)
+        if s.is_analyzed {
+            if wide {
+                let sv = sort_value(b, s.sort_by)
+                let frac = if max_val > 0.0 && std.f64.is_finite(sv) && sv > 0.0 { sv / max_val } else { 0.0 }
+                let wbar = (frac * 5.0 + 0.5).to_u64()
+                let wb = if wbar > 5u64 { 5u64 } else { wbar }
+                let bfg = if frac >= 0.6 { pgclot.adapters.tui.text.C_RED } else if frac >= 0.3 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_GREEN }
+                l.add("  ", pgclot.adapters.tui.text.C_DEF)
+                l.add(pgclot.adapters.tui.text.repeat("█", wb), bfg)
+                l.add(pgclot.adapters.tui.text.repeat("·", 5u64 - wb), pgclot.adapters.tui.text.C_FAINT)
+            }
+            let ms = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_fixed(b.exclusive_ms, 2u8), 10u64)
+            let pc = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_pct(b.time_pct), 6u64)
+            let bf = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_u64(b.exclusive_buffers), 10u64)
+            let sk = pgclot.adapters.tui.text.pad_start(skew_text(b.skew), 7u64)
+            let sk_fg = match b.skew {
+                .Some(f) => pgclot.adapters.tui.text.skew_color(f),
+                .None => pgclot.adapters.tui.text.C_FAINT,
+            }
+            l.add("  ${ms}  ${pc}  ${bf}  ", pgclot.adapters.tui.text.C_DEF)
+            l.add(sk, sk_fg)
+        } else {
+            let cs = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_fixed(b.cost, 2u8), 10u64)
+            let sk = pgclot.adapters.tui.text.pad_start(skew_text(b.skew), 7u64)
+            l.add("  ${cs}  ${sk}", pgclot.adapters.tui.text.C_BLUE)
+        }
+        let fl = l.fit(cols)
+        if na + r == s.selected_index { fl.set_selected() }
+        out.push((fl, na + r))
+        r += 1u64
+    }
+    if s.top_nodes.len() == 0u64 {
+        out.push((pgclot.adapters.tui.text.Line.plain("  (no executed nodes)"), none))
+    }
+    out.push((pgclot.adapters.tui.text.Line.new(), none))
+    let hint = pgclot.adapters.tui.text.Line.new()
+    if s.is_analyzed {
+        hint.add_dim("Enter: jump to node in Tree (1) │ m: sort by time/buffers │ c: copy │ w: web")
+    } else {
+        hint.add_dim("Enter: jump to node in Tree (1) │ Estimate-only (ranked by cost) │ c: copy │ w: web")
+    }
+    out.push((hint, none))
+    out
+}
+
+/// Whole body of the screen (exactly `rows` lines, pure read-borrow).
+pub fn AdviceViewState.lines(s: AdviceViewState, cols: u64, rows: u64) -> Vec<pgclot.adapters.tui.text.Line> {
+    if rows == 0u64 {
+        let empty: Vec<pgclot.adapters.tui.text.Line> = []
+        return empty
+    }
+    if !s.is_loaded {
+        return pgclot.adapters.tui.view_tree.centered_hint(pgclot.adapters.tui.view_tree.NO_PLAN_HINT, cols, rows)
+    }
+    let disp = display(s, cols)
+    let sc = compute_scroll(s, cols, rows)
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    let r = 0u64
+    while r < rows {
+        let di = sc + r
+        if di < disp.len() {
+            out.push(disp[di].0.clone_line())
+        } else {
+            out.push(pgclot.adapters.tui.text.Line.new())
+        }
+        r += 1u64
+    }
+    out
+}

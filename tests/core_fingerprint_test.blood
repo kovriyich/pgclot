@@ -1,0 +1,120 @@
+namespace pgclot_core_fingerprint_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn a_run(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n {
+        v.push('a')
+    }
+    v
+}
+
+priv fn hex_of(s: str) -> str {
+    pgclot_core.fingerprint.sha256_hex(std.bytes.of_str(s))
+}
+
+priv fn parse(s: str) -> pgclot_core.model.RawPlanRoot fails { pgclot_core.model.CoreError } {
+    pgclot_core.parse_json.parse_explain_json(s, pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 })?
+}
+
+test "sha256 matches NIST FIPS 180-4 vectors" {
+    assert hex_of("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hex_of("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert hex_of("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    assert hex_of("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+        == "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+}
+
+test "sha256 block boundaries 55 56 64 128" {
+    assert pgclot_core.fingerprint.sha256_hex(a_run(55u64).view_of())
+        == "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+    assert pgclot_core.fingerprint.sha256_hex(a_run(56u64).view_of())
+        == "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"
+    assert pgclot_core.fingerprint.sha256_hex(a_run(64u64).view_of())
+        == "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+    assert pgclot_core.fingerprint.sha256_hex(a_run(128u64).view_of())
+        == "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"
+}
+
+test "sha256_hex16 and raw digest agree with sha256_hex" {
+    let abc = std.bytes.of_str("abc")
+    assert pgclot_core.fingerprint.sha256_hex16(abc.view_of()) == "ba7816bf8f01cfea"
+    let digest = pgclot_core.fingerprint.sha256(abc.view_of())
+    assert digest[0] == 0xbau8
+    assert digest[31] == 0xadu8
+}
+
+test "sql fingerprint is literal and layout insensitive" {
+    let a = pgclot_core.fingerprint.compute_query_fingerprint(.Some("SELECT * FROM Orders WHERE id IN (1,2) -- c"), parse("[{\"Plan\":{\"Node Type\":\"Result\"}}]")?)
+    let b = pgclot_core.fingerprint.compute_query_fingerprint(.Some("select *\n from orders where id in (10, 20, 30, 40)"), parse("[{\"Plan\":{\"Node Type\":\"Result\"}}]")?)
+    assert a.fp_source == .Sql
+    assert b.fp_source == .Sql
+    assert a.fingerprint == b.fingerprint
+    assert a.fingerprint.len() == 16u64
+    let p = parse("[{\"Plan\":{\"Node Type\":\"Result\"}}]")?
+    let s1 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("select * from t where status = 'paid'"), p)
+    let s2 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("select * from t where status = 'x'"), p)
+    assert s1.fingerprint == s2.fingerprint
+    let other = pgclot_core.fingerprint.compute_query_fingerprint(.Some("select * from users where status = 'x'"), p)
+    assert other.fingerprint != s1.fingerprint
+    let n1 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("SELECT * FROM t WHERE x = 42 AND y = 100"), p)
+    let n2 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("SELECT * FROM t WHERE x = 0x7FFF AND y = 1_234"), p)
+    assert n1.fingerprint == n2.fingerprint
+}
+
+test "blank and comment only sql fall back to relations" {
+    let p = parse("[{\"Plan\":{\"Node Type\":\"Result\"}}]")?
+    let a = pgclot_core.fingerprint.compute_query_fingerprint(.Some("   "), p)
+    let b = pgclot_core.fingerprint.compute_query_fingerprint(.Some("-- only comment"), p)
+    assert a.fp_source == .Relations
+    assert b.fp_source == .Relations
+    assert a.fingerprint == "c8c46fafe278c96a"
+    assert b.fingerprint == "c8c46fafe278c96a"
+}
+
+test "relations fingerprint is topology invariant on diff pairs" {
+    provide { std.sys.Host } {
+        let names: Vec<str> = [
+            "11_diff_pairs/01_seq_to_idx_a.json",
+            "11_diff_pairs/01_seq_to_idx_b.json",
+            "11_diff_pairs/02_added_sort_memoize_a.json",
+            "11_diff_pairs/02_added_sort_memoize_b.json",
+            "11_diff_pairs/03_join_reordered_a.json",
+            "11_diff_pairs/03_join_reordered_b.json",
+        ]
+        let want: Vec<str> = [
+            "946a90069b34a80b", "946a90069b34a80b",
+            "946a90069b34a80b", "946a90069b34a80b",
+            "f5ccf1f094a6523f", "f5ccf1f094a6523f",
+        ]
+        for i in 0..names.len() {
+            let raw = parse(read_fixture(names[i])?)?
+            let r = pgclot_core.fingerprint.compute_query_fingerprint(.None, raw)
+            assert r.fp_source == .Relations
+            assert r.fingerprint == want[i]
+            let analysis = pgclot_core.metrics.compute_metrics(raw)
+            let r2 = pgclot_core.fingerprint.compute_query_fingerprint_for_plan(.None, analysis)
+            assert r2.fingerprint == r.fingerprint
+            assert r2.fp_source == r.fp_source
+            assert analysis.meta.query_fingerprint == r.fingerprint
+            assert analysis.meta.fp_source == .Relations
+        }
+    }
+}
+
+test "cte only and relationless plans have stable fingerprints" {
+    let r = parse("[{\"Plan\":{\"Node Type\":\"Result\"}}]")?
+    let a = pgclot_core.fingerprint.compute_query_fingerprint(.None, r)
+    assert a.fingerprint == "c8c46fafe278c96a"
+    assert a.fingerprint.len() == 16u64
+    let c = parse("[{\"Plan\":{\"Node Type\":\"CTE Scan\",\"CTE Name\":\"c\",\"Alias\":\"c\"}}]")?
+    let b = pgclot_core.fingerprint.compute_query_fingerprint(.None, c)
+    assert b.fingerprint == "19259ee124793dbf"
+    assert b.fp_source == .Relations
+    let b2 = pgclot_core.fingerprint.compute_query_fingerprint_for_plan(.None, pgclot_core.metrics.compute_metrics(c))
+    assert b2.fingerprint == b.fingerprint
+}

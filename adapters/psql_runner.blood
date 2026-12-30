@@ -1,0 +1,1171 @@
+namespace pgclot.adapters.psql_runner
+
+// Safe runner for the system `psql` (no shell, no FFI, no pkg/pg): pre-validates SQL,
+// wraps it in a rolled-back transaction, keeps passwords out of argv, streams output with hard
+// caps and cancels via SIGINT (PQcancel) + grace period + SIGKILL of the process group.
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000
+pub const MAX_TIMEOUT_MS: u64 = 3_600_000
+pub const DEFAULT_LOCK_TIMEOUT_MS: u64 = 5_000
+pub const MAX_LOCK_TIMEOUT_MS: u64 = 300_000
+pub const DEFAULT_CONNECT_TIMEOUT_SEC: u64 = 10
+pub const MAX_CONNECT_TIMEOUT_SEC: u64 = 300
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+pub const HARD_MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024
+pub const DEFAULT_MAX_STDERR_BYTES: u64 = 512 * 1024
+pub const DEFAULT_GRACE_PERIOD_MS: u64 = 3_000
+pub const MAX_GRACE_PERIOD_MS: u64 = 60_000
+
+pub const ALLOW_DML_WARNING: str =
+    "WARNING: --allow-dml runs EXPLAIN ANALYZE on DML inside BEGIN..ROLLBACK; it holds exclusive row/table locks until completion, generates WAL and dead-tuple bloat, and does NOT roll back non-transactional side effects (nextval/setval, dblink/postgres_fdw, pg_advisory_lock)."
+
+@derive(Copy, Eq)
+pub enum SerializeMode {
+    Text,
+    Binary,
+}
+
+pub struct PsqlRunOptions {
+    pub dsn: Option<str>,
+    pub sql: str,
+    pub verbose: bool,
+    pub analyze: bool,
+    pub allow_dml: bool,
+    pub settings: bool,
+    pub wal: bool,
+    pub memory: bool,
+    pub serialize: Option<SerializeMode>,
+    pub timeout_ms: u64,
+    pub lock_timeout_ms: u64,
+    pub connect_timeout_sec: u64,
+    pub max_output_bytes: u64,
+    pub grace_period_ms: u64,
+    pub psql_bin: str,
+}
+
+pub struct PsqlRunOutput {
+    pub stdout: str,
+    pub pg_version: Option<str>,
+}
+
+pub enum PsqlError {
+    InvalidArgs { message: str },
+    SqlValidation { position: u64, message: str },
+    NotFound { bin: str, message: str },
+    OutputTooLarge { limit_bytes: u64 },
+    Cancelled,
+    ExecFailed { exit_code: Option<i32>, signal: Option<i32>, stderr: str },
+    Io { message: str },
+}
+
+pub struct DsnParts {
+    pub dsn: str,
+    pub password: Option<str>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small byte helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 || c == 11u8
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+// ASCII case-insensitive match of `lit` (given in lowercase) at byte offset `pos`.
+priv fn ci_at(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos + m > s.len() {
+        return false
+    }
+    let k = 0u64
+    while k < m {
+        if lower(s.byte(pos + k)) != lit.byte(k) {
+            return false
+        }
+        k += 1
+    }
+    true
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    a.len() == b.len() && ci_at(a, 0, b)
+}
+
+priv fn slice_of(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    b.push_str_range(s, from, to - from)
+    b.into_str_lossy()
+}
+
+priv fn hex_val(c: u8) -> i32 {
+    if c >= '0' && c <= '9' {
+        (c - '0').to_i32()
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a').to_i32() + 10
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+priv fn pct_decode(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = s.byte(i)
+        let h = if c == '%' && i + 2 < to { hex_val(s.byte(i + 1)) } else { -1 }
+        let l = if c == '%' && i + 2 < to { hex_val(s.byte(i + 2)) } else { -1 }
+        if h >= 0 && l >= 0 {
+            b.push_byte((h * 16 + l).to_u8())
+            i += 3
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    b.into_str_lossy()
+}
+
+// Length of a postgres:// or postgresql:// scheme prefix (incl. "://") at `pos`, else 0.
+priv fn uri_scheme_len_at(s: str, pos: u64) -> u64 {
+    if ci_at(s, pos, "postgresql://") {
+        13
+    } else if ci_at(s, pos, "postgres://") {
+        11
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public helpers: SerializeMode, options, errors
+// ---------------------------------------------------------------------------------------------
+
+pub fn SerializeMode.parse(raw: str) -> Option<SerializeMode> {
+    if eq_ci(raw, "text") {
+        .Some(.Text)
+    } else if eq_ci(raw, "binary") {
+        .Some(.Binary)
+    } else {
+        .None
+    }
+}
+
+pub fn SerializeMode.as_explain_sql(m: SerializeMode) -> str {
+    match m {
+        .Text => "SERIALIZE TEXT",
+        .Binary => "SERIALIZE BINARY",
+    }
+}
+
+pub fn PsqlRunOptions.default(sql: str) -> PsqlRunOptions {
+    PsqlRunOptions {
+        dsn: .None,
+        sql: sql.clone(),
+        verbose: true,
+        analyze: true,
+        allow_dml: false,
+        settings: false,
+        wal: false,
+        memory: false,
+        serialize: .None,
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        lock_timeout_ms: DEFAULT_LOCK_TIMEOUT_MS,
+        connect_timeout_sec: DEFAULT_CONNECT_TIMEOUT_SEC,
+        max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        grace_period_ms: DEFAULT_GRACE_PERIOD_MS,
+        psql_bin: "psql",
+    }
+}
+
+pub fn error_text(err: PsqlError) -> str {
+    match err {
+        .InvalidArgs { message } => "Error: ${message}",
+        .SqlValidation { position, message } => "Error: invalid SQL at byte ${position}: ${message}",
+        .NotFound { bin, message } => "Error: ${message} (${bin})",
+        .OutputTooLarge { limit_bytes } => "Error: psql output exceeded the ${limit_bytes}-byte limit; raise --max-input-mb (max 64) or reduce the plan size",
+        .Cancelled => "Error: cancelled; the psql session was terminated and its transaction rolled back",
+        .ExecFailed { exit_code, signal, stderr } => {
+            let out: str = "Error: psql failed"
+            if exit_code is .Some(c) {
+                out.push(" (exit code ${c})")
+            }
+            if signal is .Some(s) {
+                out.push(" (signal ${s})")
+            }
+            let trimmed = stderr.trim()
+            if !trimmed.is_empty() {
+                out.push(":\n")
+                out.push(trimmed)
+            }
+            out
+        },
+        .Io { message } => "Error: ${message}",
+    }
+}
+
+pub fn error_exit_code(err: PsqlError) -> i32 {
+    let _ = err
+    2
+}
+
+// ---------------------------------------------------------------------------------------------
+// Password scrubber
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_authority_delim(c: u8) -> bool {
+    c == '/' || c == '?' || is_ws(c) || c == '\'' || c == '"' || c == ')' || c == ','
+        || c == ';'
+}
+
+priv fn is_query_value_delim(c: u8) -> bool {
+    c == '&' || is_ws(c) || c == '\'' || c == '"' || c == ')' || c == ',' || c == ';'
+}
+
+// When `s[key_start..]` begins with a (possibly percent-encoded) `password=` or `sslpassword=`
+// URI query key, returns the byte index of `=`. Bounded to 33 key bytes (11 * 3 for `sslpassword`).
+priv fn query_secret_eq_pos(s: str, key_start: u64) -> Option<u64> {
+    let n = s.len()
+    let limit = if key_start + 34u64 < n { key_start + 34u64 } else { n }
+    let eq = key_start
+    while eq < limit {
+        let ch = s.byte(eq)
+        if ch == '=' {
+            let decoded = pct_decode(s, key_start, eq)
+            if eq_ci(decoded, "password") || eq_ci(decoded, "sslpassword") {
+                return .Some(eq)
+            }
+            return .None
+        }
+        if ch == '?' || is_query_value_delim(ch) {
+            return .None
+        }
+        eq += 1
+    }
+    .None
+}
+
+priv const PG_VERSION_PREFIX: str = "__PGCLOT_PG_VERSION__ "
+
+priv fn is_kv_value_delim(c: u8) -> bool {
+    is_ws(c)
+}
+
+// Length of a `password` / `sslpassword` key at `pos` (0 when absent).
+priv fn secret_key_len(s: str, pos: u64) -> u64 {
+    if ci_at(s, pos, "sslpassword") {
+        11
+    } else if ci_at(s, pos, "password") {
+        8
+    } else {
+        0
+    }
+}
+
+pub fn scrub_passwords(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = text.byte(i)
+        let sl = uri_scheme_len_at(text, i)
+        if sl > 0 {
+            out.push_str_range(text, i, sl)
+            let a = i + sl
+            let e = a
+            while e < n && !is_authority_delim(text.byte(e)) {
+                e += 1
+            }
+            let at = n + 1
+            let k = a
+            while k < e {
+                if text.byte(k) == '@' {
+                    at = k
+                }
+                k += 1
+            }
+            if at < e {
+                let colon = n + 1
+                let q = a
+                while q < at && colon > n {
+                    if text.byte(q) == ':' {
+                        colon = q
+                    }
+                    q += 1
+                }
+                if colon < at {
+                    out.push_str_range(text, a, colon + 1 - a)
+                    out.push_str("***")
+                } else {
+                    out.push_str_range(text, a, at - a)
+                }
+                out.push_str_range(text, at, e - at)
+            } else {
+                out.push_str_range(text, a, e - a)
+            }
+            i = e
+        } else if c == '?' || c == '&' {
+            if query_secret_eq_pos(text, i + 1) is .Some(eq) {
+                out.push_byte(c)
+                out.push_str_range(text, i + 1, eq - i)
+                let j = eq + 1
+                while j < n && !is_query_value_delim(text.byte(j)) {
+                    j += 1
+                }
+                out.push_str("***")
+                i = j
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+        } else if (i == 0 || !is_ident_byte(text.byte(i - 1))) && secret_key_len(text, i) > 0 {
+            let kl = secret_key_len(text, i)
+            let j = i + kl
+            while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') {
+                j += 1
+            }
+            if j < n && text.byte(j) == '=' {
+                j += 1
+                while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') {
+                    j += 1
+                }
+                out.push_str_range(text, i, j - i)
+                if j < n && (text.byte(j) == '\'' || text.byte(j) == '"') {
+                    let quote = text.byte(j)
+                    j += 1
+                    let closed = false
+                    while j < n && !closed {
+                        let d = text.byte(j)
+                        if d == '\\' && j + 1 < n {
+                            j += 2
+                        } else if d == quote {
+                            closed = true
+                            j += 1
+                        } else {
+                            j += 1
+                        }
+                    }
+                } else {
+                    while j < n && !is_kv_value_delim(text.byte(j)) {
+                        if text.byte(j) == '\\' && j + 1 < n {
+                            j += 2
+                        } else {
+                            j += 1
+                        }
+                    }
+                }
+                out.push_str("***")
+                i = j
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------------------------
+// DSN password extraction (keeps the secret out of argv / `ps aux`)
+// ---------------------------------------------------------------------------------------------
+
+priv fn sslpassword_error() -> PsqlError {
+    PsqlError.InvalidArgs {
+        message: "sslpassword in DSN is rejected to avoid exposing TLS key passphrases in process arguments (ps aux); configure sslpassword in pg_service.conf via PGSERVICE or use an unencrypted/agent-backed key",
+    }
+}
+
+priv fn skip_leading_ws(s: str) -> u64 {
+    let i = 0u64
+    let n = s.len()
+    while i < n && is_ws(s.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn strip_uri(dsn: str, scheme_len: u64) -> DsnParts fails { PsqlError } {
+    let n = dsn.len()
+    let auth_start = scheme_len
+    let auth_end = auth_start
+    // PostgreSQL libpq does not treat `#` as a URI fragment delimiter.
+    while auth_end < n && dsn.byte(auth_end) != '/' && dsn.byte(auth_end) != '?' {
+        auth_end += 1
+    }
+    let at = n + 1
+    let k = auth_start
+    while k < auth_end {
+        if dsn.byte(k) == '@' {
+            at = k
+        }
+        k += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_str_range(dsn, 0, auth_start)
+    let password: Option<str> = .None
+    if at < auth_end {
+        let colon = n + 1
+        let q = auth_start
+        while q < at && colon > n {
+            if dsn.byte(q) == ':' {
+                colon = q
+            }
+            q += 1
+        }
+        let user_end = if colon < at { colon } else { at }
+        if colon < at {
+            let pw = pct_decode(dsn, colon + 1, at)
+            if !pw.is_empty() {
+                password = .Some(pw)
+            }
+        }
+        if user_end > auth_start {
+            out.push_str_range(dsn, auth_start, user_end - auth_start)
+            out.push_str_range(dsn, at, auth_end - at)
+        } else {
+            out.push_str_range(dsn, at + 1, auth_end - at - 1)
+        }
+    } else {
+        out.push_str_range(dsn, auth_start, auth_end - auth_start)
+    }
+    // path and query (`#` is literal in libpq, never a fragment delimiter)
+    let p = auth_end
+    while p < n && dsn.byte(p) != '?' {
+        p += 1
+    }
+    out.push_str_range(dsn, auth_end, p - auth_end)
+    if p < n && dsn.byte(p) == '?' {
+        let q_end = n
+        let kept: Vec<str> = []
+        let s = p + 1
+        while s <= q_end {
+            let e = s
+            while e < q_end && dsn.byte(e) != '&' {
+                e += 1
+            }
+            if e > s {
+                let eq = s
+                while eq < e && dsn.byte(eq) != '=' {
+                    eq += 1
+                }
+                let key = pct_decode(dsn, s, eq)
+                if eq_ci(key, "sslpassword") {
+                    fail sslpassword_error()
+                }
+                if eq_ci(key, "password") {
+                    if eq < e {
+                        let pw = pct_decode(dsn, eq + 1, e)
+                        if !pw.is_empty() {
+                            password = .Some(pw)
+                        }
+                    }
+                } else {
+                    kept.push(slice_of(dsn, s, e))
+                }
+            }
+            s = e + 1
+        }
+        if kept.len() > 0 {
+            out.push_byte('?')
+            out.push_str(std.text.join(kept, "&"))
+        }
+    }
+    DsnParts { dsn: out.into_str_lossy(), password: password }
+}
+
+priv fn unescape_range(s: str, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < to {
+            b.push_byte(s.byte(i + 1))
+            i += 2
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    b.into_str_lossy()
+}
+
+priv fn strip_kv(dsn: str) -> DsnParts fails { PsqlError } {
+    let n = dsn.len()
+    let kept: Vec<str> = []
+    let password: Option<str> = .None
+    let i = 0u64
+    while i < n {
+        while i < n && is_ws(dsn.byte(i)) {
+            i += 1
+        }
+        if i < n {
+            let key_start = i
+            while i < n && dsn.byte(i) != '=' && !is_ws(dsn.byte(i)) {
+                i += 1
+            }
+            let key_end = i
+            let j = i
+            while j < n && is_ws(dsn.byte(j)) {
+                j += 1
+            }
+            if j >= n || dsn.byte(j) != '=' {
+                kept.push(slice_of(dsn, key_start, key_end))
+                i = if key_end > key_start { key_end } else { key_end + 1 }
+            } else {
+                j += 1
+                while j < n && is_ws(dsn.byte(j)) {
+                    j += 1
+                }
+                let value_start = j
+                let value = ""
+                if j < n && dsn.byte(j) == '\'' {
+                    let quote = dsn.byte(j)
+                    j += 1
+                    let inner_start = j
+                    let inner_end = j
+                    let closed = false
+                    while j < n && !closed {
+                        let d = dsn.byte(j)
+                        if d == '\\' && j + 1 < n {
+                            j += 2
+                        } else if d == quote {
+                            closed = true
+                            inner_end = j
+                            j += 1
+                        } else {
+                            j += 1
+                        }
+                    }
+                    if !closed {
+                        inner_end = n
+                    }
+                    value = unescape_range(dsn, inner_start, inner_end)
+                } else {
+                    while j < n && !is_ws(dsn.byte(j)) {
+                        if dsn.byte(j) == '\\' && j + 1 < n {
+                            j += 2
+                        } else {
+                            j += 1
+                        }
+                    }
+                    value = unescape_range(dsn, value_start, j)
+                }
+                let key = slice_of(dsn, key_start, key_end)
+                if eq_ci(key, "sslpassword") {
+                    fail sslpassword_error()
+                }
+                if eq_ci(key, "password") {
+                    if !value.is_empty() {
+                        password = .Some(value)
+                    }
+                } else {
+                    kept.push(slice_of(dsn, key_start, j))
+                }
+                i = j
+            }
+        }
+    }
+    DsnParts { dsn: std.text.join(kept, " "), password: password }
+}
+
+// Splits a DSN into a password-free DSN (safe for argv) and the extracted password.
+pub fn strip_dsn_password(dsn: str) -> DsnParts fails { PsqlError } {
+    let start = skip_leading_ws(dsn)
+    let trimmed = if start > 0u64 { dsn[start..dsn.len()].clone() } else { dsn.clone() }
+    let sl = uri_scheme_len_at(trimmed, 0)
+    if sl > 0 {
+        strip_uri(trimmed, sl)?
+    } else if trimmed.contains("=") {
+        strip_kv(trimmed)?
+    } else {
+        DsnParts { dsn: trimmed, password: .None }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------------------------
+
+priv fn invalid(message: str) -> PsqlError {
+    PsqlError.InvalidArgs { message: message.clone() }
+}
+
+priv fn validate_options(opts: PsqlRunOptions) fails { PsqlError } {
+    if !opts.analyze && opts.wal {
+        fail invalid("--wal requires ANALYZE and cannot be combined with --no-analyze")
+    }
+    if !opts.analyze && opts.serialize is .Some(_) {
+        fail invalid("--serialize requires ANALYZE and cannot be combined with --no-analyze")
+    }
+    if opts.timeout_ms < 1 || opts.timeout_ms > MAX_TIMEOUT_MS {
+        fail invalid("--timeout must be in 1..=${MAX_TIMEOUT_MS} ms")
+    }
+    if opts.lock_timeout_ms < 1 || opts.lock_timeout_ms > MAX_LOCK_TIMEOUT_MS {
+        fail invalid("--lock-timeout must be in 1..=${MAX_LOCK_TIMEOUT_MS} ms")
+    }
+    if opts.connect_timeout_sec < 1 || opts.connect_timeout_sec > MAX_CONNECT_TIMEOUT_SEC {
+        fail invalid("--connect-timeout must be in 1..=${MAX_CONNECT_TIMEOUT_SEC} s")
+    }
+    if opts.max_output_bytes < 1 || opts.max_output_bytes > HARD_MAX_OUTPUT_BYTES {
+        fail invalid("max output size must be in 1..=${HARD_MAX_OUTPUT_BYTES} bytes")
+    }
+    if opts.grace_period_ms < 1 || opts.grace_period_ms > MAX_GRACE_PERIOD_MS {
+        fail invalid("grace period must be in 1..=${MAX_GRACE_PERIOD_MS} ms")
+    }
+    if opts.psql_bin.is_empty() {
+        fail invalid("psql binary name must not be empty")
+    }
+}
+
+priv fn is_psql_builtin_var(name: str) -> bool {
+    let vars: [str] = [
+        "ON_ERROR_STOP", "USER", "HOST", "PORT", "DBNAME", "PROMPT1", "PROMPT2", "PROMPT3",
+        "VERSION", "VERSION_NAME", "VERSION_NUM", "SERVER_VERSION_NAME", "SERVER_VERSION_NUM",
+        "ENCODING", "AUTOCOMMIT", "VERBOSITY", "ECHO", "SHOW_CONTEXT", "FETCH_COUNT",
+        "HISTCONTROL", "HISTFILE", "HISTSIZE", "IGNOREEOF", "LASTOID", "QUIET", "SINGLELINE",
+        "SINGLESTEP", "COMP_KEYWORD_CASE", "ERROR", "SQLSTATE", "ROW_COUNT",
+        "LAST_ERROR_MESSAGE", "LAST_ERROR_SQLSTATE", "SHELL_ERROR", "SHELL_EXIT_CODE",
+        "ECHO_HIDDEN", "ON_ERROR_ROLLBACK", "HIDE_TABLEAM", "SHOW_ALL_RESULTS", "HIDE_TOAST_COMPRESSION", "PIPELINE_COMMAND_COUNT",
+        "PIPELINE_RESULT_COUNT", "PIPELINE_SYNC_COUNT", "WATCH_INTERVAL", "SERVICE",
+    ]
+    let i = 0u64
+    while i < vars.len() {
+        if vars[i] == name {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_psql_var_byte(c: u8) -> bool {
+    is_ident_byte(c) || c >= 128u8
+}
+
+// psql's variable_char is `[A-Za-z\200-\377_0-9]` (excludes `$`, unlike PostgreSQL identifiers).
+priv fn psql_var_prefix(ident: str) -> str {
+    let i = 0u64
+    let n = ident.len()
+    while i < n && is_psql_var_byte(ident.byte(i)) {
+        i += 1
+    }
+    if i == n { ident.clone() } else { slice_of(ident, 0, i) }
+}
+
+priv fn sql_byte_before(s: str, pos: u64) -> u8 {
+    s.byte(pos - 1)
+}
+
+priv fn sql_error(position: u64, message: str) -> PsqlError {
+    PsqlError.SqlValidation { position: position, message: message.clone() }
+}
+
+// Rejects psql-specific desynchronisation vectors, then delegates to pgclot_core.
+// Returns the clean SQL (trailing `;` removed).
+priv fn validate_sql(opts: PsqlRunOptions) -> str fails { PsqlError } {
+    let sql = opts.sql
+    let n = sql.len()
+    let i = 0u64
+    while i < n {
+        let c = sql.byte(i)
+        if c == 0u8 {
+            fail sql_error(i, "NUL byte (0x00) is forbidden in SQL")
+        }
+        if c == '\r' && (i + 1 >= n || sql.byte(i + 1) != '\n') {
+            fail sql_error(i, "bare carriage return (\\r) is forbidden in SQL; use LF or CRLF")
+        }
+        i += 1
+    }
+    let clean = try {
+        pgclot_core.validate_sql_for_run(sql, opts.allow_dml)?
+    } catch {
+        pgclot_core.model.CoreError.SqlValidationError { position, message } => {
+            fail sql_error(position, message)
+        },
+        e => {
+            fail sql_error(0, pgclot_core.model.CoreError.display(e))
+        },
+    }
+    let tokens = try {
+        pgclot_core.sql_lex.tokenize(clean, .StrictSql)?
+    } catch {
+        e => {
+            fail sql_error(0, pgclot_core.model.CoreError.display(e))
+        },
+    }
+    let t = 0u64
+    while t < tokens.len() {
+        let tok = tokens[t]
+        if tok.kind == .EscapeString && tok.start > 0 {
+            // psql's scanner swallows the `e`/`E` of `:e'..'` (variable) and `1.e'..'` (malformed
+            // numeric), so the following quote opens a *standard* string there: `\\` is not an escape.
+            let prev = sql_byte_before(clean, tok.start)
+            if prev == ':' || prev == '.' || (prev >= '0' && prev <= '9') {
+                fail sql_error(tok.start, "E'...' string directly after ':', '.' or a digit is forbidden (psql lexer desync)")
+            }
+        }
+        if tok.kind == .Punct && tok.text == ":" && t + 1 < tokens.len() {
+            let nx = tokens[t + 1]
+            if nx.start == tok.end {
+                if nx.kind == .StringLit || nx.kind == .QuotedIdent {
+                    fail sql_error(tok.start, "psql variable interpolation (:'VAR' / :\"VAR\") is forbidden in SQL")
+                }
+                if nx.kind == .Punct && nx.text == "{" {
+                    fail sql_error(tok.start, "psql variable interpolation (:{?VAR}) is forbidden in SQL")
+                }
+                if nx.kind == .Ident {
+                    let var_name = psql_var_prefix(nx.text)
+                    if is_psql_builtin_var(var_name) {
+                        fail sql_error(tok.start, "psql variable interpolation (:${var_name}) is forbidden in SQL")
+                    }
+                }
+            }
+        }
+        t += 1
+    }
+    clean
+}
+
+pub fn resolve_effective_dsn(dsn: Option<str>) -> Option<str> needs { std.sys.Env } {
+    match dsn {
+        .Some(d) => if d.is_empty() { std.sys.Env.var_non_empty("DATABASE_URL") } else { .Some(d.clone()) },
+        .None => std.sys.Env.var_non_empty("DATABASE_URL"),
+    }
+}
+
+// Pure option, DSN, and SQL preflight (no process spawning, no signal installation).
+pub fn preflight(opts: PsqlRunOptions) -> str fails { PsqlError } {
+    validate_options(opts)?
+    if opts.dsn is .Some(d) {
+        if !d.is_empty() {
+            let _ = strip_dsn_password(d)?
+        }
+    }
+    validate_sql(opts)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// stdin script
+// ---------------------------------------------------------------------------------------------
+
+priv fn explain_options(opts: PsqlRunOptions) -> str {
+    let parts: Vec<str> = []
+    if opts.analyze {
+        parts.push("ANALYZE")
+        parts.push("BUFFERS")
+    }
+    if opts.verbose {
+        parts.push("VERBOSE")
+    }
+    if opts.settings {
+        parts.push("SETTINGS")
+    }
+    if opts.wal {
+        parts.push("WAL")
+    }
+    if opts.memory {
+        parts.push("MEMORY")
+    }
+    if opts.serialize is .Some(mode) {
+        parts.push(SerializeMode.as_explain_sql(mode))
+    }
+    parts.push("FORMAT JSON")
+    std.text.join(parts, ", ")
+}
+
+pub fn build_explain_stdin(opts: PsqlRunOptions, clean_sql: str) -> str {
+    let s: str = ""
+    if opts.allow_dml {
+        s.push("BEGIN;\n")
+    } else {
+        s.push("BEGIN TRANSACTION READ ONLY;\n")
+    }
+    s.push("SET LOCAL statement_timeout = ")
+    s.push_u64(opts.timeout_ms)
+    s.push(";\nSET LOCAL lock_timeout = ")
+    s.push_u64(opts.lock_timeout_ms)
+    s.push(";\nSET LOCAL standard_conforming_strings = on;\n\\echo ")
+    s.push(PG_VERSION_PREFIX)
+    s.push(":SERVER_VERSION_NAME\nEXPLAIN (")
+    s.push(explain_options(opts))
+    s.push(")\n")
+    s.push(clean_sql)
+    s.push("\n;\nROLLBACK;\n")
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Process plumbing
+// ---------------------------------------------------------------------------------------------
+
+priv fn build_child_env(connect_timeout_sec: u64, password: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    let i = 0u64
+    while i < vars.len() {
+        let kv = vars[i]
+        let k = kv.0
+        let skip = k == "PGCONNECT_TIMEOUT" || k == "PGCLIENTENCODING"
+            || (k == "PGPASSWORD" && password is .Some(_))
+        if !skip {
+            env.push("${k}=${kv.1}")
+        }
+        i += 1
+    }
+    env.push("PGCONNECT_TIMEOUT=${connect_timeout_sec}")
+    env.push("PGCLIENTENCODING=UTF8")
+    if password is .Some(pw) {
+        env.push("PGPASSWORD=${pw}")
+    }
+    env
+}
+
+priv fn build_args(sanitized_dsn: Option<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "--no-psqlrc", "-X", "-w", "-A", "-t", "-q", "-v", "ON_ERROR_STOP=1",
+    ]
+    if sanitized_dsn is .Some(d) {
+        if !d.is_empty() {
+            args.push("-d")
+            args.push(d.clone())
+        }
+    }
+    args.push("-f")
+    args.push("-")
+    args
+}
+
+priv enum Outcome {
+    Eof,
+    Signalled,
+    TooLarge,
+    IoFail { message: str },
+}
+
+priv struct Pump {
+    stdout: std.bytes.Bytes,
+    stderr: std.bytes.Bytes,
+    stderr_truncated: bool,
+}
+
+priv fn io_message(e: std.sys.IoError) -> str {
+    "I/O error while talking to psql: ${e}"
+}
+
+priv fn is_transient(e: std.sys.IoError) -> bool {
+    e.kind is .TimedOut || e.kind is .WouldBlock
+}
+
+// Drives stdin/stdout/stderr of `child` without blocking until EOF, a signal or the output cap.
+priv fn exchange(
+    mut child: std.sys.IoChild,
+    mut st: Pump,
+    sigs: std.sys.SignalWatcher,
+    stdin_bytes: [u8],
+    max_output: u64,
+) -> Outcome needs { std.sys.Signals, std.sys.Process } {
+    let slice_ns = 15_000_000u64
+    let stdin_off = 0u64
+    let stdin_open = true
+    let stdout_eof = false
+    let stderr_eof = false
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    while true {
+        let progressed = false
+        let sig = try {
+            std.sys.Signals.try_recv(sigs)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if sig is .Some(_) {
+            return .Signalled
+        }
+        if stdin_open {
+            if stdin_off >= stdin_bytes.len() {
+                child.close_stdin()
+                stdin_open = false
+            } else {
+                let wrote: Option<u64> = try {
+                    Option.Some(child.write_some(stdin_bytes[stdin_off..])?)
+                } catch {
+                    e => {
+                        if e.kind is .BrokenPipe {
+                            child.close_stdin()
+                            stdin_open = false
+                            .None
+                        } else if is_transient(e) {
+                            .None
+                        } else {
+                            return .IoFail { message: io_message(e) }
+                        }
+                    },
+                }
+                if wrote is .Some(w) {
+                    stdin_off += w
+                    if w > 0 {
+                        progressed = true
+                    }
+                }
+            }
+        }
+        if !stdout_eof {
+            let before = st.stdout.len()
+            let wait_ns = if progressed { 0u64 } else { slice_ns }
+            let got = try {
+                child.read_stdout_within(mut st.stdout, wait_ns)?
+            } catch {
+                e => {
+                    if is_transient(e) {
+                        1u64
+                    } else {
+                        return .IoFail { message: io_message(e) }
+                    }
+                },
+            }
+            if got == 0 {
+                stdout_eof = true
+            }
+            if st.stdout.len() > before {
+                progressed = true
+            }
+            if st.stdout.len() > max_output {
+                return .TooLarge
+            }
+        }
+        if !stderr_eof {
+            chunk.clear()
+            let wait_ns = if progressed { 0u64 } else { slice_ns }
+            let got = try {
+                child.read_stderr_within(mut chunk, wait_ns)?
+            } catch {
+                e => {
+                    if is_transient(e) {
+                        1u64
+                    } else {
+                        return .IoFail { message: io_message(e) }
+                    }
+                },
+            }
+            if got == 0 {
+                stderr_eof = true
+            } else if chunk.len() > 0 {
+                progressed = true
+                let room = DEFAULT_MAX_STDERR_BYTES - st.stderr.len()
+                if chunk.len() <= room {
+                    st.stderr.push_bytes(chunk.view_of())
+                } else {
+                    if room > 0 {
+                        st.stderr.push_bytes(chunk.view_range(0, room))
+                    }
+                    st.stderr_truncated = true
+                }
+            }
+        }
+        if stdout_eof && stderr_eof {
+            if stdin_open {
+                child.close_stdin()
+            }
+            return .Eof
+        }
+    }
+    .Eof
+}
+
+// SIGINT (PQcancel) -> grace period -> SIGKILL on the whole process group + reap.
+priv fn cancel_child(move child: std.sys.IoChild, grace_ms: u64) needs { std.sys.Process, std.sys.Clock } {
+    child.close_stdin()
+    let pid = child.pid()
+    if pid > 0u32 {
+        let _ = try {
+            std.sys.Process.kill(pid.to_u64(), std.sys.Signal.Int.number())?
+            true
+        } catch {
+            std.os.Errno { .. } => false,
+        }
+    }
+    let deadline = std.sys.Clock.now() + grace_ms * 1_000_000u64
+    let done = false
+    while !done && std.sys.Clock.now() < deadline {
+        let w = try {
+            child.try_wait()?
+        } catch {
+            std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown),
+        }
+        if w is .Some(_) {
+            done = true
+        } else {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+priv fn close_signals(move sigs: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try {
+        std.sys.Signals.close(move sigs)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn extract_pg_version(text: str) -> (str, Option<str>) {
+    if !text.starts_with(PG_VERSION_PREFIX) {
+        return (text.clone(), .None)
+    }
+    let pfx_len = PG_VERSION_PREFIX.len()
+    let nl = pfx_len
+    let n = text.len()
+    while nl < n && text.byte(nl) != '\n' {
+        nl += 1u64
+    }
+    let ver = text[pfx_len..nl].trim()
+    let rest_start = if nl < n { nl + 1u64 } else { n }
+    let rest = text[rest_start..n].clone()
+    if ver.is_empty() || ver == ":SERVER_VERSION_NAME" {
+        return (rest, .None)
+    }
+    (rest, .Some(ver.clone()))
+}
+
+priv fn resolve_program(bin: str) -> str needs { std.sys.Env, std.sys.Fs } fails { PsqlError } {
+    if bin.contains("/") {
+        bin.clone()
+    } else {
+        match std.sys.which(bin, .AllowScripts) {
+            .Some(p) => p,
+            .None => {
+                fail PsqlError.NotFound {
+                    bin: bin.clone(),
+                    message: "psql executable not found in PATH; install PostgreSQL client tools",
+                }
+            },
+        }
+    }
+}
+
+pub fn run_explain(
+    opts: PsqlRunOptions,
+) -> PsqlRunOutput
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { PsqlError }
+{
+    let effective = resolve_effective_dsn(opts.dsn)
+    let eff_opts = opts
+    eff_opts.dsn = effective.clone()
+    let clean_sql = preflight(eff_opts)?
+
+    let sanitized: Option<str> = .None
+    let password: Option<str> = .None
+    if effective is .Some(d) {
+        let parts = strip_dsn_password(d)?
+        sanitized = .Some(parts.dsn)
+        password = parts.password
+    }
+    let program = resolve_program(eff_opts.psql_bin)?
+
+    let cmd = std.sys.command(program)
+    for a in build_args(sanitized) {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(build_child_env(eff_opts.connect_timeout_sec, password))
+
+    let stdin_text = build_explain_stdin(eff_opts, clean_sql)
+    let stdin_vec = std.bytes.of_str(stdin_text)
+
+    let sigs = try {
+        std.sys.Signals.open([.Int, .Term, .Hup])?
+    } catch {
+        e => {
+            fail PsqlError.Io { message: "cannot install signal handlers: ${e}" }
+        },
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        e => {
+            close_signals(move sigs)
+            if e.kind is .NotFound {
+                fail PsqlError.NotFound {
+                    bin: eff_opts.psql_bin.clone(),
+                    message: "psql executable not found in PATH; install PostgreSQL client tools",
+                }
+            }
+            fail PsqlError.Io { message: "cannot start psql: ${e}" }
+        },
+    }
+
+    let st = Pump {
+        stdout: std.bytes.Bytes.with_capacity(65536),
+        stderr: std.bytes.Bytes.new(),
+        stderr_truncated: false,
+    }
+    let outcome = exchange(mut child, mut st, sigs, stdin_vec.view_of(), eff_opts.max_output_bytes)
+    match outcome {
+        .Eof => {
+            let exit: std.Result<std.sys.Exit, std.sys.IoError> = try {
+                std.Result.Ok(std.sys.IoChild.close_exit(move child)?)
+            } catch {
+                e => std.Result.Err(e),
+            }
+            close_signals(move sigs)
+            match exit {
+                .Err(e) => {
+                    fail PsqlError.Io { message: io_message(e) }
+                },
+                .Ok(x) => {
+                    if x is std.sys.Exit.Code { code: 0u8 } {
+                        let text = try {
+                            st.stdout.into_str()?
+                        } catch {
+                            std.Malformed { .. } => fail PsqlError.Io { message: "psql stdout is not valid UTF-8" },
+                        }
+                        let (clean_stdout, pg_ver) = extract_pg_version(text)
+                        return PsqlRunOutput { stdout: clean_stdout, pg_version: pg_ver }
+                    }
+                    let code: Option<i32> = match x {
+                        .Code { code } => .Some(code.to_i32()),
+                        _ => .None,
+                    }
+                    let sig: Option<i32> = match x {
+                        .Signal { number } => .Some(number.to_i32()),
+                        _ => .None,
+                    }
+                    let err_text = scrub_passwords(st.stderr.into_str_lossy())
+                    if st.stderr_truncated {
+                        err_text.push("\n...[stderr truncated]")
+                    }
+                    fail PsqlError.ExecFailed { exit_code: code, signal: sig, stderr: err_text }
+                },
+            }
+        },
+        .Signalled => {
+            cancel_child(move child, eff_opts.grace_period_ms)
+            close_signals(move sigs)
+            fail PsqlError.Cancelled
+        },
+        .TooLarge => {
+            let short = if eff_opts.grace_period_ms < 500 { eff_opts.grace_period_ms } else { 500 }
+            cancel_child(move child, short)
+            close_signals(move sigs)
+            fail PsqlError.OutputTooLarge { limit_bytes: eff_opts.max_output_bytes }
+        },
+        .IoFail { message } => {
+            std.sys.IoChild.abort(move child)
+            close_signals(move sigs)
+            fail PsqlError.Io { message: message }
+        },
+    }
+}

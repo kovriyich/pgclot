@@ -1,0 +1,374 @@
+namespace pgclot.adapters.tui.app
+
+// Host runner for the TUI: single-binary `pgclot` with Blood v0.0.26 workarounds:
+//   * #10414 - mouse is OFF by default in BOTH `tui.RunConfig` and `terminal.HostOptions`.
+//   * #2929  - stdin may be a consumed pipe, so input comes from `/dev/tty` through
+//              `terminal.host_open_fds` and a custom event-driven loop (no `tui.run`, no `dup2`).
+//   * #8661  - no tick timer: frames are rendered only in response to events.
+// Terminal restoration on every exit path relies on `terminal.Host.close` and the host's
+// `std.os.ExitCleanup` registration (SIGINT / SIGTERM / SIGHUP / traps).
+
+pub struct TuiLaunchOptions {
+    pub mouse: bool,
+    pub redact_mode: pgclot_core.redact.RedactMode,
+    pub db_path: Option<str>,
+    pub fp_filter: Option<str>,
+    pub ascii: bool,
+    pub no_color: bool,
+}
+
+pub fn build_run_config(opts: TuiLaunchOptions) -> tui.RunConfig {
+    tui.RunConfig { mouse: opts.mouse, tick_ms: 0u64, title: "pgclot" }
+}
+
+pub fn build_host_options(opts: TuiLaunchOptions) -> terminal.HostOptions {
+    terminal.HostOptions { mouse: opts.mouse }
+}
+
+pub fn apply_launch_caps(move caps: terminal.Caps, opts: TuiLaunchOptions) -> terminal.Caps {
+    let out = caps
+    if opts.no_color {
+        out.color = std.sys.ColorDepth.Mono
+    }
+    if opts.ascii {
+        out.glyphs = terminal.Glyphs.Ascii
+        out.glyph_override = true
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// effect helpers (all failures are turned into status text; none can abort the TUI)
+// ---------------------------------------------------------------------------------------------
+
+priv fn open_plan_web(plan: pgclot_core.model.AnalysisResult) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pgclot.adapters.html_export.HtmlExportError } {
+    let html = pgclot.adapters.html_export.render_plan_html(plan)?
+    pgclot.adapters.html_export.open_in_browser(html)?
+}
+
+priv fn open_diff_web(diff: pgclot_core.model.DiffResult) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pgclot.adapters.html_export.HtmlExportError } {
+    let html = pgclot.adapters.html_export.render_diff_html(diff)?
+    pgclot.adapters.html_export.open_in_browser(html)?
+}
+
+priv fn web_error_text(e: pgclot.adapters.html_export.HtmlExportError) -> str {
+    let msg = pgclot.adapters.html_export.error_text(e)
+    match pgclot.adapters.html_export.error_temp_path(e) {
+        .Some(p) => "${msg} (file kept at ${p})",
+        .None => msg,
+    }
+}
+
+priv fn load_list(opts: TuiLaunchOptions) -> Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store_bsqlite.StoreError } {
+    let path = pgclot.adapters.store_bsqlite.resolve_db_path(opts.db_path)?
+    let filter = pgclot.adapters.store_bsqlite_ops.ListRunsFilter {
+        fp: opts.fp_filter.clone(),
+        tag: Option.None,
+        limit: pgclot.adapters.store_bsqlite.DEFAULT_MAX_RUNS,
+    }
+    pgclot.adapters.store_bsqlite_ops.list_runs_at_path(path, filter)?
+}
+
+priv fn load_plans(opts: TuiLaunchOptions, id_a: i64, id_b: Option<i64>) -> (pgclot_core.model.AnalysisResult, Option<pgclot_core.model.AnalysisResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store_bsqlite.StoreError } {
+    let path = pgclot.adapters.store_bsqlite.resolve_db_path(opts.db_path)?
+    let opened = pgclot.adapters.store_bsqlite.Store.open_existing(path)?
+    let .Some(store) = opened else {
+        fail pgclot.adapters.store_bsqlite.StoreError.NotFound { message: "no history database at ${path}" }
+    }
+    // single run: honour the session redact mode; diff: both sides raw, redaction is applied by the diff facade
+    let mode = match id_b {
+        .Some(_) => pgclot_core.redact.RedactMode.None,
+        .None => opts.redact_mode,
+    }
+    let err: Option<pgclot.adapters.store_bsqlite.StoreError> = Option.None
+    let out_a: Option<pgclot_core.model.AnalysisResult> = Option.None
+    let out_b: Option<pgclot_core.model.AnalysisResult> = Option.None
+    try {
+        let a = pgclot.adapters.store_bsqlite_ops.load_run(mut store, id_a, mode)?
+        let b: Option<pgclot_core.model.AnalysisResult> = match id_b {
+            .Some(bid) => Option.Some(pgclot.adapters.store_bsqlite_ops.load_run(mut store, bid, mode)?),
+            .None => Option.None,
+        }
+        out_a = Option.Some(a)
+        out_b = b
+    } catch {
+        e => { err = Option.Some(e) },
+    }
+    pgclot.adapters.store_bsqlite.Store.close(move store)
+    if err is .Some(e) {
+        fail e
+    }
+    let .Some(plan_a) = out_a else {
+        fail pgclot.adapters.store_bsqlite.StoreError.NotFound { message: "run #${id_a} not found" }
+    }
+    (plan_a, out_b)
+}
+
+priv fn set_status(mut state: pgclot.adapters.tui.views.TuiAppState, msg: str) {
+    state.status_message = pgclot.adapters.tui.text.sanitize(msg)
+}
+
+/// Formats the clipboard result without dangling `"+ tool"` when OSC 52 was skipped.
+pub fn format_copy_status(bytes_len: u64, r: pgclot.adapters.tui.clipboard.ClipboardResult) -> str {
+    let local_ok = r.local_tool_used.is_some() && !r.timed_out
+    let copied = r.osc52_written || local_ok
+    let msg: str = if copied { "Copied ${bytes_len} bytes" } else { "Copy failed" }
+    if copied {
+        if r.osc52_written {
+            msg.push(" via OSC 52")
+            if r.local_tool_used is .Some(tool) {
+                msg.push(" + ${tool}")
+            }
+        } else if r.local_tool_used is .Some(tool) {
+            msg.push(" via ${tool}")
+        }
+    }
+    if r.warning is .Some(w) { msg.push(" (${w})") }
+    if !copied && r.warning.is_none() {
+        msg.push(": terminal rejected OSC 52 and no local clipboard tool found")
+    }
+    msg
+}
+
+/// Executes one effect; returns `true` when the loop must stop.
+priv fn run_effect(
+    eff: pgclot.adapters.tui.views.ViewEffect,
+    mut state: pgclot.adapters.tui.views.TuiAppState,
+    opts: TuiLaunchOptions,
+    mut host: terminal.Host,
+    caps: terminal.Caps,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    match eff {
+        .None => false,
+        .Quit => true,
+        .CopyMarkdown { markdown } => {
+            let r = pgclot.adapters.tui.clipboard.copy_to_clipboard(markdown, mut host, caps)
+            set_status(mut state, format_copy_status(markdown.len(), r))
+            false
+        },
+        .OpenWebPlan { plan } => {
+            let msg = try {
+                let path = open_plan_web(plan)?
+                "Opened ${path}"
+            } catch {
+                e => web_error_text(e),
+            }
+            set_status(mut state, msg)
+            false
+        },
+        .OpenWebDiff { diff } => {
+            let msg = try {
+                let path = open_diff_web(diff)?
+                "Opened ${path}"
+            } catch {
+                e => web_error_text(e),
+            }
+            set_status(mut state, msg)
+            false
+        },
+        .LoadHistoryList => {
+            try {
+                let runs = load_list(opts)?
+                state.apply_history(move runs)
+            } catch {
+                e => {
+                    let msg = pgclot.adapters.store_bsqlite.error_text(e)
+                    state.fail_history(msg)
+                    set_status(mut state, msg)
+                },
+            }
+            false
+        },
+        .LoadHistoryPlan { run_id } => {
+            try {
+                let (plan, _unused) = load_plans(opts, run_id, Option.None)?
+                state.apply_plan(move plan)
+            } catch {
+                e => set_status(mut state, pgclot.adapters.store_bsqlite.error_text(e)),
+            }
+            false
+        },
+        .LoadHistoryDiff { id_a, id_b } => {
+            try {
+                let (pa, pb) = load_plans(opts, id_a, Option.Some(id_b))?
+                if pb is .Some(plan_b) {
+                    let rd = pgclot_core.diff_analyses_with_plans(pa, plan_b, pgclot_core.DiffRequest {
+                        ref_a: "#${id_a}",
+                        ref_b: "#${id_b}",
+                        diff_opts: pgclot_core.model.DiffOptions.default(),
+                        redact: opts.redact_mode,
+                    })
+                    state.apply_diff(move rd)
+                }
+            } catch {
+                e => set_status(mut state, pgclot.adapters.store_bsqlite.error_text(e)),
+            }
+            false
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// event loop
+// ---------------------------------------------------------------------------------------------
+
+priv fn event_loop(
+    mut state: pgclot.adapters.tui.views.TuiAppState,
+    opts: TuiLaunchOptions,
+    mut host: terminal.Host,
+    wch: terminal.WakeChannel,
+) -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let cfg = build_run_config(opts)
+    let caps = apply_launch_caps(move terminal.caps_from_env(), opts)
+    let rt = tui.Runtime.new<pgclot.adapters.tui.text.UiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, caps, cfg)
+    let ws = host.size()
+    if ws.ws_col > 0u16 && ws.ws_row > 0u16 {
+        rt.resize(ws.ws_col, ws.ws_row)
+        rt.note_host_size(ws)
+    }
+    state.set_viewport(rt.cols.to_u64(), rt.rows.to_u64())
+    let scratch: [u8; 4096] = [0; 4096]
+    let events = Vec.with_capacity<terminal.Event>(64u64)
+    let status = 0i32
+    let quit = false
+    while !quit && host.is_tty() {
+        // probe replies (Kitty flags, DEC modes, ...) queue mode changes without dirtying the frame
+        if rt.modes.want != 0u8 {
+            if !host.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+        if rt.is_dirty() {
+            let now = host.now()
+            let cols = rt.cols
+            let rows = rt.rows
+            let _ = rt.render(now, { mut v => state.render(mut v, cols, rows) })
+            if !rt.flush(mut host) {
+                status = 1
+                break
+            }
+        }
+        let deadline = rt.keys.wait_deadline(0u64)
+        let ready = rt.poll_host(mut host, wch, deadline, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            state.set_viewport(rt.cols.to_u64(), rt.rows.to_u64())
+            rt.mark_dirty()
+        }
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0u64
+        if input_ready || rt.keys.deadline != 0u64 {
+            events.clear()
+            rt.step_bytes(scratch[0u64..0u64], host.now(), mut events)
+            host.sync_input_deadline(rt.keys.deadline)
+            for ev in events.view_of() {
+                let _routed = rt.route_event(ev)
+                if ev is terminal.Event.Background { .. } {
+                    rt.set_ground_follow(true)
+                }
+                if ev is terminal.Event.Resize { .. } {
+                    state.set_viewport(rt.cols.to_u64(), rt.rows.to_u64())
+                    rt.mark_dirty()
+                }
+                let filter_mode = state.filter_active && !state.help_open
+                let eff = pgclot.adapters.tui.views.ViewEffect.None
+                let dirty = false
+                if ev is terminal.Event.Paste { span } {
+                    if filter_mode {
+                        let raw = rt.rx.view_of()
+                        let a = span.off.to_u64()
+                        let e = a + span.len.to_u64()
+                        if e <= raw.len() {
+                            state.filter_paste(std.text.from_utf8_lossy(raw[a..e]))
+                            dirty = true
+                        }
+                    }
+                } else {
+                    let act = pgclot.adapters.tui.keys.map_key_event(ev, filter_mode)
+                    if act != pgclot.adapters.tui.keys.TuiAction.None {
+                        dirty = true
+                        eff = state.handle_key(ev)
+                    }
+                }
+                if run_effect(eff, mut state, opts, mut host, rt.caps) {
+                    quit = true
+                }
+                if dirty { rt.mark_dirty() }
+                if quit { break }
+            }
+            // Reclaim decoded rx bytes immediately (including pastes) and avoid a spurious extra decode pass.
+            rt.compact_rx()
+        }
+    }
+    status
+}
+
+/// Opens the terminal (never stdin when it is a consumed pipe) and runs the loop. Exit codes: `0`
+/// clean quit, `1` terminal I/O failure, `2` no usable interactive terminal.
+pub fn run_state(
+    move state: pgclot.adapters.tui.views.TuiAppState,
+    opts: TuiLaunchOptions,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    state.set_ascii(opts.ascii)
+    let in_fd = 0i32
+    let tty_raw: Option<i32> = Option.None
+    if !std.sys.Stdio.is_tty(0i32) {
+        let got_fd: Option<i32> = try {
+            let fd = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+            Option.Some(std.os.into_raw(move fd))
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        match got_fd {
+            .Some(raw_fd) => {
+                in_fd = raw_fd
+                tty_raw = Option.Some(raw_fd)
+            },
+            .None => {
+                std.sys.Stdio.eprintln("pgclot: the interactive TUI needs a terminal (/dev/tty is not available); use --format table|json|md|html or --web")
+                return 2u8
+            },
+        }
+    }
+    let host = terminal.host_open_fds(in_fd, 1i32, build_host_options(opts))
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        if tty_raw is .Some(r) { std.sys.Fs.close_quiet(std.os.from_raw(r)) }
+        std.sys.Stdio.eprintln("pgclot: the interactive TUI needs a terminal on stdout; use --format table|json|md|html or --web")
+        return 2u8
+    }
+    let wch = terminal.WakeChannel.open()
+    let code = event_loop(mut state, opts, mut host, wch)
+    terminal.WakeChannel.close(move wch)
+    let hc = terminal.Host.close(move host)
+    if tty_raw is .Some(r) { std.sys.Fs.close_quiet(std.os.from_raw(r)) }
+    if code != 0i32 || hc != 0i32 { 1u8 } else { 0u8 }
+}
+
+pub fn run_tui_plan(move plan: pgclot_core.model.AnalysisResult, opts: TuiLaunchOptions) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let st = pgclot.adapters.tui.views.TuiAppState.from_plan(move plan)
+    run_state(move st, opts)
+}
+
+pub fn run_tui_diff(
+    move diff: pgclot_core.model.DiffResult,
+    plan_a: pgclot_core.model.AnalysisResult,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    opts: TuiLaunchOptions,
+) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move diff, plan_a, move plan_b)
+    run_state(move st, opts)
+}
+
+pub fn run_tui_history(opts: TuiLaunchOptions) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let state = try {
+        let runs = load_list(opts)?
+        pgclot.adapters.tui.views.TuiAppState.from_history(move runs)
+    } catch {
+        e => pgclot.adapters.tui.views.TuiAppState.from_history_failed(pgclot.adapters.store_bsqlite.error_text(e)),
+    }
+    run_state(move state, opts)
+}

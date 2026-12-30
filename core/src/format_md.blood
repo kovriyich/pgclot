@@ -1,0 +1,1304 @@
+namespace pgclot_core.format_md
+
+@derive(Copy, Eq)
+pub struct FormatOptions {
+    pub ascii: bool,    // --ascii: strictly 7-bit ASCII chrome
+    pub no_color: bool, // --no-color: no ANSI escape sequences
+}
+
+pub fn FormatOptions.default() -> FormatOptions {
+    FormatOptions { ascii: false, no_color: false }
+}
+
+// ---------------------------------------------------------------------------
+// Number & string formatting helpers (no NaN / Infinity / -0.0)
+// ---------------------------------------------------------------------------
+
+priv fn clean_f64(x: f64) -> f64 {
+    if !std.f64.is_finite(x) || x == 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+priv fn is_neg_zero_str(s: str) -> bool {
+    if s.len() < 2u64 || s.byte(0) != '-' {
+        return false
+    }
+    let i = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != '0' && b != '.' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn fmt_fixed(x: f64, decimals: u8) -> str {
+    let v = clean_f64(x)
+    let s: str = ""
+    std.text.push_f64(mut s, v, decimals)
+    if is_neg_zero_str(s) {
+        let out: str = s[1u64..s.len()].clone()
+        return out
+    }
+    s
+}
+
+pub fn fmt_ms(ms: f64) -> str {
+    let v = clean_f64(ms)
+    let av = if v < 0.0 { -v } else { v }
+    let dec: u8 = if av >= 999.995 { 1u8 } else { 2u8 }
+    let out: str = fmt_fixed(v, dec)
+    out.push(" ms")
+    out
+}
+
+pub fn fmt_signed_ms(ms: f64) -> str {
+    let v = clean_f64(ms)
+    let s = fmt_ms(v)
+    if v > 0.0 && s != "0.00 ms" && s != "0.0 ms" && s.byte(0) != '-' && !is_neg_zero_str(s) {
+        let out: str = "+"
+        out.push(s)
+        return out
+    }
+    s
+}
+
+pub fn fmt_pct(pct: f64) -> str {
+    let out: str = fmt_fixed(pct, 1u8)
+    out.push("%")
+    out
+}
+
+pub fn fmt_delta_pct(opt: Option<f64>) -> str {
+    match opt {
+        .None => "n/a",
+        .Some(raw) => {
+            if !std.f64.is_finite(raw) {
+                return "n/a"
+            }
+            let v = clean_f64(raw)
+            let s = fmt_fixed(v, 1u8)
+            let out: str = ""
+            if v > 0.0 && s != "0.0" {
+                out.push("+")
+            }
+            out.push(s)
+            out.push("%")
+            out
+        },
+    }
+}
+
+priv fn fmt_hit_ratio(opt: Option<f64>) -> str {
+    match opt {
+        .None => "n/a",
+        .Some(raw) => {
+            if !std.f64.is_finite(raw) {
+                return "n/a"
+            }
+            fmt_pct(raw * 100.0)
+        },
+    }
+}
+
+pub fn fmt_bytes(bytes: u64) -> str {
+    let out: str = ""
+    if bytes < 1024u64 {
+        out.push_u64(bytes)
+        out.push(" B")
+        return out
+    }
+    let kib = bytes.to_f64() / 1024.0
+    if kib < 1023.95 {
+        out.push(fmt_fixed(kib, 1u8))
+        out.push(" KiB")
+        return out
+    }
+    let mib = bytes.to_f64() / (1024.0 * 1024.0)
+    if mib < 1023.95 {
+        out.push(fmt_fixed(mib, 1u8))
+        out.push(" MiB")
+        return out
+    }
+    out.push(fmt_fixed(bytes.to_f64() / (1024.0 * 1024.0 * 1024.0), 2u8))
+    out.push(" GiB")
+    out
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn fmt_num(x: f64) -> str {
+    let v = clean_f64(x)
+    let av = if v < 0.0 { -v } else { v }
+    if av < 1.0e15 {
+        let iv = if v >= 0.0 { (v + 0.5).to_i64() } else { (v - 0.5).to_i64() }
+        let diff = v - iv.to_f64()
+        let adiff = if diff < 0.0 { -diff } else { diff }
+        if adiff < 1.0e-9 {
+            let out: str = ""
+            if iv == 0i64 {
+                return "0"
+            }
+            out.push_i64(iv)
+            return out
+        }
+    }
+    fmt_fixed(v, 2u8)
+}
+
+priv fn fmt_signed_num(x: f64) -> str {
+    let v = clean_f64(x)
+    let s = fmt_num(v)
+    if v > 0.0 && s != "0" && s != "0.00" {
+        let out: str = "+"
+        out.push(s)
+        return out
+    }
+    s
+}
+
+pub fn fmt_signed_i64(x: i64) -> str {
+    let out: str = ""
+    if x > 0i64 {
+        out.push("+")
+    }
+    out.push_i64(x)
+    out
+}
+
+priv fn fmt_skew(factor: Option<f64>, dir: Option<pgclot_core.model.SkewDir>) -> str {
+    match factor {
+        .None => "-",
+        .Some(f) => {
+            if !std.f64.is_finite(f) {
+                return "-"
+            }
+            let out: str = fmt_fixed(f, 1u8)
+            out.push("x ")
+            out.push(match dir {
+                .Some(d) => d.as_str(),
+                .None => "exact",
+            })
+            out
+        },
+    }
+}
+
+pub fn sanitize(s: str) -> str {
+    let out = std.text.Builder.new()
+    for cp in s.chars() {
+        if cp == '\r' || cp == '\n' || cp == '\t' {
+            out.push_byte(' ')
+        } else if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            // Drop ESC (0x1B) and all other C0/C1 control characters.
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.finish()
+}
+
+priv fn escape_md_cell(s: str) -> str {
+    let out = std.text.Builder.new()
+    for cp in s.chars() {
+        if cp == '\\' {
+            out.push_str("\\\\")
+        } else if cp == '|' {
+            out.push_str("\\|")
+        } else if cp == '\r' || cp == '\n' || cp == '\t' {
+            out.push_byte(' ')
+        } else if cp < 0x20u32 || cp == 0x7Fu32 || (cp >= 0x80u32 && cp <= 0x9Fu32) {
+            // Drop ESC (0x1B) and all other C0/C1 control characters.
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.finish()
+}
+
+priv fn fmt_md_code_span(s: str) -> str {
+    let max_run = 0u64
+    let cur_run = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '`' {
+            cur_run += 1u64
+            if cur_run > max_run {
+                max_run = cur_run
+            }
+        } else {
+            cur_run = 0u64
+        }
+    }
+    let fence = std.text.repeat("`", max_run + 1u64)
+    let pad = max_run > 0u64
+        && (s.len() == 0u64 || s.byte(0) == '`' || s.byte(s.len() - 1u64) == '`' || s.byte(0) == ' ' || s.byte(s.len() - 1u64) == ' ')
+    let out = std.text.Builder.new()
+    out.push_str(fence)
+    if pad {
+        out.push_byte(' ')
+    }
+    out.push_str(s)
+    if pad {
+        out.push_byte(' ')
+    }
+    out.push_str(fence)
+    out.finish()
+}
+
+priv fn severity_badge(s: pgclot_core.model.Severity) -> str {
+    match s {
+        .Critical => "[CRIT]",
+        .Warn => "[WARN]",
+        .Info => "[INFO]",
+    }
+}
+
+priv fn verdict_upper(v: pgclot_core.model.Verdict) -> str {
+    match v {
+        .Improved => "IMPROVED",
+        .Regressed => "REGRESSED",
+        .Mixed => "MIXED",
+        .Neutral => "NEUTRAL",
+    }
+}
+
+priv fn dash(opts: FormatOptions) -> str {
+    if opts.ascii { "--" } else { "—" }
+}
+
+priv fn delta_hdr(opts: FormatOptions) -> str {
+    if opts.ascii { "Delta" } else { "Δ" }
+}
+
+priv fn delta_pct_hdr(opts: FormatOptions) -> str {
+    if opts.ascii { "Delta %" } else { "Δ %" }
+}
+
+priv fn color_wrap(text: str, code: str, opts: FormatOptions) -> str {
+    if opts.no_color {
+        return text.clone()
+    }
+    let out: str = "\x1b["
+    out.push(code)
+    out.push("m")
+    out.push(text)
+    out.push("\x1b[0m")
+    out
+}
+
+pub fn pad_end(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    let len = std.text.char_count(s)
+    while len < width {
+        out.push(" ")
+        len += 1u64
+    }
+    out
+}
+
+pub fn pad_start(s: str, width: u64) -> str {
+    let out: str = ""
+    let len = std.text.char_count(s)
+    while len < width {
+        out.push(" ")
+        len += 1u64
+    }
+    out.push(s)
+    out
+}
+
+priv fn node_id_label(id: Option<u32>, fallback_type: Option<str>) -> str {
+    match id {
+        .None => "-",
+        .Some(nid) => {
+            let out: str = "#"
+            out.push_u64(nid.to_u64())
+            if fallback_type is .Some(lbl) {
+                if lbl.len() > 0u64 {
+                    out.push(" ")
+                    out.push(lbl)
+                }
+            }
+            out
+        },
+    }
+}
+
+priv fn lookup_node_cost(nodes: Vec<pgclot_core.model.PlanNode>, id: Option<u32>) -> f64 {
+    match id {
+        .None => 0.0,
+        .Some(nid) => {
+            let idx = nid.to_u64()
+            if idx < nodes.len() {
+                nodes[idx].cost.total
+            } else {
+                0.0
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single-plan Markdown renderer
+// ---------------------------------------------------------------------------
+
+priv fn push_md_kv(mut out: std.text.Builder, key: str, val: str) {
+    out.push_str("| ")
+    out.push_str(escape_md_cell(key))
+    out.push_str(" | ")
+    out.push_str(escape_md_cell(val))
+    out.push_str(" |\n")
+}
+
+pub fn render_analysis_md(plan: pgclot_core.model.AnalysisResult, opts: FormatOptions) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("# pgclot Analysis\n\n")
+    if !plan.is_analyzed {
+        out.push_str("> **ESTIMATE ONLY** ")
+        out.push_str(dash(opts))
+        out.push_str(" plan has no ANALYZE metrics (costs/estimates only)\n\n")
+    }
+    // Metadata line
+    let meta_parts: Vec<str> = []
+    if plan.meta.pg_version.len() > 0u64 {
+        let p: str = "pg_version: "
+        p.push(escape_md_cell(plan.meta.pg_version))
+        meta_parts.push(p)
+    }
+    if plan.meta.query_fingerprint.len() > 0u64 {
+        let p: str = "fingerprint: "
+        p.push(fmt_md_code_span(escape_md_cell(plan.meta.query_fingerprint)))
+        p.push(" (")
+        p.push(plan.meta.fp_source.as_str())
+        p.push(")")
+        meta_parts.push(p)
+    }
+    if plan.meta.tags.len() > 0u64 {
+        let p: str = "tags: "
+        let first = true
+        for t in plan.meta.tags {
+            if !first {
+                p.push(", ")
+            }
+            p.push(escape_md_cell(t))
+            first = false
+        }
+        meta_parts.push(p)
+    }
+    if plan.redacted {
+        meta_parts.push("redacted: true")
+    }
+    if meta_parts.len() > 0u64 {
+        out.push_str(std.text.join(meta_parts, " | "))
+        out.push_str("\n\n")
+    }
+
+    // Summary table
+    out.push_str("## Summary\n\n")
+    out.push_str("| Metric | Value |\n")
+    out.push_str("| --- | --- |\n")
+    let s = plan.summary
+    if plan.is_analyzed {
+        push_md_kv(mut out, "Execution Time", fmt_ms(s.execution_ms))
+    }
+    push_md_kv(mut out, "Planning Time", fmt_ms(s.planning_ms))
+    if s.planning_memory_used_kb > 0.0 || s.planning_memory_allocated_kb > 0.0 {
+        let mem: str = fmt_num(s.planning_memory_used_kb)
+        mem.push(" KiB used / ")
+        mem.push(fmt_num(s.planning_memory_allocated_kb))
+        mem.push(" KiB allocated")
+        push_md_kv(mut out, "Planning Memory", mem)
+    }
+    if plan.has_buffers {
+        let bs: str = "hit="
+        bs.push_u64(s.buffers.shared_hit)
+        bs.push(", read=")
+        bs.push_u64(s.buffers.shared_read)
+        bs.push(", hit_ratio=")
+        bs.push(fmt_hit_ratio(s.buffers.shared_hit_ratio))
+        if s.buffers.temp_spill_bytes > 0u64 {
+            bs.push(", temp_spill=")
+            bs.push(fmt_bytes(s.buffers.temp_spill_bytes))
+        }
+        push_md_kv(mut out, "Buffers", bs)
+    }
+    let io_tot = s.io_timing_ms.total_ms()
+    if s.io_wall_ms > 0.0 || io_tot > 0.0 {
+        let io_s: str = "wall="
+        io_s.push(fmt_ms(s.io_wall_ms))
+        io_s.push(", total=")
+        io_s.push(fmt_ms(io_tot))
+        push_md_kv(mut out, "I/O Timing", io_s)
+    }
+    if s.jit_ms > 0.0 {
+        push_md_kv(mut out, "JIT", fmt_ms(s.jit_ms))
+    }
+    if s.triggers_ms > 0.0 {
+        push_md_kv(mut out, "Triggers", fmt_ms(s.triggers_ms))
+    }
+    if s.serialization.time_ms > 0.0 {
+        let ser: str = fmt_ms(s.serialization.time_ms)
+        ser.push(" (")
+        ser.push(s.serialization.format)
+        ser.push(", ")
+        ser.push_u64(s.serialization.output_volume_kb)
+        ser.push(" KiB)")
+        push_md_kv(mut out, "Serialization", ser)
+    }
+    let nd: str = ""
+    nd.push_u64(s.node_count.to_u64())
+    nd.push(" / ")
+    nd.push_u64(s.max_depth.to_u64())
+    push_md_kv(mut out, "Nodes / Depth", nd)
+    let rr: str = if plan.is_analyzed {
+        let tmp: str = fmt_num(s.root_rows_actual)
+        tmp.push(" / ")
+        tmp.push(fmt_num(s.root_rows_planned))
+        tmp
+    } else {
+        let tmp: str = "n/a / "
+        tmp.push(fmt_num(s.root_rows_planned))
+        tmp
+    }
+    push_md_kv(mut out, "Root Rows (actual / planned)", rr)
+    push_md_kv(mut out, "Total Cost", fmt_num(s.root_total_cost))
+
+    // Top Bottlenecks
+    out.push_str("\n## Top Bottlenecks\n\n")
+    if plan.top_bottlenecks.len() == 0u64 {
+        out.push_str("None.\n")
+    } else if plan.is_analyzed {
+        out.push_str("| Node | Target | Exclusive | % Time | Excl. Buffers |\n")
+        out.push_str("| --- | --- | --- | --- | --- |\n")
+        for b in plan.top_bottlenecks {
+            let nl: str = "#"
+            nl.push_u64(b.node_id.to_u64())
+            nl.push(" ")
+            nl.push(b.node_type)
+            let eb: str = ""
+            eb.push_u64(b.exclusive_buffers)
+            out.push_str("| ")
+            out.push_str(escape_md_cell(nl))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(b.target))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(fmt_ms(b.exclusive_ms)))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(fmt_pct(b.time_pct)))
+            out.push_str(" | ")
+            out.push_str(eb)
+            out.push_str(" |\n")
+        }
+    } else {
+        out.push_str("| Node | Target | Total Cost | Plan Rows |\n")
+        out.push_str("| --- | --- | --- | --- |\n")
+        for b in plan.top_bottlenecks {
+            let nl: str = "#"
+            nl.push_u64(b.node_id.to_u64())
+            nl.push(" ")
+            nl.push(b.node_type)
+            let idx = b.node_id.to_u64()
+            let (cost_s, rows_s) = if idx < plan.nodes.len() {
+                (fmt_num(plan.nodes[idx].cost.total), fmt_num(plan.nodes[idx].rows.planned))
+            } else {
+                ("0", "0")
+            }
+            out.push_str("| ")
+            out.push_str(escape_md_cell(nl))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(b.target))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(cost_s))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(rows_s))
+            out.push_str(" |\n")
+        }
+    }
+
+    // Advice section
+    out.push_str("\n## Advice\n\n")
+    if plan.advices.len() == 0u64 {
+        out.push_str("No issues detected.\n")
+    } else {
+        for a in plan.advices {
+            out.push_str("- **")
+            out.push_str(severity_badge(a.severity))
+            out.push_str("** `")
+            out.push_str(escape_md_cell(a.code))
+            out.push_str("` (")
+            match a.node_id {
+                .Some(nid) => {
+                    out.push_str("#")
+                    out.push_u64(nid.to_u64())
+                },
+                .None => out.push_str("plan"),
+            }
+            out.push_str(") ")
+            out.push_str(dash(opts))
+            out.push_str(" ")
+            out.push_str(escape_md_cell(a.title))
+            out.push_str(": ")
+            out.push_str(escape_md_cell(a.detail))
+            out.push_str("\n")
+        }
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Single-plan Table renderer
+// ---------------------------------------------------------------------------
+
+priv fn render_tree_node(
+    nodes: Vec<pgclot_core.model.PlanNode>,
+    children: Vec<Vec<u32>>,
+    advices: Vec<pgclot_core.model.Advice>,
+    is_analyzed: bool,
+    id: u32,
+    prefix: str,
+    is_root: bool,
+    is_last: bool,
+    opts: FormatOptions,
+    mut out: std.text.Builder,
+) {
+    let n = nodes[id.to_u64()]
+    out.push_str(prefix)
+    let child_prefix: str = prefix.clone()
+    if !is_root {
+        let branch = if is_last {
+            if opts.ascii { "\\- " } else { "└─ " }
+        } else {
+            if opts.ascii { "|- " } else { "├─ " }
+        }
+        out.push_str(branch)
+        child_prefix.push(if is_last {
+            "   "
+        } else {
+            if opts.ascii { "|  " } else { "│  " }
+        })
+    }
+    out.push_str("#")
+    out.push_u64(n.id.to_u64())
+    out.push_str(" ")
+    out.push_str(sanitize(n.node_type))
+    let target = pgclot_core.metrics.bottleneck_target(n)
+    if target.len() > 0u64 {
+        out.push_str(" on ")
+        out.push_str(sanitize(target))
+    }
+    if is_analyzed {
+        let metric: str = "  excl="
+        metric.push(fmt_ms(n.time.exclusive_ms))
+        metric.push(" (")
+        metric.push(fmt_pct(n.time.time_pct))
+        metric.push(") loops=")
+        metric.push_u64(n.rows.loops)
+        metric.push(" rows=")
+        metric.push(fmt_num(n.rows.actual_total))
+        metric.push("/")
+        metric.push(fmt_num(n.rows.planned))
+        let sk = fmt_skew(n.rows.skew_factor, n.rows.skew_dir)
+        if sk != "-" {
+            metric.push(" skew=")
+            metric.push(sk)
+        }
+        let eb = pgclot_core.metrics.exclusive_buffers_total(n)
+        if eb > 0u64 {
+            metric.push(" bufs=")
+            metric.push_u64(eb)
+        }
+        let colored = if n.time.time_pct >= 30.0 {
+            color_wrap(metric, "31", opts)
+        } else if n.time.time_pct >= 15.0 {
+            color_wrap(metric, "33", opts)
+        } else {
+            color_wrap(metric, "2", opts)
+        }
+        out.push_str(colored)
+    } else {
+        out.push_str("  cost=")
+        out.push_str(fmt_num(n.cost.total))
+        out.push_str(" plan_rows=")
+        out.push_str(fmt_num(n.rows.planned))
+    }
+    for a in advices {
+        if a.node_id == .Some(n.id) {
+            let badge: str = " "
+            badge.push(severity_badge(a.severity))
+            let c_code = match a.severity {
+                .Critical => "31",
+                .Warn => "33",
+                .Info => "2",
+            }
+            out.push_str(color_wrap(badge, c_code, opts))
+        }
+    }
+    out.push_str("\n")
+    let ch_len = children[id.to_u64()].len()
+    for idx in 0..ch_len {
+        let last = idx + 1u64 == ch_len
+        render_tree_node(
+            nodes,
+            children,
+            advices,
+            is_analyzed,
+            children[id.to_u64()][idx],
+            child_prefix,
+            false,
+            last,
+            opts,
+            mut out,
+        )
+    }
+}
+
+pub fn render_analysis_table(plan: pgclot_core.model.AnalysisResult, opts: FormatOptions) -> str {
+    let out = std.text.Builder.new()
+    let s = plan.summary
+    if !plan.is_analyzed {
+        out.push_str("ESTIMATE ONLY (no ANALYZE)\n")
+    }
+    out.push_str("Exec: ")
+    out.push_str(if plan.is_analyzed { fmt_ms(s.execution_ms) } else { "n/a" })
+    out.push_str("  Plan: ")
+    out.push_str(fmt_ms(s.planning_ms))
+    if plan.has_buffers {
+        out.push_str("  Buffers: hit=")
+        out.push_u64(s.buffers.shared_hit)
+        out.push_str(" read=")
+        out.push_u64(s.buffers.shared_read)
+        out.push_str(" ratio=")
+        out.push_str(fmt_hit_ratio(s.buffers.shared_hit_ratio))
+        if s.buffers.temp_spill_bytes > 0u64 {
+            out.push_str(" spill=")
+            out.push_str(fmt_bytes(s.buffers.temp_spill_bytes))
+        }
+    }
+    if s.io_wall_ms > 0.0 {
+        out.push_str("  I/O wall: ")
+        out.push_str(fmt_ms(s.io_wall_ms))
+    }
+    if s.jit_ms > 0.0 {
+        out.push_str("  JIT: ")
+        out.push_str(fmt_ms(s.jit_ms))
+    }
+    out.push_str("  Nodes: ")
+    out.push_u64(s.node_count.to_u64())
+    out.push_str("  Advices: ")
+    out.push_u64(plan.advices.len())
+    out.push_str("\n\n")
+
+    // Plan tree
+    out.push_str("Plan Tree:\n")
+    if plan.nodes.len() > 0u64 {
+        let children: Vec<Vec<u32>> = []
+        for _ in 0..plan.nodes.len() {
+            let empty: Vec<u32> = []
+            children.push(empty)
+        }
+        for i in 0..plan.nodes.len() {
+            if plan.nodes[i].parent_id is .Some(pid) {
+                let p = pid.to_u64()
+                if p < children.len() {
+                    children[p].push(plan.nodes[i].id)
+                }
+            }
+        }
+        render_tree_node(
+            plan.nodes,
+            children,
+            plan.advices,
+            plan.is_analyzed,
+            plan.nodes[0].id,
+            "",
+            true,
+            true,
+            opts,
+            mut out,
+        )
+    }
+
+    // Top Bottlenecks
+    out.push_str("\nTop Bottlenecks:\n")
+    if plan.top_bottlenecks.len() == 0u64 {
+        out.push_str("  None.\n")
+    } else if plan.is_analyzed {
+        let w_node = 26u64
+        let w_tgt = 22u64
+        for b in plan.top_bottlenecks {
+            let nl: str = "#"
+            nl.push_u64(b.node_id.to_u64())
+            nl.push(" ")
+            nl.push(sanitize(b.node_type))
+            w_node = max_u64(w_node, std.text.char_count(nl))
+            w_tgt = max_u64(w_tgt, std.text.char_count(sanitize(b.target)))
+        }
+        out.push_str("  ")
+        out.push_str(pad_end("Node", w_node))
+        out.push_str(" ")
+        out.push_str(pad_end("Target", w_tgt))
+        out.push_str(" ")
+        out.push_str(pad_start("Exclusive", 11u64))
+        out.push_str(" ")
+        out.push_str(pad_start("% Time", 7u64))
+        out.push_str(" ")
+        out.push_str(pad_start("Bufs", 8u64))
+        out.push_str("\n")
+        for b in plan.top_bottlenecks {
+            let nl: str = "#"
+            nl.push_u64(b.node_id.to_u64())
+            nl.push(" ")
+            nl.push(sanitize(b.node_type))
+            let eb: str = ""
+            eb.push_u64(b.exclusive_buffers)
+            out.push_str("  ")
+            out.push_str(pad_end(nl, w_node))
+            out.push_str(" ")
+            out.push_str(pad_end(sanitize(b.target), w_tgt))
+            out.push_str(" ")
+            out.push_str(pad_start(fmt_ms(b.exclusive_ms), 11u64))
+            out.push_str(" ")
+            out.push_str(pad_start(fmt_pct(b.time_pct), 7u64))
+            out.push_str(" ")
+            out.push_str(pad_start(eb, 8u64))
+            out.push_str("\n")
+        }
+    } else {
+        let w_node = 26u64
+        let w_tgt = 22u64
+        for b in plan.top_bottlenecks {
+            let nl: str = "#"
+            nl.push_u64(b.node_id.to_u64())
+            nl.push(" ")
+            nl.push(sanitize(b.node_type))
+            w_node = max_u64(w_node, std.text.char_count(nl))
+            w_tgt = max_u64(w_tgt, std.text.char_count(sanitize(b.target)))
+        }
+        out.push_str("  ")
+        out.push_str(pad_end("Node", w_node))
+        out.push_str(" ")
+        out.push_str(pad_end("Target", w_tgt))
+        out.push_str(" ")
+        out.push_str(pad_start("Total Cost", 12u64))
+        out.push_str(" ")
+        out.push_str(pad_start("Plan Rows", 11u64))
+        out.push_str("\n")
+        for b in plan.top_bottlenecks {
+            let nl: str = "#"
+            nl.push_u64(b.node_id.to_u64())
+            nl.push(" ")
+            nl.push(sanitize(b.node_type))
+            let idx = b.node_id.to_u64()
+            let (cost_s, rows_s) = if idx < plan.nodes.len() {
+                (fmt_num(plan.nodes[idx].cost.total), fmt_num(plan.nodes[idx].rows.planned))
+            } else {
+                ("0", "0")
+            }
+            out.push_str("  ")
+            out.push_str(pad_end(nl, w_node))
+            out.push_str(" ")
+            out.push_str(pad_end(sanitize(b.target), w_tgt))
+            out.push_str(" ")
+            out.push_str(pad_start(cost_s, 12u64))
+            out.push_str(" ")
+            out.push_str(pad_start(rows_s, 11u64))
+            out.push_str("\n")
+        }
+    }
+
+    // Advice
+    out.push_str("\nAdvice:\n")
+    if plan.advices.len() == 0u64 {
+        out.push_str("  No issues detected.\n")
+    } else {
+        for a in plan.advices {
+            let c_code = match a.severity {
+                .Critical => "31",
+                .Warn => "33",
+                .Info => "2",
+            }
+            out.push_str("  ")
+            out.push_str(color_wrap(severity_badge(a.severity), c_code, opts))
+            out.push_str(" ")
+            out.push_str(sanitize(a.code))
+            out.push_str(" (")
+            match a.node_id {
+                .Some(nid) => {
+                    out.push_str("#")
+                    out.push_u64(nid.to_u64())
+                },
+                .None => out.push_str("plan"),
+            }
+            out.push_str(") ")
+            out.push_str(dash(opts))
+            out.push_str(" ")
+            out.push_str(sanitize(a.title))
+            out.push_str(": ")
+            out.push_str(sanitize(a.detail))
+            out.push_str("\n")
+        }
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Diff Markdown renderer
+// ---------------------------------------------------------------------------
+
+priv fn push_diff_md_row(
+    mut out: std.text.Builder,
+    label: str,
+    d: pgclot_core.model.MetricDelta,
+    is_ms: bool,
+) {
+    let a_s = if is_ms { fmt_ms(d.a) } else { fmt_num(d.a) }
+    let b_s = if is_ms { fmt_ms(d.b) } else { fmt_num(d.b) }
+    let d_s = if is_ms { fmt_signed_ms(d.delta) } else { fmt_signed_num(d.delta) }
+    let p_s = fmt_delta_pct(d.delta_pct)
+    out.push_str("| ")
+    out.push_str(escape_md_cell(label))
+    out.push_str(" | ")
+    out.push_str(escape_md_cell(a_s))
+    out.push_str(" | ")
+    out.push_str(escape_md_cell(b_s))
+    out.push_str(" | ")
+    out.push_str(escape_md_cell(d_s))
+    out.push_str(" | ")
+    out.push_str(escape_md_cell(p_s))
+    out.push_str(" |\n")
+}
+
+pub fn render_diff_md(diff: pgclot_core.model.DiffResult, opts: FormatOptions) -> str {
+    let out = std.text.Builder.new()
+    if diff.diff_mode == .Estimate {
+        out.push_str("> **ESTIMATE DIFF** ")
+        out.push_str(dash(opts))
+        out.push_str(" one or both plans lack ANALYZE; verdict is based on root_total_cost only.\n\n")
+    }
+    out.push_str("# pgclot Diff: ")
+    out.push_str(escape_md_cell(diff.a.ref_name))
+    out.push_str(" vs ")
+    out.push_str(escape_md_cell(diff.b.ref_name))
+    out.push_str("\n\n**Verdict:** `")
+    out.push_str(verdict_upper(diff.verdict))
+    out.push_str("`\n\n")
+
+    // Summary table
+    out.push_str("## Diff Summary\n\n")
+    out.push_str("| Metric | A | B | ")
+    out.push_str(delta_hdr(opts))
+    out.push_str(" | ")
+    out.push_str(delta_pct_hdr(opts))
+    out.push_str(" |\n")
+    out.push_str("| --- | --- | --- | --- | --- |\n")
+    let ds = diff.diff_summary
+    if diff.diff_mode == .Analyzed {
+        push_diff_md_row(mut out, "Execution Time", ds.execution_ms, true)
+        push_diff_md_row(mut out, "Planning Time", ds.planning_ms, true)
+        push_diff_md_row(mut out, "Total Buffers", ds.total_buffers, false)
+        push_diff_md_row(mut out, "Shared Read", ds.shared_read_blocks, false)
+        push_diff_md_row(mut out, "Temp Written", ds.temp_written_blocks, false)
+        push_diff_md_row(mut out, "Local Blocks", ds.local_blocks, false)
+        push_diff_md_row(mut out, "Root Rows", ds.root_rows_actual, false)
+        push_diff_md_row(mut out, "Total Cost", ds.root_total_cost, false)
+    } else {
+        push_diff_md_row(mut out, "Total Cost", ds.root_total_cost, false)
+        push_diff_md_row(mut out, "Planning Time", ds.planning_ms, true)
+        let rrp = pgclot_core.model.MetricDelta.compute(
+            diff.a.summary.root_rows_planned,
+            diff.b.summary.root_rows_planned,
+        )
+        push_diff_md_row(mut out, "Root Rows (planned)", rrp, false)
+    }
+
+    // Shape Changes
+    out.push_str("\n## Shape Changes\n\n")
+    if diff.shape_changes.len() == 0u64 {
+        out.push_str("None.\n")
+    } else {
+        for sc in diff.shape_changes {
+            let s = if opts.ascii {
+                std.text.replace(sc, "→", "->")
+            } else {
+                sc.clone()
+            }
+            let esc = escape_md_cell(s)
+            out.push_str("- ")
+            if esc.starts_with("- ") || esc.starts_with("+ ") {
+                out.push_str("\\")
+            }
+            out.push_str(esc)
+            out.push_str("\n")
+        }
+    }
+
+    // Advice Changes
+    out.push_str("\n## Advice Changes\n\n")
+    if diff.advice_added.len() == 0u64 && diff.advice_resolved.len() == 0u64 {
+        out.push_str("None.\n")
+    } else {
+        for ar in diff.advice_added {
+            out.push_str("- **+ ")
+            out.push_str(severity_badge(ar.severity))
+            out.push_str("** ")
+            out.push_str(escape_md_cell(ar.code))
+            out.push_str(" (")
+            match ar.node_id {
+                .Some(nid) => {
+                    out.push_str("#")
+                    out.push_u64(nid.to_u64())
+                },
+                .None => out.push_str("plan"),
+            }
+            out.push_str(")\n")
+        }
+        for ar in diff.advice_resolved {
+            out.push_str("- **- ")
+            out.push_str(severity_badge(ar.severity))
+            out.push_str("** ")
+            out.push_str(escape_md_cell(ar.code))
+            out.push_str(" (")
+            match ar.node_id {
+                .Some(nid) => {
+                    out.push_str("#")
+                    out.push_u64(nid.to_u64())
+                },
+                .None => out.push_str("plan"),
+            }
+            out.push_str(")\n")
+        }
+    }
+
+    // Top Regressions
+    out.push_str("\n## Top Regressions\n\n")
+    if diff.regressions.len() == 0u64 {
+        out.push_str("None.\n")
+    } else if diff.diff_mode == .Analyzed {
+        out.push_str("| Match | Node A | Node B | ")
+        out.push_str(delta_hdr(opts))
+        out.push_str(" Excl ms | ")
+        out.push_str(delta_hdr(opts))
+        out.push_str(" Buffers | Status |\n")
+        out.push_str("| --- | --- | --- | --- | --- | --- |\n")
+        for r in diff.regressions {
+            out.push_str("| ")
+            out.push_str(r.match_kind.as_str())
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(node_id_label(r.node_a_id, r.label_a)))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(node_id_label(r.node_b_id, r.label_b)))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(fmt_signed_ms(r.delta_exclusive_ms)))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(fmt_signed_i64(r.delta_exclusive_buffers)))
+            out.push_str(" | ")
+            out.push_str(r.status.as_str())
+            out.push_str(" |\n")
+        }
+    } else {
+        out.push_str("| Match | Node A | Node B | ")
+        out.push_str(delta_hdr(opts))
+        out.push_str(" Cost | Status |\n")
+        out.push_str("| --- | --- | --- | --- | --- |\n")
+        for r in diff.regressions {
+            let dc = lookup_node_cost(diff.plan_b_nodes, r.node_b_id)
+                - lookup_node_cost(diff.plan_a_nodes, r.node_a_id)
+            out.push_str("| ")
+            out.push_str(r.match_kind.as_str())
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(node_id_label(r.node_a_id, r.label_a)))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(node_id_label(r.node_b_id, r.label_b)))
+            out.push_str(" | ")
+            out.push_str(escape_md_cell(fmt_signed_num(dc)))
+            out.push_str(" | ")
+            out.push_str(r.status.as_str())
+            out.push_str(" |\n")
+        }
+    }
+
+    // Node Diffs
+    if diff.node_diffs.len() > 0u64 {
+        out.push_str("\n## Node Diffs\n\n")
+        if diff.diff_mode == .Analyzed {
+            out.push_str("| Match | Node A | Node B | ")
+            out.push_str(delta_hdr(opts))
+            out.push_str(" Excl ms | ")
+            out.push_str(delta_hdr(opts))
+            out.push_str(" Buffers | Status |\n")
+            out.push_str("| --- | --- | --- | --- | --- | --- |\n")
+            for r in diff.node_diffs {
+                out.push_str("| ")
+                out.push_str(r.match_kind.as_str())
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(node_id_label(r.node_a_id, r.label_a)))
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(node_id_label(r.node_b_id, r.label_b)))
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(fmt_signed_ms(r.delta_exclusive_ms)))
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(fmt_signed_i64(r.delta_exclusive_buffers)))
+                out.push_str(" | ")
+                out.push_str(r.status.as_str())
+                out.push_str(" |\n")
+            }
+        } else {
+            out.push_str("| Match | Node A | Node B | ")
+            out.push_str(delta_hdr(opts))
+            out.push_str(" Cost | Status |\n")
+            out.push_str("| --- | --- | --- | --- | --- |\n")
+            for r in diff.node_diffs {
+                let dc = lookup_node_cost(diff.plan_b_nodes, r.node_b_id)
+                    - lookup_node_cost(diff.plan_a_nodes, r.node_a_id)
+                out.push_str("| ")
+                out.push_str(r.match_kind.as_str())
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(node_id_label(r.node_a_id, r.label_a)))
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(node_id_label(r.node_b_id, r.label_b)))
+                out.push_str(" | ")
+                out.push_str(escape_md_cell(fmt_signed_num(dc)))
+                out.push_str(" | ")
+                out.push_str(r.status.as_str())
+                out.push_str(" |\n")
+            }
+        }
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Diff Table renderer
+// ---------------------------------------------------------------------------
+
+priv fn render_diff_rows_table(
+    rows: Vec<pgclot_core.model.NodeDiff>,
+    diff: pgclot_core.model.DiffResult,
+    mut out: std.text.Builder,
+) {
+    let w_match = 16u64
+    let w_a = 20u64
+    let w_b = 20u64
+    let w_d1 = if diff.diff_mode == .Analyzed { 11u64 } else { 11u64 }
+    let w_d2 = 8u64
+    for r in rows {
+        w_match = max_u64(w_match, std.text.char_count(r.match_kind.as_str()))
+        w_a = max_u64(w_a, std.text.char_count(sanitize(node_id_label(r.node_a_id, r.label_a))))
+        w_b = max_u64(w_b, std.text.char_count(sanitize(node_id_label(r.node_b_id, r.label_b))))
+        if diff.diff_mode == .Analyzed {
+            w_d1 = max_u64(w_d1, std.text.char_count(fmt_signed_ms(r.delta_exclusive_ms)))
+            w_d2 = max_u64(w_d2, std.text.char_count(fmt_signed_i64(r.delta_exclusive_buffers)))
+        } else {
+            let dc = lookup_node_cost(diff.plan_b_nodes, r.node_b_id)
+                - lookup_node_cost(diff.plan_a_nodes, r.node_a_id)
+            w_d1 = max_u64(w_d1, std.text.char_count(fmt_signed_num(dc)))
+        }
+    }
+    if diff.diff_mode == .Analyzed {
+        out.push_str("  ")
+        out.push_str(pad_end("Match", w_match))
+        out.push_str(" ")
+        out.push_str(pad_end("Node A", w_a))
+        out.push_str(" ")
+        out.push_str(pad_end("Node B", w_b))
+        out.push_str(" ")
+        out.push_str(pad_start("dExcl ms", w_d1))
+        out.push_str(" ")
+        out.push_str(pad_start("dBufs", w_d2))
+        out.push_str(" ")
+        out.push_str("Status\n")
+        for r in rows {
+            out.push_str("  ")
+            out.push_str(pad_end(r.match_kind.as_str(), w_match))
+            out.push_str(" ")
+            out.push_str(pad_end(sanitize(node_id_label(r.node_a_id, r.label_a)), w_a))
+            out.push_str(" ")
+            out.push_str(pad_end(sanitize(node_id_label(r.node_b_id, r.label_b)), w_b))
+            out.push_str(" ")
+            out.push_str(pad_start(fmt_signed_ms(r.delta_exclusive_ms), w_d1))
+            out.push_str(" ")
+            out.push_str(pad_start(fmt_signed_i64(r.delta_exclusive_buffers), w_d2))
+            out.push_str(" ")
+            out.push_str(r.status.as_str())
+            out.push_str("\n")
+        }
+    } else {
+        out.push_str("  ")
+        out.push_str(pad_end("Match", w_match))
+        out.push_str(" ")
+        out.push_str(pad_end("Node A", w_a))
+        out.push_str(" ")
+        out.push_str(pad_end("Node B", w_b))
+        out.push_str(" ")
+        out.push_str(pad_start("dCost", w_d1))
+        out.push_str(" ")
+        out.push_str("Status\n")
+        for r in rows {
+            let dc = lookup_node_cost(diff.plan_b_nodes, r.node_b_id)
+                - lookup_node_cost(diff.plan_a_nodes, r.node_a_id)
+            out.push_str("  ")
+            out.push_str(pad_end(r.match_kind.as_str(), w_match))
+            out.push_str(" ")
+            out.push_str(pad_end(sanitize(node_id_label(r.node_a_id, r.label_a)), w_a))
+            out.push_str(" ")
+            out.push_str(pad_end(sanitize(node_id_label(r.node_b_id, r.label_b)), w_b))
+            out.push_str(" ")
+            out.push_str(pad_start(fmt_signed_num(dc), w_d1))
+            out.push_str(" ")
+            out.push_str(r.status.as_str())
+            out.push_str("\n")
+        }
+    }
+}
+
+priv fn push_diff_tbl_row(
+    mut out: std.text.Builder,
+    label: str,
+    d: pgclot_core.model.MetricDelta,
+    is_ms: bool,
+) {
+    let a_s = if is_ms { fmt_ms(d.a) } else { fmt_num(d.a) }
+    let b_s = if is_ms { fmt_ms(d.b) } else { fmt_num(d.b) }
+    let d_s = if is_ms { fmt_signed_ms(d.delta) } else { fmt_signed_num(d.delta) }
+    let p_s = fmt_delta_pct(d.delta_pct)
+    out.push_str("  ")
+    out.push_str(pad_end(label, 20u64))
+    out.push_str(" ")
+    out.push_str(pad_start(a_s, 11u64))
+    out.push_str(" ")
+    out.push_str(pad_start(b_s, 11u64))
+    out.push_str(" ")
+    out.push_str(pad_start(d_s, 12u64))
+    out.push_str(" ")
+    out.push_str(pad_start(p_s, 9u64))
+    out.push_str("\n")
+}
+
+pub fn render_diff_table(diff: pgclot_core.model.DiffResult, opts: FormatOptions) -> str {
+    let out = std.text.Builder.new()
+    if diff.diff_mode == .Estimate {
+        out.push_str("=== ESTIMATE DIFF (cost-only; no ANALYZE metrics) ===\n")
+    }
+    out.push_str("Diff: ")
+    out.push_str(sanitize(diff.a.ref_name))
+    out.push_str(" vs ")
+    out.push_str(sanitize(diff.b.ref_name))
+    out.push_str("  Verdict: ")
+    let v_str = verdict_upper(diff.verdict)
+    let v_colored = match diff.verdict {
+        .Improved => color_wrap(v_str, "32", opts),
+        .Regressed => color_wrap(v_str, "31", opts),
+        .Mixed => color_wrap(v_str, "33", opts),
+        .Neutral => v_str,
+    }
+    out.push_str(v_colored)
+    out.push_str("\n\n")
+
+    // Diff Summary
+    out.push_str("Diff Summary:\n  ")
+    out.push_str(pad_end("Metric", 20u64))
+    out.push_str(" ")
+    out.push_str(pad_start("A", 11u64))
+    out.push_str(" ")
+    out.push_str(pad_start("B", 11u64))
+    out.push_str(" ")
+    out.push_str(pad_start(delta_hdr(opts), 12u64))
+    out.push_str(" ")
+    out.push_str(pad_start(delta_pct_hdr(opts), 9u64))
+    out.push_str("\n")
+    let ds = diff.diff_summary
+    if diff.diff_mode == .Analyzed {
+        push_diff_tbl_row(mut out, "Execution Time", ds.execution_ms, true)
+        push_diff_tbl_row(mut out, "Planning Time", ds.planning_ms, true)
+        push_diff_tbl_row(mut out, "Total Buffers", ds.total_buffers, false)
+        push_diff_tbl_row(mut out, "Shared Read", ds.shared_read_blocks, false)
+        push_diff_tbl_row(mut out, "Temp Written", ds.temp_written_blocks, false)
+        push_diff_tbl_row(mut out, "Local Blocks", ds.local_blocks, false)
+        push_diff_tbl_row(mut out, "Root Rows", ds.root_rows_actual, false)
+        push_diff_tbl_row(mut out, "Total Cost", ds.root_total_cost, false)
+    } else {
+        push_diff_tbl_row(mut out, "Total Cost", ds.root_total_cost, false)
+        push_diff_tbl_row(mut out, "Planning Time", ds.planning_ms, true)
+        let rrp = pgclot_core.model.MetricDelta.compute(
+            diff.a.summary.root_rows_planned,
+            diff.b.summary.root_rows_planned,
+        )
+        push_diff_tbl_row(mut out, "Root Rows (planned)", rrp, false)
+    }
+
+    // Shape Changes
+    out.push_str("\nShape Changes:\n")
+    if diff.shape_changes.len() == 0u64 {
+        out.push_str("  None.\n")
+    } else {
+        for sc in diff.shape_changes {
+            let s = if opts.ascii {
+                std.text.replace(sc, "→", "->")
+            } else {
+                sc.clone()
+            }
+            out.push_str("  - ")
+            out.push_str(sanitize(s))
+            out.push_str("\n")
+        }
+    }
+
+    // Advice Changes
+    out.push_str("\nAdvice Changes:\n")
+    if diff.advice_added.len() == 0u64 && diff.advice_resolved.len() == 0u64 {
+        out.push_str("  None.\n")
+    } else {
+        for ar in diff.advice_added {
+            out.push_str("  + ")
+            out.push_str(severity_badge(ar.severity))
+            out.push_str(" ")
+            out.push_str(sanitize(ar.code))
+            out.push_str(" (")
+            match ar.node_id {
+                .Some(nid) => {
+                    out.push_str("#")
+                    out.push_u64(nid.to_u64())
+                },
+                .None => out.push_str("plan"),
+            }
+            out.push_str(")\n")
+        }
+        for ar in diff.advice_resolved {
+            out.push_str("  - ")
+            out.push_str(severity_badge(ar.severity))
+            out.push_str(" ")
+            out.push_str(sanitize(ar.code))
+            out.push_str(" (")
+            match ar.node_id {
+                .Some(nid) => {
+                    out.push_str("#")
+                    out.push_u64(nid.to_u64())
+                },
+                .None => out.push_str("plan"),
+            }
+            out.push_str(")\n")
+        }
+    }
+
+    // Top Regressions
+    out.push_str("\nTop Regressions:\n")
+    if diff.regressions.len() == 0u64 {
+        out.push_str("  None.\n")
+    } else {
+        render_diff_rows_table(diff.regressions, diff, mut out)
+    }
+
+    // Node Diffs (same 5 blocks as Markdown per SPEC §2.6 / §B.4)
+    if diff.node_diffs.len() > 0u64 {
+        out.push_str("\nNode Diffs:\n")
+        render_diff_rows_table(diff.node_diffs, diff, mut out)
+    }
+    out.finish()
+}

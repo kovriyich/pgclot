@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & quick start
+    url: https://github.com/kovriyich/pgclot#readme
+    about: Installation, CLI examples, agent usage, and build instructions.
+  - name: Agent skill (SKILL.md)
+    url: https://github.com/kovriyich/pgclot/blob/main/skills/pgclot/SKILL.md
+    about: Instructions and JSON contract for using pgclot with AI coding agents.

@@ -1,0 +1,245 @@
+namespace pgclot_core.fingerprint
+
+priv const K256: [u32; 64] = [
+    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+]
+
+pub struct FingerprintResult {
+    pub fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+}
+
+@overflow(wrap)
+priv fn rotr(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+priv fn compress_block(h: [u32; 8], block: [u8], offset: u64) -> [u32; 8] {
+    let w: [u32; 64] = [0u32; 64]
+    for i in 0..16u64 {
+        let base = offset + i * 4u64
+        w[i] = (block[base].to_u32() << 24u32)
+            | (block[base + 1u64].to_u32() << 16u32)
+            | (block[base + 2u64].to_u32() << 8u32)
+            | block[base + 3u64].to_u32()
+    }
+    for i in 16..64u64 {
+        let s0 = rotr(w[i - 15u64], 7u32) ^ rotr(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1 = rotr(w[i - 2u64], 17u32) ^ rotr(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    }
+    let a = h[0]
+    let b = h[1]
+    let c = h[2]
+    let d = h[3]
+    let e = h[4]
+    let f = h[5]
+    let g = h[6]
+    let hh = h[7]
+    for i in 0..64u64 {
+        let big_s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
+        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+        let t1 = hh + big_s1 + ch + K256[i] + w[i]
+        let big_s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
+        let maj = (a & b) ^ (a & c) ^ (b & c)
+        let t2 = big_s0 + maj
+        hh = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+    }
+    let out: [u32; 8] = [
+        h[0] + a, h[1] + b, h[2] + c, h[3] + d,
+        h[4] + e, h[5] + f, h[6] + g, h[7] + hh,
+    ]
+    out
+}
+
+pub fn sha256(data: [u8]) -> [u8; 32] {
+    let len = data.len()
+    let padded_cap = ((len + 9u64 + 63u64) / 64u64) * 64u64
+    let padded = Vec.with_capacity<u8>(padded_cap)
+    for i in 0..len {
+        padded.push(data[i])
+    }
+    padded.push(0x80u8)
+    while padded.len() % 64u64 != 56u64 {
+        padded.push(0u8)
+    }
+    let bit_len = len * 8u64
+    for i in 0..8u64 {
+        let shift = (7u64 - i) * 8u64
+        padded.push((bit_len >> shift).to_u8())
+    }
+    let h: [u32; 8] = [
+        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+    ]
+    let total = padded.len()
+    let off = 0u64
+    while off < total {
+        h = compress_block(h, padded.view_of(), off)
+        off += 64u64
+    }
+    let bytes: [u8; 32] = [0u8; 32]
+    for i in 0..8u64 {
+        let base = i * 4u64
+        bytes[base] = (h[i] >> 24u32).to_u8()
+        bytes[base + 1u64] = (h[i] >> 16u32).to_u8()
+        bytes[base + 2u64] = (h[i] >> 8u32).to_u8()
+        bytes[base + 3u64] = h[i].to_u8()
+    }
+    bytes
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = sha256(data)
+    std.enc.hex_str(digest)
+}
+
+pub fn sha256_hex16(data: [u8]) -> str {
+    let full = sha256_hex(data)
+    let out: str = full[0u64..16u64].clone()
+    out
+}
+
+priv fn relations_fingerprint(base: Vec<str>, cte: Vec<str>, root_node_type: str) -> str {
+    let chosen: Vec<str> = []
+    if base.len() > 0u64 {
+        for s in base {
+            chosen.push(s.clone())
+        }
+    } else if cte.len() > 0u64 {
+        for s in cte {
+            chosen.push(s.clone())
+        }
+    } else {
+        let node_entry: str = "node:"
+        node_entry.push(root_node_type)
+        chosen.push(node_entry)
+    }
+    chosen.sort_by { a, b => std.text.cmp(a, b) }
+    let canonical: str = ""
+    let prev: str = ""
+    let first = true
+    for s in chosen {
+        if first || s != prev {
+            canonical.push(s)
+            canonical.push("\n")
+            prev = s.clone()
+            first = false
+        }
+    }
+    sha256_hex16(std.bytes.of_str(canonical))
+}
+
+priv fn relation_entry(schema: Option<str>, relation: str, alias: Option<str>) -> str {
+    let out: str = ""
+    out.push(schema ?? "")
+    out.push(".")
+    out.push(relation)
+    out.push(":")
+    out.push(alias ?? "")
+    out
+}
+
+priv fn cte_entry(cte_name: str, alias: Option<str>) -> str {
+    let out: str = "cte:"
+    out.push(cte_name)
+    out.push(":")
+    out.push(alias ?? "")
+    out
+}
+
+priv fn collect_raw(n: pgclot_core.model.RawNode, mut base: Vec<str>, mut cte: Vec<str>) {
+    let rel = n.relation_name ?? ""
+    if rel.len() > 0u64 {
+        base.push(relation_entry(n.schema, rel, n.alias))
+    } else if n.node_type == "CTE Scan" {
+        let cn = n.cte_name ?? ""
+        if cn.len() > 0u64 {
+            cte.push(cte_entry(cn, n.alias))
+        }
+    }
+    for ch in n.plans {
+        collect_raw(ch, mut base, mut cte)
+    }
+}
+
+priv fn sql_branch(sql: Option<str>) -> Option<str> {
+    let .Some(s) = sql else { return .None }
+    let normalized = pgclot_core.sql_lex.normalize_sql(s)
+    if normalized.len() > 0u64 {
+        .Some(sha256_hex16(std.bytes.of_str(normalized)))
+    } else {
+        .None
+    }
+}
+
+pub fn compute_query_fingerprint(
+    sql: Option<str>,
+    root: pgclot_core.model.RawPlanRoot,
+) -> FingerprintResult {
+    if sql_branch(sql) is .Some(fp) {
+        return FingerprintResult { fingerprint: fp, fp_source: .Sql }
+    }
+    let base: Vec<str> = []
+    let cte: Vec<str> = []
+    collect_raw(root.plan, mut base, mut cte)
+    FingerprintResult {
+        fingerprint: relations_fingerprint(base, cte, root.plan.node_type),
+        fp_source: .Relations,
+    }
+}
+
+pub fn compute_query_fingerprint_for_plan(
+    sql: Option<str>,
+    plan: pgclot_core.model.AnalysisResult,
+) -> FingerprintResult {
+    if sql_branch(sql) is .Some(fp) {
+        return FingerprintResult { fingerprint: fp, fp_source: .Sql }
+    }
+    let base: Vec<str> = []
+    let cte: Vec<str> = []
+    let root_type: str = ""
+    let idx = 0u64
+    for n in plan.nodes {
+        if idx == 0u64 {
+            root_type = n.node_type.clone()
+        }
+        let rel = n.relation ?? ""
+        if rel.len() > 0u64 {
+            base.push(relation_entry(n.schema, rel, n.alias))
+        } else if n.node_type == "CTE Scan" {
+            let cn = n.cte_name ?? ""
+            if cn.len() > 0u64 {
+                cte.push(cte_entry(cn, n.alias))
+            }
+        }
+        idx += 1u64
+    }
+    FingerprintResult {
+        fingerprint: relations_fingerprint(base, cte, root_type),
+        fp_source: .Relations,
+    }
+}

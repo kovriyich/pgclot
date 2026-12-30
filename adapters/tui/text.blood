@@ -1,0 +1,792 @@
+namespace pgclot.adapters.tui.text
+
+// Shared text-grid helpers for the TUI screens. Every screen builds a `Vec<Line>` (pure data, trivially
+// testable) and `render_lines` paints it into a `tui.View`.
+
+pub const C_DEF: u8    = 0u8   // explicit #f3f1ec/255 dark, #141415/233 light on TC/C256; default() ONLY on C16/Mono
+pub const C_RED: u8    = 1u8   // FG_CRIT (#ff5253 dark [#ff7373/210 on BG_SELECTED] / #c71924 light; C256: 203/124)
+pub const C_GREEN: u8  = 2u8   // FG_OK (#59d8ab dark / #006d52 light; C256: 115/22)
+pub const C_YELLOW: u8 = 3u8   // FG_WARN (#f7d15f dark / #805900 light; C256: 221/58)
+pub const C_BLUE: u8   = 4u8   // FG_INFO (#71bcfe dark / #2358b0 light; C256: 75/25)
+pub const C_CYAN: u8   = 6u8   // FG_TEAL (#5fd4c4 dark / #0a6b61 light; C256: 80/23)
+pub const C_GRAY: u8   = 8u8   // FG_MUTED (#aaacb6 dark / #58585c light; C256: 145/240; C16: Default+DIM)
+pub const C_FAINT: u8  = 9u8   // FG_FAINT (#5a5a62 dark / #9e9b93 light; C256: 240/247; promoted to C_GRAY on tint)
+pub const C_BLOOD: u8  = 10u8  // FG_BLOOD (#ff625f dark / #b71824 light; C256: 203/124; brand/cursor/keys)
+pub const C_SEVERE: u8 = 11u8  // FG_SEVERE (#fda16b dark / #9f440f light; C256: 215/88; high skew/MIXED)
+pub const C_BONE: u8   = 12u8  // FG_BONE (#f3f1ec dark / #141415 light; C256: 255/233; ink on tint)
+
+pub const BG_NONE: u8        = 0u8
+pub const BG_SELECTED: u8    = 1u8  // #521d21 dark / #fbdfdc light (C256: 52/224; C16/Mono -> reverse)
+pub const BG_TAB_ACTIVE: u8  = 2u8  // #521d21 dark / #fbdfdc light (C256: 52/224; C16/Mono -> reverse)
+pub const BG_RAISED: u8      = 3u8  // #232326 dark / #efede7 light (C256: 235/255; C16/Mono -> none)
+pub const BG_CRIT_TINT: u8   = 4u8  // #4a0410 dark / #fbdfdc light (C256: 52/224)
+pub const BG_OK_TINT: u8     = 5u8  // #1a3625 dark / #dcf1e2 light (C256: 22/194)
+pub const BG_WARN_TINT: u8   = 6u8  // #3f3009 dark / #fbefc6 light (C256: 58/230)
+pub const BG_SEVERE_TINT: u8 = 7u8  // #41240f dark / #fbe7d7 light (C256: 236/223)
+
+@derive(Copy)
+pub enum UiMsg {
+    Noop,
+}
+
+@derive(Copy)
+pub struct TextStyle {
+    pub fg: u8,
+    pub bg: u8,
+    pub bold: bool,
+    pub dim: bool,
+    pub underline: bool,
+}
+
+pub struct Seg {
+    pub text: str,
+    pub fg: u8,
+    pub bg: u8,
+    pub bold: bool,
+    pub dim: bool,
+    pub rev: bool,
+    pub underline: bool,
+}
+
+pub struct Line {
+    pub segs: Vec<Seg>,
+}
+
+pub fn Line.new() -> Line {
+    let segs: Vec<Seg> = []
+    Line { segs }
+}
+
+pub fn Line.plain(text: str) -> Line {
+    let l = Line.new()
+    l.add(text, C_DEF)
+    l
+}
+
+pub fn Line.add(mut l: Line, text: str, fg: u8) {
+    l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: false, dim: false, rev: false, underline: false })
+}
+
+pub fn Line.add_bold(mut l: Line, text: str, fg: u8) {
+    l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: true, dim: false, rev: false, underline: false })
+}
+
+pub fn Line.add_styled(mut l: Line, text: str, style: TextStyle) {
+    l.segs.push(Seg { text: sanitize(text), fg: style.fg, bg: style.bg, bold: style.bold, dim: style.dim, rev: false, underline: style.underline })
+}
+
+pub fn Line.add_pill(mut l: Line, text: str, fg: u8, bg: u8) {
+    l.segs.push(Seg { text: sanitize(text), fg, bg, bold: true, dim: false, rev: false, underline: false })
+}
+
+pub fn Line.add_dim(mut l: Line, text: str) {
+    l.segs.push(Seg { text: sanitize(text), fg: C_GRAY, bold: false, dim: true, rev: false, bg: BG_NONE, underline: false })
+}
+
+pub fn Line.width(l: Line) -> u64 {
+    let n = 0u64
+    for s in l.segs {
+        n += std.text.str_width(s.text)
+    }
+    n
+}
+
+/// Marks a fitted row as selected with `BG_SELECTED` (falls back to reverse on C16/Mono).
+pub fn Line.set_selected(mut l: Line) {
+    for s in mut l.segs {
+        s.bg = BG_SELECTED
+        if s.fg == C_DEF {
+            s.fg = C_BONE
+        } else if s.fg == C_FAINT {
+            s.fg = C_GRAY
+        }
+        s.dim = false
+    }
+}
+
+/// Sanitizes untrusted text for single-row terminal display via `terminal.push_sanitized`,
+/// stripping CSI/OSC escape sequences, C0/C1 controls, and BiDi overrides.
+pub fn sanitize(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    terminal.push_sanitized(mut buf, s, false)
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Display width in terminal columns (Unicode grapheme-aware).
+pub fn display_width(s: str) -> u64 {
+    std.text.str_width(s)
+}
+
+/// Prefix of `s` fitting within `n` display columns (never splits a grapheme cluster).
+pub fn clip(s: str, n: u64) -> str {
+    if n == 0u64 || s.len() == 0u64 {
+        return ""
+    }
+    let out = std.text.Builder.new()
+    let taken = 0u64
+    let pos = 0u64
+    let slen = s.len()
+    while pos < slen {
+        let next = std.text.next_grapheme(s, pos)
+        let g: str = s[pos..next]
+        let gw = std.text.grapheme_width(g)
+        if taken + gw > n {
+            break
+        }
+        out.push_str_range(s, pos, next - pos)
+        taken += gw
+        pos = next
+    }
+    out.finish()
+}
+
+/// `clip` then right-pad with spaces to exactly `n` display columns.
+pub fn pad_end(s: str, n: u64) -> str {
+    let clipped = clip(s, n)
+    let len = std.text.str_width(clipped)
+    if len >= n {
+        return clipped
+    }
+    let out = std.text.Builder.new()
+    out.push_str(clipped)
+    let i = len
+    while i < n {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    out.finish()
+}
+
+/// Left-pad `s` with spaces to at least `n` display columns (never clips numeric values).
+pub fn pad_start(s: str, n: u64) -> str {
+    let len = std.text.str_width(s)
+    if len >= n {
+        return s.clone()
+    }
+    let out = std.text.Builder.new()
+    let i = len
+    while i < n {
+        out.push_byte(' ')
+        i += 1u64
+    }
+    out.push_str(s)
+    out.finish()
+}
+
+/// A copy of `l` truncated / padded so its display width is exactly `width`.
+pub fn Line.fit(l: Line, width: u64) -> Line {
+    let out = Line.new()
+    if width == 0u64 {
+        return out
+    }
+    let used = 0u64
+    for s in l.segs {
+        if used >= width { break }
+        let room = width - used
+        let len = std.text.str_width(s.text)
+        if len > room {
+            let piece = clip(s.text, room)
+            let pw = std.text.str_width(piece)
+            if pw > 0u64 || piece.len() > 0u64 {
+                used += pw
+                out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, rev: s.rev, underline: s.underline })
+            }
+            break
+        }
+        let piece = s.text.clone()
+        if len > 0u64 || piece.len() > 0u64 {
+            used += len
+            out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, rev: s.rev, underline: s.underline })
+        }
+    }
+    if used < width {
+        out.segs.push(Seg { text: repeat(" ", width - used), fg: C_DEF, bg: BG_NONE, bold: false, dim: false, rev: false, underline: false })
+    }
+    out
+}
+
+/// Appends all segments of `b` after `a`.
+pub fn Line.append(mut a: Line, b: Line) {
+    for s in b.segs {
+        a.segs.push(Seg { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, rev: s.rev, underline: s.underline })
+    }
+}
+
+pub fn Line.clone_line(l: Line) -> Line {
+    let out = Line.new()
+    out.append(l)
+    out
+}
+
+/// Folds 1-column TUI Unicode chrome glyphs to 7-bit ASCII (preserving column alignment).
+priv fn ascii_fold_chrome(s: str) -> str {
+    let out = std.text.Builder.new()
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 0x2500u32 || cp == 0x2014u32 {
+            out.push_byte('-')
+        } else if cp == 0x2502u32 || cp == 0x258Eu32 {
+            out.push_byte('|')
+        } else if cp == 0x2514u32 || cp == 0x251Cu32 || cp == 0x253Cu32 || cp == 0x2713u32 {
+            out.push_byte('+')
+        } else if cp == 0x2588u32 {
+            out.push_byte('#')
+        } else if cp == 0x00B7u32 {
+            out.push_byte('.')
+        } else if cp == 0x00BBu32 || cp == 0x25B6u32 {
+            out.push_byte('>')
+        } else if cp == 0x2191u32 || cp == 0x25B2u32 {
+            out.push_byte('^')
+        } else if cp == 0x2193u32 || cp == 0x25BCu32 {
+            out.push_byte('v')
+        } else if cp == 0x2022u32 || cp == 0x25C6u32 || cp == 0x25CFu32 {
+            out.push_byte('*')
+        } else if cp == 0x0394u32 {
+            out.push_byte('d')
+        } else {
+            let _ = out.push_scalar(cp)
+        }
+    }
+    out.finish()
+}
+
+pub fn Line.to_ascii(l: Line) -> Line {
+    let out = Line.new()
+    for s in l.segs {
+        out.segs.push(Seg {
+            text: ascii_fold_chrome(s.text),
+            fg: s.fg,
+            bg: s.bg,
+            bold: s.bold,
+            dim: s.dim,
+            rev: s.rev,
+            underline: s.underline,
+        })
+    }
+    out
+}
+
+pub fn lower(s: str) -> str {
+    let out = std.text.Builder.new()
+    for ch in s.chars() {
+        let cp: u32 = ch
+        let c: u32 = if cp >= 65u32 && cp <= 90u32 {
+            cp + 32u32
+        } else if cp >= 1040u32 && cp <= 1071u32 {
+            cp + 32u32
+        } else if cp == 1025u32 {
+            1105u32
+        } else {
+            cp
+        }
+        let _ = out.push_scalar(c)
+    }
+    out.finish()
+}
+
+// ---------------------------------------------------------------------------------------------
+// number formatting (delegated to `pgclot_core.format_md`; never NaN / inf / -0 / +0.00)
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_zero_digits(s: str, start: u64) -> bool {
+    let i = start
+    let saw_digit = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '0' {
+            saw_digit = true
+        } else if b != '.' {
+            return false
+        }
+        i += 1u64
+    }
+    saw_digit
+}
+
+pub fn fmt_fixed(x: f64, decimals: u8) -> str {
+    if !std.f64.is_finite(x) {
+        return "n/a"
+    }
+    pgclot_core.format_md.fmt_fixed(x, decimals)
+}
+
+pub fn fmt_signed_fixed(x: f64, decimals: u8) -> str {
+    if !std.f64.is_finite(x) {
+        return "n/a"
+    }
+    let s = pgclot_core.format_md.fmt_fixed(x, decimals)
+    if x > 0.0 && !is_zero_digits(s, 0u64) {
+        let out: str = "+"
+        out.push(s)
+        return out
+    }
+    s
+}
+
+pub fn fmt_ms(ms: f64) -> str {
+    if !std.f64.is_finite(ms) {
+        return "n/a"
+    }
+    pgclot_core.format_md.fmt_ms(ms)
+}
+
+pub fn fmt_signed_ms(ms: f64) -> str {
+    if !std.f64.is_finite(ms) {
+        return "n/a"
+    }
+    pgclot_core.format_md.fmt_signed_ms(ms)
+}
+
+pub fn fmt_pct(p: f64) -> str {
+    if !std.f64.is_finite(p) {
+        return "n/a"
+    }
+    pgclot_core.format_md.fmt_pct(p)
+}
+
+pub fn fmt_delta_pct(opt: Option<f64>) -> str {
+    pgclot_core.format_md.fmt_delta_pct(opt)
+}
+
+pub fn fmt_signed_i64(v: i64) -> str {
+    pgclot_core.format_md.fmt_signed_i64(v)
+}
+
+pub fn fmt_bytes(bytes: u64) -> str {
+    pgclot_core.format_md.fmt_bytes(bytes)
+}
+
+pub fn fmt_u64(v: u64) -> str {
+    let out: str = ""
+    out.push_u64(v)
+    out
+}
+
+pub fn fmt_opt_f(v: Option<f64>, decimals: u8) -> str {
+    match v {
+        .Some(x) => fmt_fixed(x, decimals),
+        .None => "n/a",
+    }
+}
+
+/// Unified 1-decimal skew formatting (never `"n/ax"`).
+pub fn fmt_skew(f: f64) -> str {
+    if !std.f64.is_finite(f) {
+        return "-"
+    }
+    "${fmt_fixed(f, 1u8)}x"
+}
+
+/// Unified skew color tiers across Tree row, Inspector, and Advice table.
+pub fn skew_color(f: f64) -> u8 {
+    if !std.f64.is_finite(f) {
+        return C_FAINT
+    }
+    if f >= 50.0 {
+        C_RED
+    } else if f >= 10.0 {
+        C_SEVERE
+    } else if f >= 2.0 {
+        C_YELLOW
+    } else {
+        C_GRAY
+    }
+}
+
+pub fn repeat(s: str, n: u64) -> str {
+    if n == 0u64 || s.len() == 0u64 {
+        return ""
+    }
+    let out = std.text.Builder.new()
+    let i = 0u64
+    while i < n {
+        out.push_str(s)
+        i += 1u64
+    }
+    out.finish()
+}
+
+/// A faint horizontal hairline rule of `cols` box-drawing dashes.
+pub fn hairline(cols: u64) -> Line {
+    let l = Line.new()
+    l.add(repeat("─", cols), C_FAINT)
+    l
+}
+
+/// Grapheme-aware display-width word wrap of `s` into lines of at most `width` display columns.
+pub fn wrap_text(s: str, width: u64) -> Vec<str> {
+    let clean = sanitize(s)
+    let w = if width == 0u64 { 1u64 } else { width }
+    let out: Vec<str> = []
+    if std.text.str_width(clean) <= w {
+        out.push(clean)
+        return out
+    }
+    let cur = std.text.Builder.new()
+    let cur_w = 0u64
+    let word_start = 0u64
+    let word_end = 0u64
+    let word_w = 0u64
+    let pos = 0u64
+    let slen = clean.len()
+    while pos < slen {
+        let next = std.text.next_grapheme(clean, pos)
+        let g: str = clean[pos..next]
+        let is_space = next - pos == 1u64 && clean.byte(pos) == ' '
+        if is_space {
+            if word_end > word_start {
+                if cur_w == 0u64 {
+                    cur.push_str_range(clean, word_start, word_end - word_start)
+                    cur_w = word_w
+                } else if cur_w + 1u64 + word_w <= w {
+                    cur.push_byte(' ')
+                    cur.push_str_range(clean, word_start, word_end - word_start)
+                    cur_w += 1u64 + word_w
+                } else {
+                    out.push(cur.finish())
+                    cur = std.text.Builder.new()
+                    cur.push_str_range(clean, word_start, word_end - word_start)
+                    cur_w = word_w
+                }
+                word_start = next
+                word_end = next
+                word_w = 0u64
+            } else {
+                word_start = next
+                word_end = next
+            }
+        } else {
+            let gw = std.text.grapheme_width(g)
+            if word_w + gw > w {
+                if cur_w > 0u64 {
+                    out.push(cur.finish())
+                    cur = std.text.Builder.new()
+                    cur_w = 0u64
+                }
+                if word_end > word_start {
+                    let chunk = std.text.Builder.new()
+                    chunk.push_str_range(clean, word_start, word_end - word_start)
+                    out.push(chunk.finish())
+                    word_start = pos
+                    word_end = pos
+                    word_w = 0u64
+                }
+                if gw > w {
+                    // Single wide grapheme exceeds line width (e.g. CJK in width 1): emit alone.
+                    let single = std.text.Builder.new()
+                    single.push_str_range(clean, pos, next - pos)
+                    out.push(single.finish())
+                    word_start = next
+                    word_end = next
+                    word_w = 0u64
+                    pos = next
+                    continue
+                }
+            }
+            if word_end == word_start {
+                word_start = pos
+            }
+            word_end = next
+            word_w += gw
+        }
+        pos = next
+    }
+    if word_end > word_start {
+        if cur_w == 0u64 {
+            cur.push_str_range(clean, word_start, word_end - word_start)
+            out.push(cur.finish())
+        } else if cur_w + 1u64 + word_w <= w {
+            cur.push_byte(' ')
+            cur.push_str_range(clean, word_start, word_end - word_start)
+            out.push(cur.finish())
+        } else {
+            out.push(cur.finish())
+            let tail = std.text.Builder.new()
+            tail.push_str_range(clean, word_start, word_end - word_start)
+            out.push(tail.finish())
+        }
+    } else if cur_w > 0u64 {
+        out.push(cur.finish())
+    }
+    if out.is_empty() {
+        out.push("")
+    }
+    out
+}
+
+pub fn fmt_compact_ms(ms: f64) -> str {
+    if !std.f64.is_finite(ms) { return "n/a" }
+    let a = if ms < 0.0 { -ms } else { ms }
+    if a >= 999.5 {
+        let dec: u8 = if a >= 99_950.0 { 0u8 } else if a >= 9_995.0 { 1u8 } else { 2u8 }
+        let s = fmt_fixed(ms / 1000.0, dec)
+        s.push(" s")
+        return s
+    }
+    if a >= 99.95 {
+        let s = fmt_fixed(ms, 0u8)
+        s.push(" ms")
+        return s
+    }
+    let s = fmt_fixed(ms, 1u8)
+    s.push(" ms")
+    s
+}
+
+pub fn fmt_compact_u64(v: u64) -> str {
+    if v >= 999_500_000u64 {
+        let dec: u8 = if v >= 9_950_000_000u64 { 0u8 } else { 1u8 }
+        let s = fmt_fixed(v.to_f64() / 1_000_000_000.0, dec)
+        s.push("G")
+        return s
+    }
+    if v >= 999_500u64 {
+        let dec: u8 = if v >= 9_950_000u64 { 0u8 } else { 1u8 }
+        let s = fmt_fixed(v.to_f64() / 1_000_000.0, dec)
+        s.push("M")
+        return s
+    }
+    if v >= 9_950u64 {
+        let s = fmt_fixed(v.to_f64() / 1000.0, 0u8)
+        s.push("k")
+        return s
+    }
+    if v >= 1000u64 {
+        let s = fmt_fixed(v.to_f64() / 1000.0, 1u8)
+        s.push("k")
+        return s
+    }
+    fmt_u64(v)
+}
+
+pub fn fmt_compact_f64(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "n/a" }
+    let a = if v < 0.0 { -v } else { v }
+    if a >= 999_500_000.0 {
+        let dec: u8 = if a >= 9_950_000_000.0 { 0u8 } else { 1u8 }
+        let s = fmt_fixed(v / 1_000_000_000.0, dec)
+        s.push("G")
+        return s
+    }
+    if a >= 999_500.0 {
+        let dec: u8 = if a >= 9_950_000.0 { 0u8 } else { 1u8 }
+        let s = fmt_fixed(v / 1_000_000.0, dec)
+        s.push("M")
+        return s
+    }
+    if a >= 9_950.0 {
+        let s = fmt_fixed(v / 1000.0, 0u8)
+        s.push("k")
+        return s
+    }
+    if a >= 1000.0 {
+        let s = fmt_fixed(v / 1000.0, 1u8)
+        s.push("k")
+        return s
+    }
+    fmt_fixed(v, 0u8)
+}
+
+// ---------------------------------------------------------------------------------------------
+// paint (Blood Ecosystem Semantic Palette)
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_light(mode: ui.tokens.Theme) -> bool {
+    match mode {
+        .Light => true,
+        _ => false,
+    }
+}
+
+priv fn fg_truecolor(fg: u8, bg: u8, light: bool) -> ui.tokens.PackedColor {
+    if light {
+        match fg {
+            1u8  => ui.tokens.PackedColor.hex(0xc71924u32), // CRIT
+            2u8  => ui.tokens.PackedColor.hex(0x006d52u32), // OK
+            3u8  => ui.tokens.PackedColor.hex(0x805900u32), // WARN
+            4u8  => ui.tokens.PackedColor.hex(0x2358b0u32), // INFO
+            6u8  => ui.tokens.PackedColor.hex(0x0a6b61u32), // TEAL
+            8u8  => ui.tokens.PackedColor.hex(0x58585cu32), // MUTED
+            9u8  => ui.tokens.PackedColor.hex(0x9e9b93u32), // FAINT
+            10u8 => ui.tokens.PackedColor.hex(0xb71824u32), // BLOOD
+            11u8 => ui.tokens.PackedColor.hex(0x9f440fu32), // SEVERE
+            _    => ui.tokens.PackedColor.hex(0x141415u32), // DEF / BONE
+        }
+    } else {
+        match fg {
+            1u8  => if bg == BG_SELECTED { ui.tokens.PackedColor.hex(0xff7373u32) } else { ui.tokens.PackedColor.hex(0xff5253u32) },
+            2u8  => ui.tokens.PackedColor.hex(0x59d8abu32), // OK
+            3u8  => ui.tokens.PackedColor.hex(0xf7d15fu32), // WARN
+            4u8  => ui.tokens.PackedColor.hex(0x71bcfeu32), // INFO
+            6u8  => ui.tokens.PackedColor.hex(0x5fd4c4u32), // TEAL
+            8u8  => ui.tokens.PackedColor.hex(0xaaacb6u32), // MUTED
+            9u8  => ui.tokens.PackedColor.hex(0x5a5a62u32), // FAINT
+            10u8 => ui.tokens.PackedColor.hex(0xff625fu32), // BLOOD
+            11u8 => ui.tokens.PackedColor.hex(0xfda16bu32), // SEVERE
+            _    => ui.tokens.PackedColor.hex(0xf3f1ecu32), // DEF / BONE
+        }
+    }
+}
+
+priv fn bg_truecolor(bg: u8, light: bool) -> ui.tokens.PackedColor {
+    if light {
+        match bg {
+            1u8 => ui.tokens.PackedColor.hex(0xfbdfdcu32), // SELECTED
+            2u8 => ui.tokens.PackedColor.hex(0xfbdfdcu32), // TAB_ACTIVE
+            3u8 => ui.tokens.PackedColor.hex(0xefede7u32), // RAISED
+            4u8 => ui.tokens.PackedColor.hex(0xfbdfdcu32), // CRIT_TINT
+            5u8 => ui.tokens.PackedColor.hex(0xdcf1e2u32), // OK_TINT
+            6u8 => ui.tokens.PackedColor.hex(0xfbefc6u32), // WARN_TINT
+            7u8 => ui.tokens.PackedColor.hex(0xfbe7d7u32), // SEVERE_TINT
+            _   => ui.tokens.PackedColor.default(),
+        }
+    } else {
+        match bg {
+            1u8 => ui.tokens.PackedColor.hex(0x521d21u32), // SELECTED
+            2u8 => ui.tokens.PackedColor.hex(0x521d21u32), // TAB_ACTIVE
+            3u8 => ui.tokens.PackedColor.hex(0x232326u32), // RAISED
+            4u8 => ui.tokens.PackedColor.hex(0x4a0410u32), // CRIT_TINT
+            5u8 => ui.tokens.PackedColor.hex(0x1a3625u32), // OK_TINT
+            6u8 => ui.tokens.PackedColor.hex(0x3f3009u32), // WARN_TINT
+            7u8 => ui.tokens.PackedColor.hex(0x41240fu32), // SEVERE_TINT
+            _   => ui.tokens.PackedColor.default(),
+        }
+    }
+}
+
+priv fn fg_c256(fg: u8, bg: u8, light: bool) -> ui.tokens.PackedColor {
+    if light {
+        match fg {
+            1u8  => ui.tokens.PackedColor.palette(124u8),
+            2u8  => ui.tokens.PackedColor.palette(22u8),
+            3u8  => ui.tokens.PackedColor.palette(58u8),
+            4u8  => ui.tokens.PackedColor.palette(25u8),
+            6u8  => ui.tokens.PackedColor.palette(23u8),
+            8u8  => ui.tokens.PackedColor.palette(240u8),
+            9u8  => ui.tokens.PackedColor.palette(247u8),
+            10u8 => ui.tokens.PackedColor.palette(124u8),
+            11u8 => ui.tokens.PackedColor.palette(88u8),
+            _    => ui.tokens.PackedColor.palette(233u8),
+        }
+    } else {
+        match fg {
+            1u8  => if bg == BG_SELECTED { ui.tokens.PackedColor.palette(210u8) } else { ui.tokens.PackedColor.palette(203u8) },
+            2u8  => ui.tokens.PackedColor.palette(115u8),
+            3u8  => ui.tokens.PackedColor.palette(221u8),
+            4u8  => ui.tokens.PackedColor.palette(75u8),
+            6u8  => ui.tokens.PackedColor.palette(80u8),
+            8u8  => ui.tokens.PackedColor.palette(145u8),
+            9u8  => ui.tokens.PackedColor.palette(240u8),
+            10u8 => ui.tokens.PackedColor.palette(203u8),
+            11u8 => ui.tokens.PackedColor.palette(215u8),
+            _    => ui.tokens.PackedColor.palette(255u8),
+        }
+    }
+}
+
+priv fn bg_c256(bg: u8, light: bool) -> ui.tokens.PackedColor {
+    if light {
+        match bg {
+            1u8 => ui.tokens.PackedColor.palette(224u8),
+            2u8 => ui.tokens.PackedColor.palette(224u8),
+            3u8 => ui.tokens.PackedColor.palette(255u8),
+            4u8 => ui.tokens.PackedColor.palette(224u8),
+            5u8 => ui.tokens.PackedColor.palette(194u8),
+            6u8 => ui.tokens.PackedColor.palette(230u8),
+            7u8 => ui.tokens.PackedColor.palette(223u8),
+            _   => ui.tokens.PackedColor.default(),
+        }
+    } else {
+        match bg {
+            1u8 => ui.tokens.PackedColor.palette(52u8),
+            2u8 => ui.tokens.PackedColor.palette(52u8),
+            3u8 => ui.tokens.PackedColor.palette(235u8),
+            4u8 => ui.tokens.PackedColor.palette(52u8),
+            5u8 => ui.tokens.PackedColor.palette(22u8),
+            6u8 => ui.tokens.PackedColor.palette(58u8),
+            7u8 => ui.tokens.PackedColor.palette(236u8),
+            _   => ui.tokens.PackedColor.default(),
+        }
+    }
+}
+
+priv fn resolve_seg(mode: ui.tokens.Theme, depth: std.sys.ColorDepth, sg: Seg) -> tui.TextOptions {
+    let eff_fg = if sg.bg != BG_NONE {
+        if sg.fg == C_DEF { C_BONE } else if sg.fg == C_FAINT { C_GRAY } else { sg.fg }
+    } else {
+        sg.fg
+    }
+    let light = is_light(mode)
+    match depth {
+        .Truecolor => tui.TextOptions {
+            foreground: fg_truecolor(eff_fg, sg.bg, light),
+            background: bg_truecolor(sg.bg, light),
+            bold: sg.bold,
+            dim: sg.dim && sg.bg == BG_NONE,
+            reverse: sg.rev,
+            underline: sg.underline,
+        },
+        .C256 => tui.TextOptions {
+            foreground: fg_c256(eff_fg, sg.bg, light),
+            background: bg_c256(sg.bg, light),
+            bold: sg.bold,
+            dim: sg.dim && sg.bg == BG_NONE,
+            reverse: sg.rev,
+            underline: sg.underline,
+        },
+        .C16 => {
+            let fg_c16 = match eff_fg {
+                1u8  => ui.tokens.PackedColor.ansi(1u8),
+                2u8  => ui.tokens.PackedColor.ansi(2u8),
+                3u8  => ui.tokens.PackedColor.ansi(3u8),
+                4u8  => ui.tokens.PackedColor.ansi(4u8),
+                6u8  => ui.tokens.PackedColor.ansi(6u8),
+                10u8 => ui.tokens.PackedColor.ansi(1u8),
+                11u8 => ui.tokens.PackedColor.ansi(3u8),
+                _    => ui.tokens.PackedColor.default(),
+            }
+            let dim_c16 = sg.dim || eff_fg == C_GRAY || eff_fg == C_FAINT
+            let rev_c16 = sg.rev || sg.bg == BG_SELECTED || sg.bg == BG_TAB_ACTIVE
+            tui.TextOptions {
+                foreground: fg_c16,
+                background: ui.tokens.PackedColor.default(),
+                bold: sg.bold,
+                dim: dim_c16 && !rev_c16,
+                reverse: rev_c16,
+                underline: sg.underline,
+            }
+        },
+        _ => {
+            // Mono / NO_COLOR: strictly attribute-only (zero color escapes)
+            let rev_mono = sg.rev || sg.bg == BG_SELECTED || sg.bg == BG_TAB_ACTIVE
+            let dim_mono = sg.dim || eff_fg == C_FAINT
+            tui.TextOptions {
+                foreground: ui.tokens.PackedColor.default(),
+                background: ui.tokens.PackedColor.default(),
+                bold: sg.bold,
+                dim: dim_mono && !rev_mono,
+                reverse: rev_mono,
+                underline: sg.underline,
+            }
+        },
+    }
+}
+
+/// Paints one terminal row per `Line` (top to bottom) into `v`.
+pub fn render_lines(mut v: tui.View<UiMsg>, lines: Vec<Line>) {
+    let th = v.theme()
+    let mode = th.mode
+    let depth = th.depth
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        for ln in lines {
+            v.row { mut v =>
+                if ln.segs.is_empty() {
+                    v.text(" ")
+                }
+                for sg in ln.segs {
+                    v.text_untrusted(sg.text, resolve_seg(mode, depth, sg))
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,93 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Hash Join",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.0,
+      "Total Cost": 100.0,
+      "Plan Rows": 1000.0,
+      "Plan Width": 32,
+      "Actual Startup Time": 0.01,
+      "Actual Total Time": 30.0,
+      "Actual Rows": 500.0,
+      "Actual Loops": 1,
+      "Join Type": "Inner",
+      "Hash Cond": "(o.user_id = u.id)",
+      "Output": [
+        "o.id",
+        "u.email"
+      ],
+      "Plans": [
+        {
+          "Node Type": "Seq Scan",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.0,
+          "Total Cost": 100.0,
+          "Plan Rows": 1000.0,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 4.0,
+          "Actual Rows": 10.0,
+          "Actual Loops": 1,
+          "Parent Relationship": "Outer",
+          "Relation Name": "users",
+          "Schema": "public",
+          "Alias": "u",
+          "Filter": "(u.email = 'a@example.com'::text)",
+          "Output": [
+            "id",
+            "email"
+          ],
+          "Shared Hit Blocks": 40,
+          "Shared Read Blocks": 5,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        },
+        {
+          "Node Type": "Seq Scan",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.0,
+          "Total Cost": 100.0,
+          "Plan Rows": 1000.0,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 15.0,
+          "Actual Rows": 500.0,
+          "Actual Loops": 1,
+          "Parent Relationship": "Inner",
+          "Relation Name": "orders",
+          "Schema": "public",
+          "Alias": "o",
+          "Filter": "(o.user_id = u.id)",
+          "Output": [
+            "id",
+            "user_id"
+          ],
+          "Shared Hit Blocks": 100,
+          "Shared Read Blocks": 20,
+          "Shared Dirtied Blocks": 0,
+          "Shared Written Blocks": 0,
+          "Local Hit Blocks": 0,
+          "Local Read Blocks": 0,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 0,
+          "Temp Written Blocks": 0
+        }
+      ],
+      "Shared Read Blocks": 25,
+      "Shared Hit Blocks": 140
+    },
+    "Planning Time": 0.4,
+    "Execution Time": 35.0
+  }
+]

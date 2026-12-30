@@ -1,0 +1,426 @@
+namespace pgclot.adapters.tui.view_history
+
+// Screen 4: history picker with fuzzy search (`pkg/fuzzy`), A/B marks, fingerprint grouping, and
+// retryable tri-state load status.
+
+pub const EMPTY_HINT: str = "History is empty. Save runs with 'pgclot analyze --save' or 'pgclot run --save'."
+pub const MARK_HINT: str = "Mark both [a] and [b] first, then press [d]"
+
+@derive(Eq)
+pub enum HistoryLoadStatus {
+    NotLoaded,
+    Loaded,
+    Failed { message: str },
+}
+
+pub struct HistoryViewState {
+    pub all_runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>,
+    pub load_status: HistoryLoadStatus,
+    pub filtered_indices: Vec<u64>,
+    pub filter_query: str,
+    pub selected_idx: u64,
+    pub scroll_offset: u64,
+    pub marked_a_run_id: Option<i64>,
+    pub marked_b_run_id: Option<i64>,
+    pub viewport_rows: u64,
+    pub hint: str,
+}
+
+pub fn HistoryViewState.empty() -> HistoryViewState {
+    HistoryViewState {
+        all_runs: [],
+        load_status: HistoryLoadStatus.NotLoaded,
+        filtered_indices: [],
+        filter_query: "",
+        selected_idx: 0u64,
+        scroll_offset: 0u64,
+        marked_a_run_id: Option.None,
+        marked_b_run_id: Option.None,
+        viewport_rows: 10u64,
+        hint: "",
+    }
+}
+
+pub fn HistoryViewState.from_runs(move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) -> HistoryViewState {
+    let s = HistoryViewState.empty()
+    s.load(move runs)
+    s
+}
+
+priv fn hay_of(r: pgclot.adapters.store_bsqlite_ops.RunSummaryRow) -> str {
+    "#${r.id} ${r.query_fingerprint} ${r.fp_source.as_str()} ${std.text.join(r.tags, " ")} ${r.label} ${r.pg_version} ${r.git_rev}"
+}
+
+/// Replaces the run list (keeps marks, resets cursor).
+pub fn HistoryViewState.load(mut s: HistoryViewState, move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) {
+    s.all_runs = runs
+    s.load_status = HistoryLoadStatus.Loaded
+    s.selected_idx = 0u64
+    s.scroll_offset = 0u64
+    s.refilter()
+}
+
+pub fn HistoryViewState.fail_load(mut s: HistoryViewState, message: str) {
+    s.load_status = HistoryLoadStatus.Failed { message: pgclot.adapters.tui.text.sanitize(message) }
+}
+
+priv fn cmp_u64_asc(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64_desc(a: i64, b: i64) -> Ordering {
+    if a > b { .Less } else if a < b { .Greater } else { .Equal }
+}
+
+/// Recomputes `filtered_indices` in O(N log N) (grouped by fingerprint, or fuzzy-ranked when filtered).
+pub fn HistoryViewState.refilter(mut s: HistoryViewState) {
+    let out: Vec<u64> = []
+    let n = s.all_runs.len()
+    if s.filter_query.len() == 0u64 {
+        let newest = std.BTreeMap.new<str, i64>()
+        let i = 0u64
+        while i < n {
+            let fp = s.all_runs[i].query_fingerprint
+            let ts = s.all_runs[i].created_at_ns
+            match newest.get_cloned(fp) {
+                .Some(prev) => {
+                    if ts > prev { newest.insert(fp.clone(), ts) }
+                },
+                .None => newest.insert(fp.clone(), ts),
+            }
+            out.push(i)
+            i += 1u64
+        }
+        out.sort_by { a, b =>
+            let fa = s.all_runs[a].query_fingerprint
+            let fb = s.all_runs[b].query_fingerprint
+            let na = newest.get_cloned(fa) ?? 0i64
+            let nb = newest.get_cloned(fb) ?? 0i64
+            let c1 = cmp_i64_desc(na, nb)
+            if c1 != .Equal {
+                c1
+            } else if fa < fb {
+                .Less
+            } else if fa > fb {
+                .Greater
+            } else {
+                let c2 = cmp_i64_desc(s.all_runs[a].created_at_ns, s.all_runs[b].created_at_ns)
+                if c2 != .Equal { c2 } else { cmp_u64_asc(a, b) }
+            }
+        }
+    } else {
+        let mt = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+        let needle: [u8] = s.filter_query
+        let scored: Vec<(u64, i64)> = []
+        let i = 0u64
+        while i < n {
+            let hay_s = hay_of(s.all_runs[i])
+            let hay: [u8] = hay_s
+            if mt.score_only(needle, hay) is .Some(sc) {
+                scored.push((i, sc))
+            }
+            i += 1u64
+        }
+        scored.sort_by { a, b =>
+            let c1 = cmp_i64_desc(a.1, b.1)
+            if c1 != .Equal {
+                c1
+            } else {
+                let c2 = cmp_i64_desc(s.all_runs[a.0].created_at_ns, s.all_runs[b.0].created_at_ns)
+                if c2 != .Equal { c2 } else { cmp_u64_asc(a.0, b.0) }
+            }
+        }
+        for pair in scored {
+            out.push(pair.0)
+        }
+    }
+    s.filtered_indices = out
+    if s.filtered_indices.len() == 0u64 {
+        s.selected_idx = 0u64
+        s.scroll_offset = 0u64
+    } else if s.selected_idx >= s.filtered_indices.len() {
+        s.selected_idx = s.filtered_indices.len() - 1u64
+    }
+    s.scroll_offset = compute_scroll(s, s.viewport_rows)
+}
+
+priv fn body_height(rows: u64) -> (bool, u64) {
+    let show_col_hdr = rows >= 5u64
+    let fixed = 2u64 + (if show_col_hdr { 2u64 } else { 0u64 })
+    let body = if rows > fixed { rows - fixed } else { 0u64 }
+    (show_col_hdr, body)
+}
+
+priv fn compute_scroll(s: HistoryViewState, body_h: u64) -> u64 {
+    let disp = display(s)
+    let h = if body_h == 0u64 { 1u64 } else { body_h }
+    if disp.len() <= h || s.selected_idx == 0u64 {
+        return 0u64
+    }
+    let sel_pos = 0u64
+    let i = 0u64
+    while i < disp.len() {
+        if !disp[i].0 && disp[i].1 == s.selected_idx {
+            sel_pos = i
+            break
+        }
+        i += 1u64
+    }
+    let sc = s.scroll_offset
+    if sel_pos < sc {
+        sc = sel_pos
+    } else if sel_pos >= sc + h {
+        sc = sel_pos + 1u64 - h
+    }
+    if sc + h > disp.len() {
+        sc = disp.len() - h
+    }
+    sc
+}
+
+pub fn HistoryViewState.set_viewport(mut s: HistoryViewState, rows: u64) {
+    let (_sh, body) = body_height(rows)
+    s.viewport_rows = body
+    s.scroll_offset = compute_scroll(s, body)
+}
+
+pub fn HistoryViewState.set_filter(mut s: HistoryViewState, q: str) {
+    s.filter_query = q.clone()
+    s.selected_idx = 0u64
+    s.scroll_offset = 0u64
+    s.refilter()
+}
+
+pub fn HistoryViewState.clear_filter(mut s: HistoryViewState) {
+    s.set_filter("")
+}
+
+pub fn HistoryViewState.filter_push(mut s: HistoryViewState, code: u32) {
+    let q = s.filter_query.clone()
+    let _ = q.push_scalar(code)
+    s.set_filter(q)
+}
+
+pub fn HistoryViewState.filter_backspace(mut s: HistoryViewState) {
+    if s.filter_query.len() == 0u64 { return }
+    let prev = std.text.prev_grapheme(s.filter_query, s.filter_query.len())
+    let out: str = s.filter_query[0u64..prev]
+    s.set_filter(out.clone())
+}
+
+pub fn HistoryViewState.move_down(mut s: HistoryViewState) {
+    if s.filtered_indices.len() > 0u64 && s.selected_idx + 1u64 < s.filtered_indices.len() {
+        s.selected_idx += 1u64
+        s.scroll_offset = compute_scroll(s, s.viewport_rows)
+    }
+}
+
+pub fn HistoryViewState.move_up(mut s: HistoryViewState) {
+    if s.selected_idx > 0u64 {
+        s.selected_idx -= 1u64
+        s.scroll_offset = compute_scroll(s, s.viewport_rows)
+    }
+}
+
+pub fn HistoryViewState.jump_top(mut s: HistoryViewState) {
+    s.selected_idx = 0u64
+    s.scroll_offset = 0u64
+}
+
+pub fn HistoryViewState.jump_bottom(mut s: HistoryViewState) {
+    let n = s.filtered_indices.len()
+    s.selected_idx = if n == 0u64 { 0u64 } else { n - 1u64 }
+    s.scroll_offset = compute_scroll(s, s.viewport_rows)
+}
+
+pub fn HistoryViewState.selected_run_id(s: HistoryViewState) -> Option<i64> {
+    if s.selected_idx < s.filtered_indices.len() {
+        Option.Some(s.all_runs[s.filtered_indices[s.selected_idx]].id)
+    } else {
+        Option.None
+    }
+}
+
+pub fn HistoryViewState.mark_a(mut s: HistoryViewState) {
+    if s.selected_run_id() is .Some(id) {
+        s.marked_a_run_id = if s.marked_a_run_id == Option.Some(id) { Option.None } else { Option.Some(id) }
+    }
+}
+
+pub fn HistoryViewState.mark_b(mut s: HistoryViewState) {
+    if s.selected_run_id() is .Some(id) {
+        s.marked_b_run_id = if s.marked_b_run_id == Option.Some(id) { Option.None } else { Option.Some(id) }
+    }
+}
+
+/// `Some((a, b))` when both marks are set.
+pub fn HistoryViewState.marked_pair(s: HistoryViewState) -> Option<(i64, i64)> {
+    match (s.marked_a_run_id, s.marked_b_run_id) {
+        (.Some(a), .Some(b)) => Option.Some((a, b)),
+        _ => Option.None,
+    }
+}
+
+priv fn mark_text(s: HistoryViewState, id: i64) -> str {
+    let a = s.marked_a_run_id == Option.Some(id)
+    let b = s.marked_b_run_id == Option.Some(id)
+    if a && b { "[A+B]" } else if a { "[A]  " } else if b { "[B]  " } else { "     " }
+}
+
+/// `(is_header, index)`: header rows carry the run index whose fingerprint they show, run rows the
+/// position in `filtered_indices`.
+priv fn display(s: HistoryViewState) -> Vec<(bool, u64)> {
+    let out: Vec<(bool, u64)> = []
+    let grouped = s.filter_query.len() == 0u64
+    let last_fp: Option<str> = Option.None
+    let k = 0u64
+    while k < s.filtered_indices.len() {
+        let ri = s.filtered_indices[k]
+        if grouped {
+            let newg = match last_fp {
+                .Some(f) => f != s.all_runs[ri].query_fingerprint,
+                .None => true,
+            }
+            if newg {
+                out.push((true, ri))
+                last_fp = Option.Some(s.all_runs[ri].query_fingerprint.clone())
+            }
+        }
+        out.push((false, k))
+        k += 1u64
+    }
+    out
+}
+
+priv fn run_row(s: HistoryViewState, r: pgclot.adapters.store_bsqlite_ops.RunSummaryRow, selected: bool, cols: u64, show_fp: bool) -> pgclot.adapters.tui.text.Line {
+    let t = pgclot.adapters.tui.text.Line.new()
+    if selected {
+        t.add_bold("▎", pgclot.adapters.tui.text.C_BLOOD)
+    } else {
+        t.add(" ", pgclot.adapters.tui.text.C_DEF)
+    }
+    t.add(" ", pgclot.adapters.tui.text.C_DEF)
+    t.add_bold(pgclot.adapters.tui.text.pad_end(mark_text(s, r.id), 6u64), pgclot.adapters.tui.text.C_YELLOW)
+    t.add(" ${pgclot.adapters.tui.text.pad_start("#${r.id}", 5u64)} ", pgclot.adapters.tui.text.C_DEF)
+    if show_fp {
+        let fp_w = if cols >= 120u64 { 16u64 } else { 12u64 }
+        t.add(" ${pgclot.adapters.tui.text.pad_end(pgclot.adapters.tui.text.sanitize(r.query_fingerprint), fp_w)}", pgclot.adapters.tui.text.C_BLUE)
+    }
+    let tags: str = ""
+    for tg in r.tags {
+        if tags.len() > 0u64 { tags.push(" ") }
+        tags.push("@")
+        tags.push(pgclot.adapters.tui.text.sanitize(tg))
+    }
+    let tag_w = if cols >= 100u64 { 15u64 } else { 10u64 }
+    t.add(" ${pgclot.adapters.tui.text.pad_end(tags, tag_w)}", pgclot.adapters.tui.text.C_CYAN)
+    let ex = if r.is_analyzed { pgclot.adapters.tui.text.fmt_ms(r.execution_ms) } else { "EST" }
+    t.add(" ${pgclot.adapters.tui.text.pad_start(ex, 10u64)}", if r.is_analyzed && r.execution_ms >= 5000.0 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_DEF })
+    let buf_u = if r.total_buffers > 0i64 { r.total_buffers.to_u64() } else { 0u64 }
+    t.add(" ${pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_compact_u64(buf_u), 9u64)}", pgclot.adapters.tui.text.C_GRAY)
+    let spill = if r.temp_written_blocks > 0i64 {
+        std.u64.saturating_mul(r.temp_written_blocks.to_u64(), pgclot_core.model.BLCKSZ)
+    } else {
+        0u64
+    }
+    t.add(" ${pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_bytes(spill), 9u64)}", if spill > 0u64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_FAINT })
+    let crit_s = if r.critical_advice_count > 0i64 { "[CRIT:${r.critical_advice_count}]" } else { "" }
+    t.add_bold(" ${pgclot.adapters.tui.text.pad_end(crit_s, 11u64)}", if r.critical_advice_count > 0i64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_FAINT })
+    if r.label.len() > 0u64 {
+        t.add(" ${pgclot.adapters.tui.text.sanitize(r.label)}", pgclot.adapters.tui.text.C_DEF)
+    }
+    let fl = t.fit(cols)
+    if selected { fl.set_selected() }
+    fl
+}
+
+/// Whole body of the screen (exactly `rows` lines, pure read-borrow).
+pub fn HistoryViewState.lines(s: HistoryViewState, cols: u64, rows: u64, editing: bool) -> Vec<pgclot.adapters.tui.text.Line> {
+    if rows == 0u64 {
+        let empty: Vec<pgclot.adapters.tui.text.Line> = []
+        return empty
+    }
+    match s.load_status {
+        .NotLoaded => return pgclot.adapters.tui.view_tree.centered_hint("Loading history...", cols, rows),
+        .Failed { message } => return pgclot.adapters.tui.view_tree.centered_hint("History load failed: ${message} — press [r] to retry.", cols, rows),
+        .Loaded => (),
+    }
+    if s.all_runs.len() == 0u64 {
+        return pgclot.adapters.tui.view_tree.centered_hint(EMPTY_HINT, cols, rows)
+    }
+    let (show_col_hdr, body) = body_height(rows)
+    let disp = display(s)
+    let sc = compute_scroll(s, body)
+    let show_fp = s.filter_query.len() > 0u64
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    let head = pgclot.adapters.tui.text.Line.new()
+    head.add_bold("History (${s.filtered_indices.len()}/${s.all_runs.len()} runs)", pgclot.adapters.tui.text.C_DEF)
+    if editing || show_fp {
+        head.add("  Filter: /${pgclot.adapters.tui.text.sanitize(s.filter_query)}", pgclot.adapters.tui.text.C_BLOOD)
+        if editing { head.add("_", pgclot.adapters.tui.text.C_BLOOD) }
+    }
+    let ind = if disp.is_empty() {
+        "0/0"
+    } else if body == 0u64 {
+        "0/${disp.len()}"
+    } else {
+        let lo = sc + 1u64
+        let hi = if sc + body < disp.len() { sc + body } else { disp.len() }
+        "${lo}..${hi}/${disp.len()}"
+    }
+    let uw = head.width()
+    let ilen = pgclot.adapters.tui.text.display_width(ind)
+    if cols > uw + ilen {
+        head.add(pgclot.adapters.tui.text.repeat(" ", cols - uw - ilen), pgclot.adapters.tui.text.C_DEF)
+        head.add(ind, pgclot.adapters.tui.text.C_FAINT)
+    }
+    out.push(head.fit(cols))
+    if show_col_hdr {
+        let tag_w = if cols >= 100u64 { 15u64 } else { 10u64 }
+        let fp_col = if show_fp {
+            let fp_w = if cols >= 120u64 { 16u64 } else { 12u64 }
+            " ${pgclot.adapters.tui.text.pad_end("FP", fp_w)}"
+        } else {
+            ""
+        }
+        let ch = pgclot.adapters.tui.text.Line.new()
+        ch.add("  ${pgclot.adapters.tui.text.pad_end("MARK", 6u64)} ${pgclot.adapters.tui.text.pad_start("ID", 5u64)} ${fp_col} ${pgclot.adapters.tui.text.pad_end("TAGS", tag_w)} ${pgclot.adapters.tui.text.pad_start("EXEC", 10u64)} ${pgclot.adapters.tui.text.pad_start("BUFFERS", 9u64)} ${pgclot.adapters.tui.text.pad_start("SPILL", 9u64)} ${pgclot.adapters.tui.text.pad_end("CRIT", 11u64)} LABEL", pgclot.adapters.tui.text.C_GRAY)
+        out.push(ch.fit(cols))
+        out.push(pgclot.adapters.tui.text.hairline(cols))
+    }
+    let r = 0u64
+    while r < body && out.len() < rows {
+        let di = sc + r
+        if di < disp.len() {
+            let (is_header, idx) = disp[di]
+            if is_header {
+                let run = s.all_runs[idx]
+                let hl = pgclot.adapters.tui.text.Line.new()
+                hl.add("── ", pgclot.adapters.tui.text.C_FAINT)
+                hl.add_bold("fp:${run.query_fingerprint} [${run.fp_source.as_str()}]", pgclot.adapters.tui.text.C_BLUE)
+                out.push(hl.fit(cols))
+            } else {
+                let run = s.all_runs[s.filtered_indices[idx]]
+                out.push(run_row(s, run, idx == s.selected_idx, cols, show_fp))
+            }
+        } else if s.filtered_indices.len() == 0u64 && r == 0u64 {
+            out.push(pgclot.adapters.tui.text.Line.plain("No runs match filter '/${pgclot.adapters.tui.text.sanitize(s.filter_query)}'.").fit(cols))
+        } else {
+            out.push(pgclot.adapters.tui.text.Line.new())
+        }
+        r += 1u64
+    }
+    if out.len() < rows {
+        let foot = pgclot.adapters.tui.text.Line.new()
+        if s.hint.len() > 0u64 {
+            foot.add_bold(s.hint, pgclot.adapters.tui.text.C_YELLOW)
+        } else {
+            foot.add_dim("a/b: mark A/B │ d: diff A vs B │ Enter: open │ /: fuzzy filter │ r: reload")
+        }
+        out.push(foot.fit(cols))
+    }
+    while out.len() < rows {
+        out.push(pgclot.adapters.tui.text.Line.new())
+    }
+    out
+}

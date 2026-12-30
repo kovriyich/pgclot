@@ -1,0 +1,274 @@
+namespace pgclot_core_diff_verdict_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze(s: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let raw = pgclot_core.parse_json.parse_explain_json(s, pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 })?
+    pgclot_core.metrics.compute_metrics(raw)
+}
+
+priv fn fixture(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    analyze(read_fixture(name)?)?
+}
+
+priv fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d < 0.0001 } else { d < 0.0001 }
+}
+
+priv fn dp(a: pgclot_core.model.AnalysisResult, b: pgclot_core.model.AnalysisResult) -> pgclot_core.model.DiffResult {
+    pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+}
+
+// Single seq scan, analyzed; `hit` shared-hit blocks (negative sentinel via with_buf=false).
+priv fn sp(exec: f64, hit: u64, with_buf: bool) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":"
+    s.push("${exec}")
+    if with_buf {
+        s.push(",\"Shared Hit Blocks\":")
+        s.push_u64(hit)
+    }
+    s.push("},\"Execution Time\":")
+    s.push("${exec}")
+    s.push("}]")
+    analyze(s)?
+}
+
+priv fn cost_plan(cost: f64) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":"
+    s.push("${cost}")
+    s.push("}}]")
+    analyze(s)?
+}
+
+test "delta_pct follows RFC 8259 null rule" {
+    let z = pgclot_core.model.MetricDelta.compute(0.0, 0.0)
+    assert z.delta_pct == .Some(0.0)
+    let n = pgclot_core.model.MetricDelta.compute(0.0, 512.0)
+    assert n.delta_pct == .None
+    let r = pgclot_core.model.MetricDelta.compute(482.5, 14.82)
+    assert approx(r.delta_pct ?? 0.0, -96.9285)
+    let d = dp(sp(0.0, 0u64, true)?, sp(0.0, 512u64, true)?)
+    assert d.diff_summary.total_buffers.delta_pct == .None
+}
+
+test "analyzed verdict matrix and noise floors" {
+    // time
+    assert dp(sp(100.0, 10u64, true)?, sp(50.0, 10u64, true)?).verdict == .Improved
+    assert dp(sp(100.0, 10u64, true)?, sp(120.0, 10u64, true)?).verdict == .Regressed
+    assert dp(sp(100.0, 10u64, true)?, sp(100.0, 10u64, true)?).verdict == .Neutral
+    assert dp(sp(0.5, 10u64, true)?, sp(0.9, 10u64, true)?).verdict == .Neutral
+    assert dp(sp(100.0, 10u64, true)?, sp(104.0, 10u64, true)?).verdict == .Neutral
+    // buffer noise floor and boundaries
+    assert dp(sp(10.0, 2000u64, true)?, sp(10.0, 2160u64, true)?).verdict == .Neutral
+    assert dp(sp(10.0, 2000u64, true)?, sp(10.0, 2200u64, true)?).verdict == .Neutral
+    assert dp(sp(10.0, 2000u64, true)?, sp(10.0, 2202u64, true)?).verdict == .Regressed
+    assert dp(sp(10.0, 2000u64, true)?, sp(10.0, 1800u64, true)?).verdict == .Neutral
+    assert dp(sp(10.0, 2000u64, true)?, sp(10.0, 1798u64, true)?).verdict == .Improved
+    assert dp(sp(10.0, 1000u64, true)?, sp(10.0, 1127u64, true)?).verdict == .Neutral
+    assert dp(sp(10.0, 1000u64, true)?, sp(10.0, 1128u64, true)?).verdict == .Regressed
+    assert dp(sp(10.0, 0u64, true)?, sp(10.0, 128u64, true)?).verdict == .Regressed
+    // mixed: time improves while buffers regress
+    assert dp(sp(100.0, 1000u64, true)?, sp(75.0, 1250u64, true)?).verdict == .Mixed
+}
+
+test "mixed with new critical advice and fixtures" {
+    provide { std.sys.Host } {
+        let m = dp(fixture("11_diff_pairs/06_mixed_verdict_a.json")?, fixture("11_diff_pairs/06_mixed_verdict_b.json")?)
+        assert m.verdict == .Mixed
+        assert m.advice_added.any { x => x.code == "TEMP_DISK_SPILL" && x.severity == .Critical }
+        let s = dp(fixture("11_diff_pairs/04_spill_regression_a.json")?, fixture("11_diff_pairs/04_spill_regression_b.json")?)
+        assert s.verdict == .Regressed
+        let i = dp(fixture("11_diff_pairs/01_seq_to_idx_a.json")?, fixture("11_diff_pairs/01_seq_to_idx_b.json")?)
+        assert i.verdict == .Improved
+        assert i.advice_resolved.any { x => x.code == "SEQ_SCAN_LARGE" }
+        assert i.diff_mode == .Analyzed
+        assert i.schema_version == "1.0"
+        assert i.kind == "diff"
+        assert !i.truncated
+        assert i.omitted_nodes == 0u32
+        assert i.a.ref_name == "A"
+        assert i.b.ref_name == "B"
+        assert i.plan_a_nodes.len() == 1u64
+        assert i.plan_b_nodes.len() == 1u64
+        let n = dp(fixture("11_diff_pairs/07_zero_baseline_and_noise_a.json")?, fixture("11_diff_pairs/07_zero_baseline_and_noise_b.json")?)
+        assert n.verdict == .Neutral
+        assert n.diff_summary.temp_written_blocks.delta_pct == .None
+    }
+}
+
+test "has_buffers guard avoids false mixed" {
+    let a = sp(100.0, 0u64, false)?
+    let b = sp(50.0, 500u64, true)?
+    assert !a.has_buffers
+    assert dp(a, b).verdict == .Improved
+    let c = sp(50.0, 500u64, true)?
+    let d = sp(100.0, 0u64, false)?
+    assert dp(c, d).verdict == .Regressed
+}
+
+test "zero thresholds do not turn 0 to 0 into regressed" {
+    let o = pgclot_core.model.DiffOptions { min_ms: 0.0, min_buf_blocks: 0u64 }
+    let d = pgclot_core.diff.diff_plans(sp(0.0, 0u64, true)?, "A", sp(0.0, 0u64, true)?, "B", o)
+    assert d.verdict == .Neutral
+    assert d.node_diffs[0].status == .Unchanged
+    // custom thresholds change both verdict and node status
+    let strict = pgclot_core.model.DiffOptions { min_ms: 500.0, min_buf_blocks: 128u64 }
+    let d2 = pgclot_core.diff.diff_plans(sp(100.0, 10u64, true)?, "A", sp(200.0, 10u64, true)?, "B", strict)
+    assert d2.verdict == .Neutral
+    assert d2.node_diffs[0].status == .Unchanged
+    let d3 = dp(sp(100.0, 10u64, true)?, sp(200.0, 10u64, true)?)
+    assert d3.verdict == .Regressed
+    assert d3.node_diffs[0].status == .Regressed
+}
+
+test "warn to critical escalation and critical to warn relaxation" {
+    provide { std.sys.Host } {
+        let a = fixture("11_diff_pairs/05_warn_to_critical_a.json")?
+        let b = fixture("11_diff_pairs/05_warn_to_critical_b.json")?
+        let up = dp(a, b)
+        assert up.advice_added.len() == 1u64
+        assert up.advice_added[0].code == "SEQ_SCAN_LARGE"
+        assert up.advice_added[0].severity == .Critical
+        assert up.advice_added[0].node_id == .Some(0u32)
+        assert up.advice_resolved.len() == 1u64
+        assert up.advice_resolved[0].severity == .Warn
+        assert up.verdict == .Regressed
+        let down = dp(b, a)
+        assert down.advice_resolved.len() == 1u64
+        assert down.advice_resolved[0].severity == .Critical
+        assert down.advice_added.len() == 1u64
+        assert down.advice_added[0].severity == .Warn
+        assert down.verdict == .Improved
+        let same = dp(a, a)
+        assert same.advice_added.is_empty()
+        assert same.advice_resolved.is_empty()
+    }
+}
+
+test "estimate mode verdicts" {
+    assert dp(cost_plan(100.0)?, cost_plan(105.0)?).verdict == .Regressed
+    assert dp(cost_plan(100.0)?, cost_plan(95.0)?).verdict == .Improved
+    assert dp(cost_plan(100.0)?, cost_plan(104.9)?).verdict == .Neutral
+    let z = dp(cost_plan(0.0)?, cost_plan(10.0)?)
+    assert z.verdict == .Regressed
+    assert z.diff_summary.root_total_cost.delta_pct == .None
+    assert z.diff_mode == .Estimate
+    provide { std.sys.Host } {
+        let e = fixture("02_estimate_only.json")?
+        let d = dp(e, e)
+        assert d.diff_mode == .Estimate
+        assert d.verdict == .Neutral
+        let analyzed = sp(10.0, 10u64, true)?
+        let mixed = dp(analyzed, e)
+        assert mixed.diff_mode == .Estimate
+        assert mixed.advice_added.is_empty()
+        assert mixed.advice_resolved.is_empty()
+    }
+}
+
+test "estimate neutral still reports shape changes" {
+    let a = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Total Cost\":100.0,\"Plan Rows\":1}}]")?
+    let b = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Index Name\":\"ix\",\"Total Cost\":102.0,\"Plan Rows\":1}}]")?
+    let d = dp(a, b)
+    assert d.verdict == .Neutral
+    assert d.shape_changes.len() == 1u64
+}
+
+test "summary has eight metrics and advice arrays are sorted" {
+    provide { std.sys.Host } {
+        let d = dp(fixture("11_diff_pairs/04_spill_regression_a.json")?, fixture("11_diff_pairs/04_spill_regression_b.json")?)
+        assert approx(d.diff_summary.execution_ms.a, 80.0)
+        assert d.diff_summary.temp_written_blocks.a == 0.0
+        assert d.diff_summary.temp_written_blocks.b == 512.0
+        assert d.diff_summary.temp_written_blocks.delta_pct == .None
+        assert d.diff_summary.local_blocks.delta == 0.0
+        for i in 1..d.advice_added.len() {
+            assert d.advice_added[i - 1u64].severity.rank() <= d.advice_added[i].severity.rank()
+        }
+    }
+}
+
+test "repeated unmatched advice on same relation is not collapsed" {
+    let sc = "{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Actual Total Time\":50.0,\"Actual Rows\":2000,\"Actual Loops\":1,\"Rows Removed by Filter\":10000,\"Shared Hit Blocks\":1}"
+    let b = analyze("[{\"Plan\":{\"Node Type\":\"Append\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":[${sc},${sc}]}}]")?
+    let a = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1}}]")?
+    let n = pgclot_core.advice.evaluate_advice(b).len()
+    assert n >= 2u64
+    let d = dp(a, b)
+    let cnt = 0u64
+    for x in d.advice_added {
+        if x.code == "SEQ_SCAN_LARGE" {
+            cnt += 1u64
+        }
+    }
+    assert cnt == 2u64
+}
+
+test "Medium #5 and HIGH-18: unrelated Removed and Added nodes on same relation do not conflate advices and bad node_id does not trap" {
+    let scan_a1 = "{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Filter\":\"(a IS TRUE)\",\"Actual Total Time\":20.0,\"Actual Rows\":2000,\"Actual Loops\":1,\"Rows Removed by Filter\":10000,\"Shared Hit Blocks\":1}"
+    let scan_a2 = "{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Member\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Filter\":\"(b IS TRUE)\",\"Actual Total Time\":20.0,\"Actual Rows\":2000,\"Actual Loops\":1,\"Rows Removed by Filter\":10000,\"Shared Hit Blocks\":1}"
+    let scan_b1 = "{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Filter\":\"(c < 3)\",\"Actual Total Time\":20.0,\"Actual Rows\":2000,\"Actual Loops\":1,\"Rows Removed by Filter\":10000,\"Shared Hit Blocks\":1}"
+    let scan_b2 = "{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"orders\",\"Alias\":\"orders\",\"Filter\":\"(d < 4)\",\"Actual Total Time\":20.0,\"Actual Rows\":2000,\"Actual Loops\":1,\"Rows Removed by Filter\":10000,\"Shared Hit Blocks\":1}"
+    let pa = analyze("[{\"Plan\":{\"Node Type\":\"Append\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":[${scan_a1},${scan_a2}]}}]")?
+    let pb = analyze("[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Join Type\":\"Inner\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":[${scan_b1},${scan_b2}]}}]")?
+    let d = dp(pa, pb)
+    // None of the 2 scans in A match the 2 scans in B (different paths, disjoint predicates, count=2 on each side)
+    // so both removed advices and both added advices must be reported instead of conflated!
+    assert d.node_diffs.any { x => x.match_kind == .Removed }
+    assert d.node_diffs.any { x => x.match_kind == .Added }
+    let add_cnt = 0u64
+    for x in d.advice_added {
+        if x.code == "SEQ_SCAN_LARGE" { add_cnt += 1u64 }
+    }
+    let res_cnt = 0u64
+    for x in d.advice_resolved {
+        if x.code == "SEQ_SCAN_LARGE" { res_cnt += 1u64 }
+    }
+    assert add_cnt == 2u64
+    assert res_cnt == 2u64
+
+    // HIGH-18: pre-populated advice with out-of-bounds node_id does not trap diff_plans
+    let pa2 = pa.clone()
+    pa2.advices = [pgclot_core.model.Advice {
+        code: "CUSTOM_RULE",
+        severity: .Warn,
+        node_id: .Some(999u32),
+        title: "t",
+        detail: "d",
+        metric_value: 1.0,
+    }]
+    let d2 = dp(pa2, pb)
+    assert d2.advice_resolved.any { x => x.code == "CUSTOM_RULE" }
+}
+
+test "HIGH-14: DiffResult.redacted tracks redaction across diff_plans and diff_analyses" {
+    let a = sp(10.0, 10u64, true)?
+    let b = sp(20.0, 20u64, true)?
+    let d_plain = dp(a, b)
+    assert !d_plain.redacted
+    let d_red = pgclot_core.diff_analyses(
+        a,
+        b,
+        pgclot_core.DiffRequest {
+            ref_a: "a",
+            ref_b: "b",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: .All,
+        },
+    )
+    assert d_red.redacted
+    let d_lit = pgclot_core.diff_analyses(
+        a,
+        b,
+        pgclot_core.DiffRequest {
+            ref_a: "a",
+            ref_b: "b",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: .LiteralsOnly,
+        },
+    )
+    assert d_lit.redacted
+}

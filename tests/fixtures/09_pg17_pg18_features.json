@@ -1,0 +1,145 @@
+[
+  {
+    "Plan": {
+      "Node Type": "Sort",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Startup Cost": 0.0,
+      "Total Cost": 100.0,
+      "Plan Rows": 1000.0,
+      "Plan Width": 32,
+      "Actual Startup Time": 0.01,
+      "Actual Total Time": 15.0,
+      "Actual Rows": 12.75,
+      "Actual Loops": 4,
+      "Output": [
+        "id",
+        "total"
+      ],
+      "Sort Key": [
+        "total DESC"
+      ],
+      "Plans": [
+        {
+          "Node Type": "Index Scan",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Startup Cost": 0.0,
+          "Total Cost": 100.0,
+          "Plan Rows": 1000.0,
+          "Plan Width": 32,
+          "Actual Startup Time": 0.01,
+          "Actual Total Time": 9.5,
+          "Actual Rows": 12.75,
+          "Actual Loops": 4,
+          "Parent Relationship": "Outer",
+          "Relation Name": "orders",
+          "Schema": "public",
+          "Alias": "orders",
+          "Index Name": "idx_orders_uid",
+          "Index Cond": "(user_id = 42)",
+          "Output": [
+            "id",
+            "total"
+          ],
+          "Shared Hit Blocks": 80,
+          "Shared Read Blocks": 20,
+          "Shared Dirtied Blocks": 1,
+          "Shared Written Blocks": 1,
+          "Local Hit Blocks": 2,
+          "Local Read Blocks": 1,
+          "Local Dirtied Blocks": 0,
+          "Local Written Blocks": 0,
+          "Temp Read Blocks": 3,
+          "Temp Written Blocks": 2,
+          "Shared I/O Read Time": 5.0,
+          "Shared I/O Write Time": 1.0,
+          "Local I/O Read Time": 0.5,
+          "Local I/O Write Time": 0.2,
+          "Temp I/O Read Time": 1.5,
+          "Temp I/O Write Time": 0.5
+        }
+      ],
+      "Shared I/O Read Time": 10.0,
+      "Shared I/O Write Time": 2.0,
+      "Local I/O Read Time": 1.0,
+      "Local I/O Write Time": 0.5,
+      "Temp I/O Read Time": 3.0,
+      "Temp I/O Write Time": 1.0,
+      "Shared Hit Blocks": 100,
+      "Shared Read Blocks": 30,
+      "Shared Dirtied Blocks": 2,
+      "Shared Written Blocks": 1,
+      "Local Hit Blocks": 2,
+      "Local Read Blocks": 1,
+      "Local Dirtied Blocks": 0,
+      "Local Written Blocks": 0,
+      "Temp Read Blocks": 8,
+      "Temp Written Blocks": 4
+    },
+    "Planning Time": 30.0,
+    "Planning": {
+      "Shared Hit Blocks": 50,
+      "Shared Read Blocks": 20,
+      "Shared Dirtied Blocks": 0,
+      "Shared Written Blocks": 0,
+      "Local Hit Blocks": 0,
+      "Local Read Blocks": 0,
+      "Local Dirtied Blocks": 0,
+      "Local Written Blocks": 0,
+      "Temp Read Blocks": 0,
+      "Temp Written Blocks": 0,
+      "Shared I/O Read Time": 1.0,
+      "Shared I/O Write Time": 0.0,
+      "Local I/O Read Time": 0.0,
+      "Local I/O Write Time": 0.0,
+      "Temp I/O Read Time": 0.0,
+      "Temp I/O Write Time": 0.0,
+      "Memory": {
+        "Used": 5120,
+        "Allocated": 8192
+      }
+    },
+    "Serialization": {
+      "Format": "text",
+      "Time": 25.0,
+      "Output Volume": 2048,
+      "Shared Hit Blocks": 10
+    },
+    "WAL Records": 45,
+    "WAL FPI": 3,
+    "WAL Bytes": 18432,
+    "JIT": {
+      "Functions": 18,
+      "Options": {
+        "Inlining": true,
+        "Optimization": true,
+        "Expressions": true,
+        "Deforming": true
+      },
+      "Timing": {
+        "Generation": 1.2,
+        "Inlining": 4.5,
+        "Optimization": 8.3,
+        "Emission": 2.0,
+        "Deform": 0.5,
+        "Total": 16.5
+      }
+    },
+    "Triggers": [
+      {
+        "Trigger Name": "trg_audit_orders",
+        "Relation": "orders",
+        "Constraint Name": null,
+        "Time": 1.4,
+        "Called": 10
+      }
+    ],
+    "Settings": {
+      "work_mem": "16MB",
+      "effective_cache_size": "4GB"
+    },
+    "Query Identifier": -5093509354952238597,
+    "Execution Time": 60.0
+  }
+]

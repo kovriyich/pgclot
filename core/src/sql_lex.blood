@@ -1,0 +1,1495 @@
+namespace pgclot_core.sql_lex
+
+@derive(Copy, Eq)
+pub enum LexMode {
+    StrictSql,
+    Expression,
+}
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Ident,
+    QuotedIdent,
+    StringLit,
+    EscapeString,
+    DollarString,
+    UuidLit,
+    NumberLit,
+    Param,
+    Semicolon,
+    Backslash,
+    Comma,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Dot,
+    TypeCast,
+    Operator,
+    Punct,
+    Comment,
+    Whitespace,
+}
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: u64,
+    pub end: u64,
+    pub text: str,
+}
+
+pub struct RewriteOptions {
+    pub string_placeholder: str,
+    pub number_placeholder: str,
+    pub uuid_placeholder: str,
+    pub param_placeholder: Option<str>,
+    pub collapse_in_lists: bool,
+    pub lowercase_idents: bool,
+    pub drop_comments: bool,
+    pub collapse_whitespace: bool,
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 || c == 11u8
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_oct_digit(c: u8) -> bool {
+    c >= '0' && c <= '7'
+}
+
+priv fn is_bin_digit(c: u8) -> bool {
+    c == '0' || c == '1'
+}
+
+priv fn is_hex_digit(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128u8
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c) || c == '$'
+}
+
+priv fn is_uuid_boundary(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '-'
+}
+
+priv fn is_op_start(c: u8) -> bool {
+    c == '=' || c == '<' || c == '>' || c == '+' || c == '-' || c == '*' || c == '/'
+        || c == '~' || c == '!' || c == '@' || c == '#' || c == '&' || c == '|' || c == '^'
+        || c == '%'
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i = 0u64
+    while i < a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.text.Builder.new()
+    for c in s.chars() {
+        if c >= 65u32 && c <= 90u32 {
+            let _ = out.push_scalar(c + 32u32)
+        } else {
+            let _ = out.push_scalar(c)
+        }
+    }
+    out.finish()
+}
+
+priv fn has_at(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() {
+        return false
+    }
+    let i = 0u64
+    while i < lit.len() {
+        if s.byte(at + i) != lit.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn tag_matches(s: str, at: u64, tag_at: u64, tag_len: u64) -> bool {
+    let i = 0u64
+    while i < tag_len {
+        if s.byte(at + i) != s.byte(tag_at + i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_uuid_at(s: str, at: u64) -> bool {
+    let i = 0u64
+    while i < 36 {
+        let c = s.byte(at + i)
+        let is_dash_pos = i == 8 || i == 13 || i == 18 || i == 23
+        if is_dash_pos {
+            if c != '-' {
+                return false
+            }
+        } else {
+            if !is_hex_digit(c) {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn is_uuid_literal(s: str) -> bool {
+    if s.len() != 36 {
+        return false
+    }
+    is_uuid_at(s, 0u64)
+}
+
+priv fn make_token(input: str, kind: TokenKind, start: u64, end: u64) -> Token {
+    let text: str = input[start..end].clone()
+    Token { kind, start, end, text }
+}
+
+priv fn scan_radix_digits(input: str, from: u64, base: u8) -> Option<u64> {
+    let n = input.len()
+    let j = from
+    let saw_digit = false
+    while j < n {
+        let c = input.byte(j)
+        let ok = if base == 16u8 {
+            is_hex_digit(c)
+        } else if base == 8u8 {
+            is_oct_digit(c)
+        } else {
+            is_bin_digit(c)
+        }
+        if ok {
+            saw_digit = true
+            j += 1u64
+        } else if c == '_' && j + 1u64 < n {
+            let nxt = input.byte(j + 1u64)
+            let nxt_ok = if base == 16u8 {
+                is_hex_digit(nxt)
+            } else if base == 8u8 {
+                is_oct_digit(nxt)
+            } else {
+                is_bin_digit(nxt)
+            }
+            if nxt_ok {
+                j += 1u64
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if saw_digit { .Some(j) } else { .None }
+}
+
+priv fn scan_dec_digits(input: str, from: u64) -> u64 {
+    let n = input.len()
+    let j = from
+    while j < n {
+        let c = input.byte(j)
+        if is_digit(c) {
+            j += 1u64
+        } else if c == '_' && j > from && j + 1u64 < n && is_digit(input.byte(j + 1u64)) {
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    j
+}
+
+priv fn scan_number_end(input: str, start: u64) -> u64 {
+    let n = input.len()
+    let j = start
+    if input.byte(j) == '.' {
+        j = scan_dec_digits(input, j + 1u64)
+    } else {
+        if input.byte(j) == '0' && j + 2u64 <= n {
+            let p = input.byte(j + 1u64)
+            let base = if p == 'x' || p == 'X' {
+                16u8
+            } else if p == 'o' || p == 'O' {
+                8u8
+            } else if p == 'b' || p == 'B' {
+                2u8
+            } else {
+                0u8
+            }
+            if base > 0u8 {
+                if scan_radix_digits(input, j + 2u64, base) is .Some(end_r) {
+                    return end_r
+                }
+            }
+        }
+        j = scan_dec_digits(input, j)
+        if j < n && input.byte(j) == '.' {
+            if j + 1u64 < n && is_digit(input.byte(j + 1u64)) {
+                j = scan_dec_digits(input, j + 1u64)
+            } else if j + 1u64 < n && (input.byte(j + 1u64) == 'e' || input.byte(j + 1u64) == 'E') {
+                let k = j + 2u64
+                let m = if k < n && (input.byte(k) == '+' || input.byte(k) == '-') { k + 1u64 } else { k }
+                if m < n && is_digit(input.byte(m)) {
+                    return scan_dec_digits(input, m)
+                }
+            }
+        }
+    }
+    if j < n && (input.byte(j) == 'e' || input.byte(j) == 'E') {
+        let k = j + 1u64
+        let m = if k < n && (input.byte(k) == '+' || input.byte(k) == '-') { k + 1u64 } else { k }
+        if m < n && is_digit(input.byte(m)) {
+            j = scan_dec_digits(input, m)
+        }
+    }
+    j
+}
+
+priv fn operator_len(input: str, pos: u64) -> u64 {
+    if has_at(input, pos, "!~*") || has_at(input, pos, "->>") || has_at(input, pos, "#>>") {
+        return 3
+    }
+    if has_at(input, pos, "->") || has_at(input, pos, "#>") || has_at(input, pos, "<=")
+        || has_at(input, pos, ">=") || has_at(input, pos, "<>") || has_at(input, pos, "!=")
+        || has_at(input, pos, "||") || has_at(input, pos, "~*") || has_at(input, pos, "!~")
+        || has_at(input, pos, "@>") || has_at(input, pos, "<@") || has_at(input, pos, "&&")
+        || has_at(input, pos, "<<") || has_at(input, pos, ">>") || has_at(input, pos, "@@")
+        || has_at(input, pos, "#-") || has_at(input, pos, "~~")
+    {
+        return 2
+    }
+    if is_op_start(input.byte(pos)) {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn tokenize(input: str, mode: LexMode) -> Vec<Token> fails { pgclot_core.model.CoreError } {
+    let n = input.len()
+    let pos = 0u64
+    let tokens: Vec<Token> = []
+    while pos < n {
+        let c = input.byte(pos)
+        if is_space(c) {
+            let p = pos + 1
+            while p < n && is_space(input.byte(p)) {
+                p += 1
+            }
+            tokens.push(make_token(input, .Whitespace, pos, p))
+            pos = p
+        } else if c == '-' && pos + 1 < n && input.byte(pos + 1) == '-' {
+            let p = pos + 2
+            while p < n && input.byte(p) != '\n' {
+                p += 1
+            }
+            tokens.push(make_token(input, .Comment, pos, p))
+            pos = p
+        } else if c == '/' && pos + 1 < n && input.byte(pos + 1) == '*' {
+            let p = pos + 2
+            let depth = 1u32
+            let closed = false
+            while p < n && !closed {
+                if p + 1 < n && input.byte(p) == '/' && input.byte(p + 1) == '*' {
+                    depth += 1
+                    p += 2
+                } else if p + 1 < n && input.byte(p) == '*' && input.byte(p + 1) == '/' {
+                    depth -= 1
+                    p += 2
+                    if depth == 0 {
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated block comment" }
+            }
+            tokens.push(make_token(input, .Comment, pos, p))
+            pos = p
+        } else if c == '\'' {
+            let p = pos + 1
+            let closed = false
+            while p < n && !closed {
+                let ch = input.byte(p)
+                if ch == '\\' {
+                    if mode == .StrictSql {
+                        fail pgclot_core.model.CoreError.SqlValidationError {
+                            position: p,
+                            message: "backslash inside standard single-quoted string is forbidden; use E'...' escape string",
+                        }
+                    }
+                    p += 1
+                } else if ch == '\'' {
+                    if p + 1 < n && input.byte(p + 1) == '\'' {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated string literal" }
+            }
+            tokens.push(make_token(input, .StringLit, pos, p))
+            pos = p
+        } else if (c == 'E' || c == 'e')
+            && (pos == 0 || !is_ident_cont(input.byte(pos - 1)))
+            && pos + 1 < n && input.byte(pos + 1) == '\''
+        {
+            let p = pos + 2
+            let closed = false
+            while p < n && !closed {
+                let ch = input.byte(p)
+                if ch == '\\' {
+                    if p + 1 < n {
+                        p += 2
+                    } else {
+                        p += 1
+                    }
+                } else if ch == '\'' {
+                    if p + 1 < n && input.byte(p + 1) == '\'' {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated escape string literal" }
+            }
+            tokens.push(make_token(input, .EscapeString, pos, p))
+            pos = p
+        } else if (c == 'U' || c == 'u')
+            && (pos == 0 || !is_ident_cont(input.byte(pos - 1)))
+            && pos + 2 < n && input.byte(pos + 1) == '&' && input.byte(pos + 2) == '\''
+        {
+            let p = pos + 3
+            let closed = false
+            while p < n && !closed {
+                let ch = input.byte(p)
+                if ch == '\\' {
+                    if mode == .StrictSql {
+                        fail pgclot_core.model.CoreError.SqlValidationError {
+                            position: p,
+                            message: "backslash inside standard single-quoted string is forbidden; use E'...' escape string",
+                        }
+                    }
+                    p += 1
+                } else if ch == '\'' {
+                    if p + 1 < n && input.byte(p + 1) == '\'' {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated unicode string literal" }
+            }
+            tokens.push(make_token(input, .StringLit, pos, p))
+            pos = p
+        } else if (c == 'U' || c == 'u')
+            && (pos == 0 || !is_ident_cont(input.byte(pos - 1)))
+            && pos + 2 < n && input.byte(pos + 1) == '&' && input.byte(pos + 2) == '"'
+        {
+            let p = pos + 3
+            let closed = false
+            while p < n && !closed {
+                if input.byte(p) == '"' {
+                    if p + 1 < n && input.byte(p + 1) == '"' {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated unicode quoted identifier" }
+            }
+            tokens.push(make_token(input, .QuotedIdent, pos, p))
+            pos = p
+        } else if (c == 'B' || c == 'b' || c == 'X' || c == 'x' || c == 'N' || c == 'n')
+            && (pos == 0 || !is_ident_cont(input.byte(pos - 1)))
+            && pos + 1 < n && input.byte(pos + 1) == '\''
+        {
+            let p = pos + 2
+            let closed = false
+            while p < n && !closed {
+                let ch = input.byte(p)
+                if ch == '\\' {
+                    if mode == .StrictSql {
+                        fail pgclot_core.model.CoreError.SqlValidationError {
+                            position: p,
+                            message: "backslash inside standard single-quoted string is forbidden; use E'...' escape string",
+                        }
+                    }
+                    p += 1
+                } else if ch == '\'' {
+                    if p + 1 < n && input.byte(p + 1) == '\'' {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated prefixed string literal" }
+            }
+            tokens.push(make_token(input, .StringLit, pos, p))
+            pos = p
+        } else if c == '$' {
+            if pos + 1 >= n {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "invalid dollar token" }
+            }
+            let nxt = input.byte(pos + 1)
+            if nxt == '$' {
+                let p = pos + 2
+                let found = 0u64
+                while p + 1 < n && found == 0 {
+                    if input.byte(p) == '$' && input.byte(p + 1) == '$' {
+                        found = p + 2
+                    } else {
+                        p += 1
+                    }
+                }
+                if found == 0 {
+                    fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated dollar-quoted string" }
+                }
+                tokens.push(make_token(input, .DollarString, pos, found))
+                pos = found
+            } else if is_digit(nxt) {
+                let p = pos + 1
+                while p < n && is_digit(input.byte(p)) {
+                    p += 1
+                }
+                tokens.push(make_token(input, .Param, pos, p))
+                pos = p
+            } else if is_ident_start(nxt) {
+                let j = pos + 2
+                while j < n && (is_ident_cont(input.byte(j)) && input.byte(j) != '$') {
+                    j += 1
+                }
+                if j < n && input.byte(j) == '$' {
+                    let tag_len = j - (pos + 1)
+                    let open_end = j + 1
+                    let k = open_end
+                    let found = 0u64
+                    while k + tag_len + 2 <= n && found == 0 {
+                        if input.byte(k) == '$'
+                            && input.byte(k + tag_len + 1) == '$'
+                            && tag_matches(input, k + 1, pos + 1, tag_len)
+                        {
+                            found = k + tag_len + 2
+                        } else {
+                            k += 1
+                        }
+                    }
+                    if found == 0 {
+                        fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated dollar-quoted string" }
+                    }
+                    tokens.push(make_token(input, .DollarString, pos, found))
+                    pos = found
+                } else {
+                    fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "invalid dollar-quoted string tag" }
+                }
+            } else {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "invalid dollar token" }
+            }
+        } else if c == '"' {
+            let p = pos + 1
+            let closed = false
+            while p < n && !closed {
+                if input.byte(p) == '"' {
+                    if p + 1 < n && input.byte(p + 1) == '"' {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            if !closed {
+                fail pgclot_core.model.CoreError.SqlValidationError { position: pos, message: "unterminated quoted identifier" }
+            }
+            tokens.push(make_token(input, .QuotedIdent, pos, p))
+            pos = p
+        } else if n - pos >= 36
+            && (pos == 0 || !is_uuid_boundary(input.byte(pos - 1)))
+            && is_uuid_at(input, pos)
+            && (pos + 36 == n || !is_uuid_boundary(input.byte(pos + 36)))
+        {
+            tokens.push(make_token(input, .UuidLit, pos, pos + 36))
+            pos += 36
+        } else {
+            let tok = scan_other(input, pos, mode)
+            let end = tok.end
+            tokens.push(tok)
+            pos = end
+        }
+    }
+    tokens
+}
+
+priv fn scan_other(input: str, pos: u64, mode: LexMode) -> Token {
+    let n = input.len()
+    let c = input.byte(pos)
+    if is_digit(c)
+        || (c == '.' && (pos == 0 || input.byte(pos - 1) != '.') && pos + 1 < n && is_digit(input.byte(pos + 1)))
+    {
+        let end = scan_number_end(input, pos)
+        return make_token(input, .NumberLit, pos, end)
+    }
+    if is_ident_start(c) {
+        let p = pos + 1
+        while p < n && is_ident_cont(input.byte(p)) {
+            p += 1
+        }
+        return make_token(input, .Ident, pos, p)
+    }
+    if c == ';' {
+        return make_token(input, .Semicolon, pos, pos + 1)
+    }
+    if c == '\\' {
+        return make_token(input, .Backslash, pos, pos + 1)
+    }
+    if c == ',' {
+        return make_token(input, .Comma, pos, pos + 1)
+    }
+    if c == '(' {
+        return make_token(input, .LParen, pos, pos + 1)
+    }
+    if c == ')' {
+        return make_token(input, .RParen, pos, pos + 1)
+    }
+    if c == '[' {
+        return make_token(input, .LBracket, pos, pos + 1)
+    }
+    if c == ']' {
+        return make_token(input, .RBracket, pos, pos + 1)
+    }
+    if c == '.' {
+        return make_token(input, .Dot, pos, pos + 1)
+    }
+    if c == ':' {
+        if pos + 1 < n && input.byte(pos + 1) == ':' {
+            return make_token(input, .TypeCast, pos, pos + 2)
+        }
+        return make_token(input, .Punct, pos, pos + 1)
+    }
+    let oplen = operator_len(input, pos)
+    if oplen > 0 {
+        return make_token(input, .Operator, pos, pos + oplen)
+    }
+    let _ = mode
+    make_token(input, .Punct, pos, pos + 1)
+}
+
+priv fn is_dml_keyword(word: str) -> bool {
+    eq_ignore_ascii_case(word, "INSERT") || eq_ignore_ascii_case(word, "UPDATE")
+        || eq_ignore_ascii_case(word, "DELETE") || eq_ignore_ascii_case(word, "MERGE")
+}
+
+pub fn validate_sql_for_run(sql: str, allow_dml: bool) -> str fails { pgclot_core.model.CoreError } {
+    let tokens = tokenize(sql, .StrictSql)?
+    let sig_count = 0u64
+    let first_idx = 0u64
+    let semi_count = 0u64
+    let semi_idx = 0u64
+    let semi_pos = 0u64
+    let significant_after_semi = false
+    let idx = 0u64
+    while idx < tokens.len() {
+        let t = tokens[idx]
+        if t.kind == .Backslash {
+            fail pgclot_core.model.CoreError.SqlValidationError {
+                position: t.start,
+                message: r"psql meta-commands (\!, \g, \i, \o) are forbidden",
+            }
+        }
+        if t.kind != .Whitespace && t.kind != .Comment {
+            if t.kind == .Semicolon {
+                if semi_count > 0 {
+                    fail pgclot_core.model.CoreError.SqlValidationError { position: t.start, message: "multi-statement SQL is forbidden" }
+                }
+                semi_count = 1
+                semi_idx = idx
+                semi_pos = t.start
+            } else {
+                if semi_count > 0 {
+                    significant_after_semi = true
+                }
+                if sig_count == 0 {
+                    first_idx = idx
+                }
+                sig_count += 1
+            }
+        }
+        idx += 1
+    }
+    if sig_count == 0 {
+        fail pgclot_core.model.CoreError.SqlValidationError { position: 0u64, message: "empty SQL query" }
+    }
+    if semi_count > 0 && significant_after_semi {
+        fail pgclot_core.model.CoreError.SqlValidationError { position: semi_pos, message: "multi-statement SQL is forbidden" }
+    }
+    let stmt_end = if semi_count == 1 { semi_idx } else { tokens.len() }
+    let first = tokens[first_idx]
+    if first.kind != .Ident && first.kind != .LParen {
+        fail pgclot_core.model.CoreError.SqlValidationError {
+            position: first.start,
+            message: "SQL must start with SELECT, WITH, TABLE or VALUES",
+        }
+    }
+    match check_with_leading(tokens, first_idx, stmt_end, allow_dml, 0u32) {
+        .Some(e) => fail e,
+        .None => {},
+    }
+    if semi_count == 1 {
+        return sql[0..semi_pos].trim_end()
+    }
+    sql.clone()
+}
+
+priv fn collapse_whitespace_lower(input: str) -> str {
+    let out = std.text.Builder.new()
+    let pending = false
+    for c in input.chars() {
+        let ws = c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 12u32 || c == 11u32
+        if ws {
+            if out.len() > 0 {
+                pending = true
+            }
+        } else {
+            if pending {
+                out.push_str(" ")
+                pending = false
+            }
+            if c >= 65u32 && c <= 90u32 {
+                let _ = out.push_scalar(c + 32u32)
+            } else {
+                let _ = out.push_scalar(c)
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn emit_piece(mut out: std.text.Builder, collapse: bool, pending: bool, s: str) -> bool {
+    if collapse {
+        if pending && out.len() > 0 {
+            out.push_str(" ")
+        }
+        out.push_str(s)
+    } else {
+        out.push_str(s)
+    }
+    false
+}
+
+priv fn sig_next(tokens: Vec<Token>, from: u64) -> Option<u64> {
+    let i = from
+    while i < tokens.len() {
+        let k = tokens[i].kind
+        if k != .Whitespace && k != .Comment {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sig_next_before(tokens: Vec<Token>, from: u64, end: u64) -> Option<u64> {
+    let limit = if end < tokens.len() { end } else { tokens.len() }
+    let i = from
+    while i < limit {
+        let k = tokens[i].kind
+        if k != .Whitespace && k != .Comment {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn sql_val_error(position: u64, message: str) -> pgclot_core.model.CoreError {
+    pgclot_core.model.CoreError.SqlValidationError { position, message: message.clone() }
+}
+
+priv fn skip_parens(tokens: Vec<Token>, open_idx: u64, end: u64) -> Option<u64> {
+    let limit = if end < tokens.len() { end } else { tokens.len() }
+    if open_idx >= limit || tokens[open_idx].kind != .LParen {
+        return .None
+    }
+    let depth = 1u32
+    let i = open_idx + 1
+    while i < limit {
+        let k = tokens[i].kind
+        if k == .LParen {
+            depth += 1
+        } else if k == .RParen {
+            depth -= 1
+            if depth == 0 {
+                return .Some(i + 1)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_ident_token(kind: TokenKind) -> bool {
+    kind == .Ident || kind == .QuotedIdent
+}
+
+priv fn skip_ident_list(tokens: Vec<Token>, from: u64, limit: u64) -> Option<u64> {
+    if from >= limit || !is_ident_token(tokens[from].kind) {
+        return .None
+    }
+    let next_from = from + 1u64
+    let done = false
+    while !done {
+        let nxt = sig_next_before(tokens, next_from, limit)?
+        if tokens[nxt].kind == .Comma {
+            let item = sig_next_before(tokens, nxt + 1u64, limit)?
+            if !is_ident_token(tokens[item].kind) {
+                return .None
+            }
+            next_from = item + 1u64
+        } else {
+            return .Some(nxt)
+        }
+    }
+    .None
+}
+
+priv fn skip_one_value(tokens: Vec<Token>, from: u64, limit: u64) -> Option<u64> {
+    let first = sig_next_before(tokens, from, limit)?
+    let idx = first
+    if tokens[idx].kind == .Operator && (tokens[idx].text == "-" || tokens[idx].text == "+") {
+        idx = sig_next_before(tokens, idx + 1u64, limit)?
+    }
+    let k = tokens[idx].kind
+    let cur = if k == .LParen {
+        let after = skip_parens(tokens, idx, limit)?
+        sig_next_before(tokens, after, limit)?
+    } else if k == .NumberLit || k == .StringLit || k == .EscapeString || k == .DollarString
+        || k == .UuidLit || k == .Ident || k == .QuotedIdent
+    {
+        sig_next_before(tokens, idx + 1u64, limit)?
+    } else {
+        return .None
+    }
+    // Skip optional chained ::type casts (e.g. 'Y'::text, 'Y'::pg_catalog.varchar(1)[])
+    while cur < limit && tokens[cur].kind == .TypeCast {
+        let t_idx = sig_next_before(tokens, cur + 1u64, limit)?
+        if !is_ident_token(tokens[t_idx].kind) {
+            return .None
+        }
+        let nxt = sig_next_before(tokens, t_idx + 1u64, limit)?
+        if tokens[nxt].kind == .Dot {
+            let t2 = sig_next_before(tokens, nxt + 1u64, limit)?
+            if !is_ident_token(tokens[t2].kind) {
+                return .None
+            }
+            nxt = sig_next_before(tokens, t2 + 1u64, limit)?
+        }
+        let more_words = true
+        while more_words && nxt < limit && tokens[nxt].kind == .Ident {
+            let w = tokens[nxt].text
+            if eq_ignore_ascii_case(w, "varying") || eq_ignore_ascii_case(w, "precision")
+                || eq_ignore_ascii_case(w, "with") || eq_ignore_ascii_case(w, "without")
+                || eq_ignore_ascii_case(w, "time") || eq_ignore_ascii_case(w, "zone")
+            {
+                nxt = sig_next_before(tokens, nxt + 1u64, limit)?
+            } else {
+                more_words = false
+            }
+        }
+        if nxt < limit && tokens[nxt].kind == .LParen {
+            let after_mod = skip_parens(tokens, nxt, limit)?
+            nxt = sig_next_before(tokens, after_mod, limit)?
+        }
+        while nxt < limit && tokens[nxt].kind == .LBracket {
+            let rb = sig_next_before(tokens, nxt + 1u64, limit)?
+            if tokens[rb].kind != .RBracket {
+                return .None
+            }
+            nxt = sig_next_before(tokens, rb + 1u64, limit)?
+        }
+        cur = nxt
+    }
+    .Some(cur)
+}
+
+priv fn skip_cte_search_cycle(
+    tokens: Vec<Token>,
+    start_idx: u64,
+    limit: u64,
+) -> Option<u64> {
+    let cur = start_idx
+    let done = false
+    while !done {
+        if cur >= limit {
+            return .None
+        }
+        let tok = tokens[cur]
+        if tok.kind != .Ident {
+            return .Some(cur)
+        }
+        if eq_ignore_ascii_case(tok.text, "search") {
+            let mode = sig_next_before(tokens, cur + 1u64, limit)?
+            if tokens[mode].kind != .Ident
+                || (!eq_ignore_ascii_case(tokens[mode].text, "breadth")
+                    && !eq_ignore_ascii_case(tokens[mode].text, "depth"))
+            {
+                return .None
+            }
+            let first = sig_next_before(tokens, mode + 1u64, limit)?
+            if tokens[first].kind != .Ident || !eq_ignore_ascii_case(tokens[first].text, "first") {
+                return .None
+            }
+            let by = sig_next_before(tokens, first + 1u64, limit)?
+            if tokens[by].kind != .Ident || !eq_ignore_ascii_case(tokens[by].text, "by") {
+                return .None
+            }
+            let col_first = sig_next_before(tokens, by + 1u64, limit)?
+            let after_cols = skip_ident_list(tokens, col_first, limit)?
+            if tokens[after_cols].kind != .Ident
+                || !eq_ignore_ascii_case(tokens[after_cols].text, "set")
+            {
+                return .None
+            }
+            let seq_col = sig_next_before(tokens, after_cols + 1u64, limit)?
+            if !is_ident_token(tokens[seq_col].kind) {
+                return .None
+            }
+            cur = sig_next_before(tokens, seq_col + 1u64, limit)?
+        } else if eq_ignore_ascii_case(tok.text, "cycle") {
+            let col_first = sig_next_before(tokens, cur + 1u64, limit)?
+            if !is_ident_token(tokens[col_first].kind) {
+                return .None
+            }
+            let after_cols = skip_ident_list(tokens, col_first, limit)?
+            if tokens[after_cols].kind != .Ident
+                || !eq_ignore_ascii_case(tokens[after_cols].text, "set")
+            {
+                return .None
+            }
+            let mark_col = sig_next_before(tokens, after_cols + 1u64, limit)?
+            if !is_ident_token(tokens[mark_col].kind) {
+                return .None
+            }
+            let cursor2 = sig_next_before(tokens, mark_col + 1u64, limit)?
+            if tokens[cursor2].kind == .Ident && eq_ignore_ascii_case(tokens[cursor2].text, "to") {
+                let after_val = skip_one_value(tokens, cursor2 + 1u64, limit)?
+                if tokens[after_val].kind != .Ident
+                    || !eq_ignore_ascii_case(tokens[after_val].text, "default")
+                {
+                    return .None
+                }
+                let after_default = skip_one_value(tokens, after_val + 1u64, limit)?
+                if tokens[after_default].kind != .Ident
+                    || !eq_ignore_ascii_case(tokens[after_default].text, "using")
+                {
+                    return .None
+                }
+                let path_col = sig_next_before(tokens, after_default + 1u64, limit)?
+                if !is_ident_token(tokens[path_col].kind) {
+                    return .None
+                }
+                cur = sig_next_before(tokens, path_col + 1u64, limit)?
+            } else if tokens[cursor2].kind == .Ident
+                && eq_ignore_ascii_case(tokens[cursor2].text, "using")
+            {
+                let path_col = sig_next_before(tokens, cursor2 + 1u64, limit)?
+                if !is_ident_token(tokens[path_col].kind) {
+                    return .None
+                }
+                cur = sig_next_before(tokens, path_col + 1u64, limit)?
+            } else {
+                return .None
+            }
+        } else {
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+priv fn is_set_op_keyword(word: str) -> bool {
+    eq_ignore_ascii_case(word, "UNION")
+        || eq_ignore_ascii_case(word, "INTERSECT")
+        || eq_ignore_ascii_case(word, "EXCEPT")
+}
+
+priv fn scan_query_for_into_and_setops(
+    tokens: Vec<Token>,
+    start_idx: u64,
+    limit: u64,
+    allow_dml: bool,
+    depth: u32,
+) -> Option<pgclot_core.model.CoreError> {
+    let paren_depth = 0u32
+    let prev_kind: Option<TokenKind> = .None
+    let i = start_idx
+    while i < limit {
+        let k = tokens[i].kind
+        if k == .Whitespace || k == .Comment {
+            i += 1u64
+            continue
+        }
+        if k == .LParen {
+            paren_depth += 1u32
+            prev_kind = .Some(.LParen)
+            i += 1u64
+            continue
+        }
+        if k == .RParen {
+            if paren_depth > 0u32 {
+                paren_depth -= 1u32
+            }
+            prev_kind = .Some(.RParen)
+            i += 1u64
+            continue
+        }
+        if paren_depth == 0u32 && k == .Ident {
+            if eq_ignore_ascii_case(tokens[i].text, "INTO") && prev_kind != .Some(.Dot) {
+                return .Some(sql_val_error(
+                    tokens[i].start,
+                    "SELECT ... INTO is forbidden (DDL table creation)",
+                ))
+            }
+            if is_set_op_keyword(tokens[i].text) {
+                let nxt_opt = sig_next_before(tokens, i + 1u64, limit)
+                let .Some(ni) = nxt_opt else {
+                    return .Some(sql_val_error(tokens[i].start, "incomplete set operation"))
+                }
+                let arm_idx = ni
+                if tokens[arm_idx].kind == .Ident
+                    && (eq_ignore_ascii_case(tokens[arm_idx].text, "ALL")
+                        || eq_ignore_ascii_case(tokens[arm_idx].text, "DISTINCT"))
+                {
+                    let arm2 = sig_next_before(tokens, arm_idx + 1u64, limit)
+                    let .Some(ni2) = arm2 else {
+                        return .Some(sql_val_error(tokens[arm_idx].start, "incomplete set operation"))
+                    }
+                    arm_idx = ni2
+                }
+                return check_with_leading(tokens, arm_idx, limit, allow_dml, depth + 1u32)
+            }
+        }
+        prev_kind = .Some(k)
+        i += 1u64
+    }
+    .None
+}
+
+priv fn check_with_leading(
+    tokens: Vec<Token>,
+    idx0: u64,
+    end_limit: u64,
+    allow_dml: bool,
+    depth: u32,
+) -> Option<pgclot_core.model.CoreError> {
+    if depth > 64u32 {
+        return .Some(sql_val_error(0u64, "SQL nesting limit exceeded"))
+    }
+    let limit = if end_limit < tokens.len() { end_limit } else { tokens.len() }
+    let idx = idx0
+    if idx >= limit {
+        return .Some(sql_val_error(0u64, "incomplete SQL statement"))
+    }
+    if tokens[idx].kind == .LParen {
+        let after_opt = skip_parens(tokens, idx, limit)
+        let .Some(after_paren) = after_opt else {
+            return .Some(sql_val_error(tokens[idx].start, "unterminated parenthesized query"))
+        }
+        let inner_limit = after_paren - 1u64
+        let inner_first_opt = sig_next_before(tokens, idx + 1u64, inner_limit)
+        let .Some(inner_first) = inner_first_opt else {
+            return .Some(sql_val_error(tokens[idx].start, "empty parenthesized query"))
+        }
+        match check_with_leading(tokens, inner_first, inner_limit, allow_dml, depth + 1u32) {
+            .Some(e) => return .Some(e),
+            .None => {},
+        }
+        return scan_query_for_into_and_setops(tokens, after_paren, limit, allow_dml, depth)
+    }
+    let tok = tokens[idx]
+    if tok.kind != .Ident {
+        return .Some(sql_val_error(
+            tok.start,
+            "statement must start with SELECT, WITH, TABLE or VALUES",
+        ))
+    }
+    if eq_ignore_ascii_case(tok.text, "SELECT") || eq_ignore_ascii_case(tok.text, "TABLE")
+        || eq_ignore_ascii_case(tok.text, "VALUES")
+    {
+        return scan_query_for_into_and_setops(tokens, idx + 1u64, limit, allow_dml, depth)
+    }
+    if is_dml_keyword(tok.text) {
+        if allow_dml {
+            return .None
+        }
+        return .Some(sql_val_error(
+            tok.start,
+            "DML statements (INSERT/UPDATE/DELETE/MERGE) require --allow-dml",
+        ))
+    }
+    if eq_ignore_ascii_case(tok.text, "WITH") {
+        return validate_with_clause(tokens, idx, limit, allow_dml, depth + 1u32)
+    }
+    .Some(sql_val_error(tok.start, "statement is not allowed by the SQL whitelist"))
+}
+
+priv fn validate_with_clause(
+    tokens: Vec<Token>,
+    with_idx: u64,
+    end_limit: u64,
+    allow_dml: bool,
+    depth: u32,
+) -> Option<pgclot_core.model.CoreError> {
+    if depth > 64u32 {
+        return .Some(sql_val_error(tokens[with_idx].start, "SQL nesting limit exceeded"))
+    }
+    let limit = if end_limit < tokens.len() { end_limit } else { tokens.len() }
+    let first_after = sig_next_before(tokens, with_idx + 1, limit)
+    let .Some(first_ni) = first_after else {
+        return .Some(sql_val_error(tokens[with_idx].start, "incomplete WITH clause"))
+    }
+    let cursor = first_ni
+    if tokens[cursor].kind == .Ident && eq_ignore_ascii_case(tokens[cursor].text, "recursive") {
+        let nxt = sig_next_before(tokens, cursor + 1, limit)
+        let .Some(ni) = nxt else {
+            return .Some(sql_val_error(tokens[cursor].start, "incomplete WITH clause"))
+        }
+        cursor = ni
+    }
+    let main_idx = 0u64
+    let have_main = false
+    let parsing = true
+    while parsing {
+        if cursor >= limit || (tokens[cursor].kind != .Ident && tokens[cursor].kind != .QuotedIdent) {
+            return .Some(sql_val_error(tokens[with_idx].start, "invalid WITH clause"))
+        }
+        let after_name = sig_next_before(tokens, cursor + 1, limit)
+        let .Some(an) = after_name else {
+            return .Some(sql_val_error(tokens[cursor].start, "invalid WITH clause"))
+        }
+        let as_scan = an
+        if tokens[as_scan].kind == .LParen {
+            let cp = skip_parens(tokens, as_scan, limit)
+            let .Some(after_cp) = cp else {
+                return .Some(sql_val_error(tokens[as_scan].start, "unterminated CTE column list"))
+            }
+            let nxt = sig_next_before(tokens, after_cp, limit)
+            let .Some(ni) = nxt else {
+                return .Some(sql_val_error(tokens[cursor].start, "invalid WITH clause"))
+            }
+            as_scan = ni
+        }
+        if as_scan >= limit || tokens[as_scan].kind != .Ident
+            || !eq_ignore_ascii_case(tokens[as_scan].text, "as")
+        {
+            return .Some(sql_val_error(tokens[cursor].start, "CTE is missing AS"))
+        }
+        let after_as = sig_next_before(tokens, as_scan + 1, limit)
+        let .Some(aa) = after_as else {
+            return .Some(sql_val_error(tokens[as_scan].start, "invalid WITH clause"))
+        }
+        let body_prep = aa
+        if tokens[body_prep].kind == .Ident && eq_ignore_ascii_case(tokens[body_prep].text, "not") {
+            let nxt = sig_next_before(tokens, body_prep + 1, limit)
+            let .Some(ni) = nxt else {
+                return .Some(sql_val_error(tokens[body_prep].start, "invalid WITH clause"))
+            }
+            body_prep = ni
+        }
+        if tokens[body_prep].kind == .Ident
+            && eq_ignore_ascii_case(tokens[body_prep].text, "materialized")
+        {
+            let nxt = sig_next_before(tokens, body_prep + 1, limit)
+            let .Some(ni) = nxt else {
+                return .Some(sql_val_error(tokens[body_prep].start, "invalid WITH clause"))
+            }
+            body_prep = ni
+        }
+        if body_prep >= limit || tokens[body_prep].kind != .LParen {
+            return .Some(sql_val_error(tokens[cursor].start, "CTE body must be parenthesized"))
+        }
+        let after_body_opt = skip_parens(tokens, body_prep, limit)
+        let .Some(after_body) = after_body_opt else {
+            return .Some(sql_val_error(tokens[body_prep].start, "unterminated CTE body"))
+        }
+        let body_limit = after_body - 1u64
+        let first_body_opt = sig_next_before(tokens, body_prep + 1, body_limit)
+        let .Some(first_body) = first_body_opt else {
+            return .Some(sql_val_error(tokens[body_prep].start, "empty CTE body"))
+        }
+        let body_err = check_with_leading(tokens, first_body, body_limit, allow_dml, depth + 1u32)
+        match body_err {
+            .Some(e) => return .Some(e),
+            .None => {},
+        }
+        let after_sig_opt = sig_next_before(tokens, after_body, limit)
+        let .Some(after_sig_raw) = after_sig_opt else {
+            return .Some(sql_val_error(tokens[with_idx].start, "WITH clause has no main statement"))
+        }
+        let after_clause_opt = skip_cte_search_cycle(tokens, after_sig_raw, limit)
+        let .Some(after_sig) = after_clause_opt else {
+            return .Some(sql_val_error(tokens[after_sig_raw].start, "invalid SEARCH/CYCLE clause"))
+        }
+        if tokens[after_sig].kind == .Comma {
+            let next_cte_opt = sig_next_before(tokens, after_sig + 1, limit)
+            let .Some(next_cte) = next_cte_opt else {
+                return .Some(sql_val_error(tokens[after_sig].start, "missing CTE after comma"))
+            }
+            cursor = next_cte
+        } else {
+            main_idx = after_sig
+            have_main = true
+            parsing = false
+        }
+    }
+    if have_main {
+        return check_with_leading(tokens, main_idx, limit, allow_dml, depth + 1u32)
+    }
+    .None
+}
+
+priv fn parse_in_list(tokens: Vec<Token>, start_after_in: u64, allow_param: bool) -> Option<(u64, bool)> {
+    let open_opt = sig_next(tokens, start_after_in)
+    let .Some(open_idx) = open_opt else { return .None }
+    if tokens[open_idx].kind != .LParen {
+        return .None
+    }
+    let cur = open_idx + 1
+    let all_numeric = true
+    let count = 0u64
+    let done = false
+    while !done {
+        let item_opt = sig_next(tokens, cur)
+        let .Some(item_idx) = item_opt else { return .None }
+        let item_kind = tokens[item_idx].kind
+        let next_from = item_idx + 1
+        let is_num = false
+        if item_kind == .NumberLit {
+            is_num = true
+        } else if item_kind == .Operator && tokens[item_idx].text == "-" {
+            let num_opt = sig_next(tokens, item_idx + 1)
+            let .Some(num_idx) = num_opt else { return .None }
+            if tokens[num_idx].kind != .NumberLit {
+                return .None
+            }
+            is_num = true
+            next_from = num_idx + 1
+        } else if item_kind == .UuidLit || item_kind == .StringLit || item_kind == .EscapeString
+            || item_kind == .DollarString
+        {
+            is_num = false
+        } else if item_kind == .Param && allow_param {
+            is_num = false
+        } else {
+            return .None
+        }
+        count += 1
+        if !is_num {
+            all_numeric = false
+        }
+        let sep_opt = sig_next(tokens, next_from)
+        let .Some(sep_idx) = sep_opt else { return .None }
+        if tokens[sep_idx].kind == .RParen {
+            if count == 0 {
+                return .None
+            }
+            return .Some((sep_idx + 1, all_numeric))
+        }
+        if tokens[sep_idx].kind == .Comma {
+            cur = sep_idx + 1
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn is_unary_keyword(word: str) -> bool {
+    eq_ignore_ascii_case(word, "where") || eq_ignore_ascii_case(word, "and")
+        || eq_ignore_ascii_case(word, "or") || eq_ignore_ascii_case(word, "not")
+        || eq_ignore_ascii_case(word, "select") || eq_ignore_ascii_case(word, "then")
+        || eq_ignore_ascii_case(word, "else") || eq_ignore_ascii_case(word, "when")
+        || eq_ignore_ascii_case(word, "case") || eq_ignore_ascii_case(word, "by")
+        || eq_ignore_ascii_case(word, "limit") || eq_ignore_ascii_case(word, "offset")
+        || eq_ignore_ascii_case(word, "on") || eq_ignore_ascii_case(word, "having")
+        || eq_ignore_ascii_case(word, "returning") || eq_ignore_ascii_case(word, "values")
+        || eq_ignore_ascii_case(word, "in") || eq_ignore_ascii_case(word, "between")
+        || eq_ignore_ascii_case(word, "like") || eq_ignore_ascii_case(word, "ilike")
+        || eq_ignore_ascii_case(word, "is") || eq_ignore_ascii_case(word, "as")
+        || eq_ignore_ascii_case(word, "from") || eq_ignore_ascii_case(word, "set")
+}
+
+priv fn is_unary_context(prev_kind: Option<TokenKind>, prev_ident: str) -> bool {
+    match prev_kind {
+        .None => true,
+        .Some(k) => {
+            if k == .Operator || k == .LParen || k == .LBracket || k == .Comma
+                || k == .Semicolon || k == .TypeCast
+            {
+                true
+            } else if k == .Ident {
+                is_unary_keyword(prev_ident)
+            } else {
+                false
+            }
+        },
+    }
+}
+
+pub fn rewrite_sql_literals(input: str, opts: RewriteOptions) -> str {
+    let tokens = try {
+        tokenize(input, .Expression)?
+    } catch {
+        pgclot_core.model.CoreError.SqlValidationError { .. } => {
+            if opts.lowercase_idents && opts.collapse_whitespace {
+                return collapse_whitespace_lower(input)
+            }
+            return input.clone()
+        },
+        other => {
+            let _ = other
+            if opts.lowercase_idents && opts.collapse_whitespace {
+                return collapse_whitespace_lower(input)
+            }
+            return input.clone()
+        },
+    }
+    let out = std.text.Builder.new()
+    let pending_space = false
+    let i = 0u64
+    let prev_kind: Option<TokenKind> = .None
+    let prev_ident: str = ""
+    let allow_param_collapse = opts.param_placeholder.is_some()
+    while i < tokens.len() {
+        let tok = tokens[i]
+        let kind = tok.kind
+        if kind == .Whitespace {
+            if opts.collapse_whitespace {
+                if out.len() > 0 {
+                    pending_space = true
+                }
+            } else {
+                out.push_str(tok.text)
+            }
+            i += 1
+        } else if kind == .Comment {
+            if opts.drop_comments {
+                if opts.collapse_whitespace {
+                    if out.len() > 0 {
+                        pending_space = true
+                    }
+                }
+            } else {
+                pending_space = emit_piece(mut out, opts.collapse_whitespace, pending_space, tok.text)
+            }
+            i += 1
+        } else if kind == .Ident && opts.collapse_in_lists && eq_ignore_ascii_case(tok.text, "in") {
+            let list_opt = parse_in_list(tokens, i + 1, allow_param_collapse)
+            if list_opt is .Some(found) {
+                let (end_idx, all_num) = found
+                let ph = if all_num { opts.number_placeholder } else { opts.string_placeholder }
+                let in_word = if opts.lowercase_idents { "in" } else { tok.text }
+                let special: str = ""
+                special.push(in_word)
+                if opts.collapse_whitespace {
+                    special.push(" ( ")
+                    special.push(ph)
+                    special.push(" )")
+                } else {
+                    special.push(" (")
+                    special.push(ph)
+                    special.push(")")
+                }
+                pending_space = emit_piece(mut out, opts.collapse_whitespace, pending_space, special)
+                prev_kind = .Some(.RParen)
+                prev_ident = ""
+                i = end_idx
+            } else {
+                let word = if opts.lowercase_idents { lower_ascii(tok.text) } else { tok.text }
+                pending_space = emit_piece(mut out, opts.collapse_whitespace, pending_space, word)
+                prev_kind = .Some(.Ident)
+                prev_ident = word
+                i += 1
+            }
+        } else if kind == .Operator && tok.text == "-" {
+            let num_opt = sig_next(tokens, i + 1)
+            let mut_num = false
+            if num_opt is .Some(num_idx) {
+                if tokens[num_idx].kind == .NumberLit {
+                    mut_num = true
+                }
+            }
+            if mut_num && is_unary_context(prev_kind, prev_ident) {
+                let num_idx = match num_opt { .Some(v) => v, .None => i }
+                pending_space = emit_piece(
+                    mut out,
+                    opts.collapse_whitespace,
+                    pending_space,
+                    opts.number_placeholder,
+                )
+                prev_kind = .Some(.NumberLit)
+                prev_ident = ""
+                i = num_idx + 1
+            } else {
+                pending_space = emit_piece(mut out, opts.collapse_whitespace, pending_space, tok.text)
+                prev_kind = .Some(.Operator)
+                prev_ident = ""
+                i += 1
+            }
+        } else if kind == .StringLit || kind == .EscapeString || kind == .DollarString {
+            pending_space = emit_piece(
+                mut out,
+                opts.collapse_whitespace,
+                pending_space,
+                opts.string_placeholder,
+            )
+            prev_kind = .Some(kind)
+            prev_ident = ""
+            i += 1
+        } else if kind == .UuidLit {
+            pending_space = emit_piece(
+                mut out,
+                opts.collapse_whitespace,
+                pending_space,
+                opts.uuid_placeholder,
+            )
+            prev_kind = .Some(.UuidLit)
+            prev_ident = ""
+            i += 1
+        } else if kind == .NumberLit {
+            pending_space = emit_piece(
+                mut out,
+                opts.collapse_whitespace,
+                pending_space,
+                opts.number_placeholder,
+            )
+            prev_kind = .Some(.NumberLit)
+            prev_ident = ""
+            i += 1
+        } else if kind == .Param {
+            let piece = match opts.param_placeholder {
+                .Some(p) => p,
+                .None => tok.text,
+            }
+            pending_space = emit_piece(mut out, opts.collapse_whitespace, pending_space, piece)
+            prev_kind = .Some(.Param)
+            prev_ident = ""
+            i += 1
+        } else {
+            let piece = if kind == .Ident && opts.lowercase_idents {
+                lower_ascii(tok.text)
+            } else {
+                tok.text
+            }
+            pending_space = emit_piece(mut out, opts.collapse_whitespace, pending_space, piece)
+            prev_kind = .Some(kind)
+            prev_ident = if kind == .Ident { piece } else { "" }
+            i += 1
+        }
+    }
+    out.finish()
+}
+
+pub fn normalize_sql(sql: str) -> str {
+    rewrite_sql_literals(
+        sql,
+        RewriteOptions {
+            string_placeholder: "?",
+            number_placeholder: "?",
+            uuid_placeholder: "?",
+            param_placeholder: .Some("?"),
+            collapse_in_lists: true,
+            lowercase_idents: true,
+            drop_comments: true,
+            collapse_whitespace: true,
+        },
+    )
+}
+
+pub fn extract_predicate_tokens(expr: str) -> Vec<str> {
+    let tokens = try {
+        tokenize(expr, .Expression)?
+    } catch {
+        pgclot_core.model.CoreError.SqlValidationError { .. } => return [],
+        other => {
+            let _ = other
+            return []
+        },
+    }
+    let out: Vec<str> = []
+    for t in tokens {
+        let k = t.kind
+        if k == .Whitespace || k == .Comment || k == .LParen || k == .RParen || k == .Comma {
+        } else if k == .Ident || k == .Operator {
+            out.push(lower_ascii(t.text))
+        } else if k == .QuotedIdent {
+            out.push(t.text.clone())
+        } else if k == .StringLit || k == .EscapeString || k == .DollarString || k == .UuidLit
+            || k == .NumberLit || k == .Param
+        {
+            out.push("?")
+        } else {
+            out.push(t.text.clone())
+        }
+    }
+    out
+}

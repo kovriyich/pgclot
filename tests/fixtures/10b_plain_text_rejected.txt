@@ -1,0 +1,6 @@
+Seq Scan on orders  (cost=0.00..1500.00 rows=120 width=64) (actual time=0.012..18.420 rows=120 loops=1)
+  Filter: ((user_id = 42) AND (status = 'paid'::text))
+  Rows Removed by Filter: 98500
+  Buffers: shared hit=4200 read=1800
+Planning Time: 0.380 ms
+Execution Time: 482.500 ms

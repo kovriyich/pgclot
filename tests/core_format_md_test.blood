@@ -1,0 +1,372 @@
+namespace pgclot_core_format_md_test
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze_fx(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(read_fixture(name)?, pgclot_core.AnalyzeOptions.default())?
+}
+
+priv fn has_byte(s: str, target: u8) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_allowed(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = b == 0x09u8 || b == 0x0Au8 || (b >= 0x20u8 && b <= 0x7Eu8)
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn count_unescaped_pipes(line: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '\\' && i + 1u64 < line.len() {
+            i += 2u64
+        } else {
+            if b == '|' {
+                count += 1u64
+            }
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn assert_valid_gfm_tables(md: str) {
+    let lines = std.text.lines(md)
+    let expected = 0u64
+    for ln in lines {
+        if ln.starts_with("|") {
+            let cnt = count_unescaped_pipes(ln)
+            if expected == 0u64 {
+                expected = cnt
+            } else {
+                assert cnt == expected
+            }
+        } else {
+            expected = 0u64
+        }
+    }
+}
+
+priv fn count_substr(s: str, needle: str) -> u64 {
+    std.text.count(s, needle)
+}
+
+test "single plan md renders valid GFM tables with zero ANSI" {
+    provide { std.sys.Host } {
+        let plan = analyze_fx("01_simple_seq_vs_idx.json")?
+        let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions.default())
+        assert !has_byte(md, 0x1Bu8)
+        assert md.contains("Execution Time")
+        assert md.contains("Top Bottlenecks")
+        assert md.contains("SEQ_SCAN_LARGE")
+        assert_valid_gfm_tables(md)
+    }
+}
+
+test "single plan table respects no_color and balances ANSI resets" {
+    provide { std.sys.Host } {
+        let plan = analyze_fx("01_simple_seq_vs_idx.json")?
+        let plain = pgclot_core.format_analysis_table(
+            plan,
+            pgclot_core.format_md.FormatOptions { ascii: false, no_color: true },
+        )
+        assert !has_byte(plain, 0x1Bu8)
+        assert plain.contains("Limit")
+        assert plain.contains("Sort")
+        assert plain.contains("Seq Scan")
+
+        let colored = pgclot_core.format_analysis_table(
+            plan,
+            pgclot_core.format_md.FormatOptions { ascii: false, no_color: false },
+        )
+        assert has_byte(colored, 0x1Bu8)
+        let resets = count_substr(colored, "\x1b[0m")
+        let opens = count_substr(colored, "\x1b[") - resets
+        assert opens > 0u64
+        assert opens == resets
+    }
+}
+
+test "ascii mode emits strictly 7-bit ASCII including estimate banners" {
+    provide { std.sys.Host } {
+        let opts = pgclot_core.format_md.FormatOptions { ascii: true, no_color: true }
+        let est = analyze_fx("02_estimate_only.json")?
+        let est_md = pgclot_core.format_analysis_md(est, opts)
+        let est_tbl = pgclot_core.format_analysis_table(est, opts)
+        assert est_md.contains("ESTIMATE ONLY")
+        assert is_ascii_allowed(est_md)
+        assert is_ascii_allowed(est_tbl)
+
+        let ana = analyze_fx("01_simple_seq_vs_idx_after.json")?
+        let d = pgclot_core.diff.diff_plans(est, "est_a", ana, "ana_b", pgclot_core.model.DiffOptions.default())
+        let d_md = pgclot_core.format_diff_md(d, opts)
+        let d_tbl = pgclot_core.format_diff_table(d, opts)
+        assert d_md.starts_with("> **ESTIMATE DIFF** --")
+        assert d_tbl.starts_with("=== ESTIMATE DIFF")
+        assert is_ascii_allowed(d_md)
+        assert is_ascii_allowed(d_tbl)
+    }
+}
+
+test "diff analyzed renders verdict, summary, shape, advice and regressions" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/06_mixed_verdict_a.json")?
+        let b = analyze_fx("11_diff_pairs/06_mixed_verdict_b.json")?
+        let d = pgclot_core.diff.diff_plans(a, "before", b, "after", pgclot_core.model.DiffOptions.default())
+        let md = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert !md.contains("ESTIMATE DIFF")
+        assert md.contains("MIXED")
+        assert md.contains("Diff Summary")
+        assert md.contains("Shape Changes")
+        assert md.contains("Advice Changes")
+        assert md.contains("TEMP_DISK_SPILL")
+        assert md.contains("[CRIT]")
+        assert_valid_gfm_tables(md)
+        let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert !has_byte(tbl, 0x1Bu8)
+        assert tbl.contains("MIXED")
+        assert !tbl.contains("ESTIMATE DIFF")
+    }
+}
+
+test "delta_pct none formats as n/a with no NaN or Infinity" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/04_spill_regression_a.json")?
+        let b = analyze_fx("11_diff_pairs/04_spill_regression_b.json")?
+        let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
+        assert d.diff_summary.temp_written_blocks.delta_pct == .None
+        let md = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert md.contains("n/a")
+        assert tbl.contains("n/a")
+        assert !md.contains("NaN")
+        assert !md.contains("Inf")
+        assert !tbl.contains("NaN")
+        assert !tbl.contains("Inf")
+    }
+}
+
+test "estimate mode populates cost and planned rows lookups" {
+    provide { std.sys.Host } {
+        let e = analyze_fx("02_estimate_only.json")?
+        let md = pgclot_core.format_analysis_md(e, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert md.contains("Total Cost")
+        assert md.contains("Plan Rows")
+        assert md.contains("1500")
+        assert md.contains("50000")
+        let after = analyze_fx("01_simple_seq_vs_idx_after.json")?
+        let d = pgclot_core.diff.diff_plans(e, "e1", after, "a2", pgclot_core.model.DiffOptions.default())
+        let dmd = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert dmd.contains("ESTIMATE DIFF")
+        assert dmd.contains("Root Rows (planned)")
+        assert dmd.contains("Delta Cost")
+        assert dmd.contains("1500")
+        assert dmd.contains("120")
+        assert dmd.contains("-1415.88")
+        assert_valid_gfm_tables(dmd)
+        let dtbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert dtbl.contains("Node Diffs:")
+        assert dtbl.contains("-1415.88")
+    }
+}
+
+test "markdown escapes pipes and newlines in cells" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"a | b\\nc\",\"Alias\":\"a | b\\nc\",\"Plan Rows\":1,\"Total Cost\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Shared Hit Blocks\":1},\"Execution Time\":1.0}]"
+    let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert md.contains("a \\| b c")
+    assert_valid_gfm_tables(md)
+}
+
+test "review fix 7 and 8: control chars sanitized and backslashes escaped" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"x\\\\|y\\u001b[2J\\nz\",\"Alias\":\"bad\",\"Plan Rows\":1,\"Total Cost\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Shared Hit Blocks\":1},\"Execution Time\":1.0}]"
+    let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+    let tbl = pgclot_core.format_analysis_table(plan, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+    assert !has_byte(md, 0x1Bu8)
+    assert !has_byte(tbl, 0x1Bu8)
+    assert md.contains("x\\\\\\|y[2J z")
+    assert_valid_gfm_tables(md)
+}
+
+test "review fix 9: table padding aligns by char_count for non-ASCII headers" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("11_diff_pairs/01_seq_to_idx_a.json")?
+        let b = analyze_fx("11_diff_pairs/01_seq_to_idx_b.json")?
+        let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
+        let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+        let lines = std.text.lines(tbl)
+        let hdr_chars = 0u64
+        let row_chars = 0u64
+        for ln in lines {
+            if ln.contains("Metric") && ln.contains("Δ") {
+                hdr_chars = std.text.char_count(ln)
+            }
+            if ln.contains("Execution Time") {
+                row_chars = std.text.char_count(ln)
+            }
+        }
+        assert hdr_chars > 0u64
+        assert hdr_chars == row_chars
+    }
+}
+
+test "review fix 10 and 11: diff md avoids nested bullets and diff table has Node Diffs" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("01_simple_seq_vs_idx.json")?
+        let b = analyze_fx("01_simple_seq_vs_idx_after.json")?
+        let d = pgclot_core.diff.diff_plans(a, "before", b, "after", pgclot_core.model.DiffOptions.default())
+        let md = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        for ln in std.text.lines(md) {
+            assert !ln.starts_with("- - ")
+            assert !ln.starts_with("- + ")
+        }
+        let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert tbl.contains("Node Diffs:")
+    }
+}
+
+test "review fix 12: no +0.00 ms and 999.996 rounds to 1000.0 ms" {
+    let raw_a = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":999.996,\"Shared Hit Blocks\":1},\"Execution Time\":999.996}]"
+    let raw_b = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":999.997,\"Shared Hit Blocks\":1},\"Execution Time\":999.997}]"
+    let a = pgclot_core.analyze_input(raw_a, pgclot_core.AnalyzeOptions.default())?
+    let b = pgclot_core.analyze_input(raw_b, pgclot_core.AnalyzeOptions.default())?
+    let md_a = pgclot_core.format_analysis_md(a, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert md_a.contains("1000.0 ms")
+    assert !md_a.contains("1000.00 ms")
+    let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
+    let dmd = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert !dmd.contains("+0.00 ms")
+    assert !dmd.contains("+0.0 ms")
+}
+
+test "p2 fix 2: fmt_bytes promotes unit after rounding near 1 GiB and 1 MiB" {
+    let raw_gib = "[{\"Plan\":{\"Node Type\":\"Sort\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Temp Written Blocks\":131071},\"Execution Time\":1.0}]"
+    let p_gib = pgclot_core.analyze_input(raw_gib, pgclot_core.AnalyzeOptions.default())?
+    let md_gib = pgclot_core.format_analysis_md(p_gib, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert md_gib.contains("1.00 GiB")
+    assert !md_gib.contains("1024.0 MiB")
+
+    let raw_mib = "[{\"Plan\":{\"Node Type\":\"Sort\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Temp Written Blocks\":128},\"Execution Time\":1.0}]"
+    let p_mib = pgclot_core.analyze_input(raw_mib, pgclot_core.AnalyzeOptions.default())?
+    let md_mib = pgclot_core.format_analysis_md(p_mib, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert md_mib.contains("1.0 MiB")
+}
+
+test "p2 fix 3: diff table dynamically sizes Node A/B columns for long labels" {
+    provide { std.sys.Host } {
+        let a = analyze_fx("01_simple_seq_vs_idx.json")?
+        let b = analyze_fx("01_simple_seq_vs_idx_after.json")?
+        let d = pgclot_core.diff.diff_plans(a, "before", b, "after", pgclot_core.model.DiffOptions.default())
+        let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        let in_nd = false
+        let header_status_col = 0u64
+        for ln in std.text.lines(tbl) {
+            if ln == "Node Diffs:" {
+                in_nd = true
+                continue
+            }
+            if in_nd && ln.contains("Status") {
+                header_status_col = std.text.find(ln, "Status") ?? 0u64
+            } else if in_nd && ln.contains("operator_changed") {
+                let st_col = std.text.find(ln, "improved") ?? 0u64
+                assert st_col == header_status_col
+            } else if in_nd && ln.contains("exact") {
+                let st_col = std.text.find(ln, "unchanged") ?? 0u64
+                assert st_col == header_status_col
+            }
+        }
+        assert header_status_col > 0u64
+    }
+}
+
+test "p2 fix 4a: diff markdown covers all four verdicts" {
+    provide { std.sys.Host } {
+        let opts = pgclot_core.format_md.FormatOptions { ascii: true, no_color: true }
+        let cases: Vec<(str, str, str)> = [
+            ("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json", "IMPROVED"),
+            ("11_diff_pairs/04_spill_regression_a.json", "11_diff_pairs/04_spill_regression_b.json", "REGRESSED"),
+            ("11_diff_pairs/06_mixed_verdict_a.json", "11_diff_pairs/06_mixed_verdict_b.json", "MIXED"),
+            ("11_diff_pairs/07_zero_baseline_and_noise_a.json", "11_diff_pairs/07_zero_baseline_and_noise_b.json", "NEUTRAL"),
+        ]
+        for c in cases {
+            let a = analyze_fx(c.0)?
+            let b = analyze_fx(c.1)?
+            let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
+            let md = pgclot_core.format_diff_md(d, opts)
+            assert md.contains(c.2)
+            assert_valid_gfm_tables(md)
+            let tbl = pgclot_core.format_diff_table(d, opts)
+            assert tbl.contains(c.2)
+        }
+    }
+}
+
+test "p2 fix 4c: cyrillic data row padding aligns by char_count" {
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"заказы_клиентов\",\"Alias\":\"заказы_клиентов\",\"Plan Rows\":1,\"Total Cost\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Shared Hit Blocks\":1},\"Execution Time\":1.0}]"
+    let p = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    let tbl = pgclot_core.format_analysis_table(p, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+    let in_bn = false
+    let hdr_chars = 0u64
+    let row_chars = 0u64
+    for ln in std.text.lines(tbl) {
+        if ln == "Top Bottlenecks:" {
+            in_bn = true
+            continue
+        }
+        if in_bn && ln.contains("Exclusive") {
+            hdr_chars = std.text.char_count(ln)
+        } else if in_bn && ln.contains("заказы_клиентов") {
+            row_chars = std.text.char_count(ln)
+        }
+    }
+    assert hdr_chars > 0u64
+    assert hdr_chars == row_chars
+}
+
+test "Medium #6 and §1.3: near-integer fmt_num, backtick fingerprint, and exported helpers" {
+    // Near-integer rounding: 1.9999999999 -> "2" (not "2.00")
+    let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1.9999999999,\"Total Cost\":1.9999999999,\"Actual Rows\":1.9999999999,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Shared Hit Blocks\":1},\"Execution Time\":1.0}]"
+    let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
+    plan.meta.query_fingerprint = "abc`def"
+    let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    assert md.contains("| Total Cost | 2 |")
+    assert md.contains("| Root Rows (actual / planned) | 2 / 2 |")
+    assert md.contains("fingerprint: ``abc`def`` (")
+    assert_valid_gfm_tables(md)
+
+    // Exported formatting helpers
+    assert pgclot_core.format_md.fmt_fixed(-0.0001, 2u8) == "0.00"
+    assert pgclot_core.format_md.fmt_ms(12.345) == "12.35 ms"
+    assert pgclot_core.format_md.fmt_signed_ms(0.001) == "0.00 ms"
+    assert pgclot_core.format_md.fmt_signed_ms(1.5) == "+1.50 ms"
+    assert pgclot_core.format_md.fmt_pct(50.0) == "50.0%"
+    assert pgclot_core.format_md.fmt_delta_pct(.Some(0.01)) == "0.0%"
+    assert pgclot_core.format_md.fmt_delta_pct(.Some(12.34)) == "+12.3%"
+    assert pgclot_core.format_md.fmt_delta_pct(.None) == "n/a"
+    assert pgclot_core.format_md.fmt_signed_i64(42i64) == "+42"
+    assert pgclot_core.format_md.fmt_signed_i64(-5i64) == "-5"
+    assert pgclot_core.format_md.fmt_bytes(1024u64) == "1.0 KiB"
+    assert pgclot_core.format_md.sanitize("a\x1b[31mb\nc") == "a[31mb c"
+    assert pgclot_core.format_md.pad_end("hi", 5u64) == "hi   "
+    assert pgclot_core.format_md.pad_start("hi", 5u64) == "   hi"
+}

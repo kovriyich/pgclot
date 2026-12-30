@@ -1,0 +1,235 @@
+namespace pgclot_cli_unit_test
+
+priv fn exit_code(o: pgclot.adapters.cli_commands.CommandOutcome) -> u8 {
+    match o {
+        .Exit { code } => code,
+        _ => 255u8,
+    }
+}
+
+priv fn mk_row(id: i64, fp: str, label: str, tags: Vec<str>, crit: i64) -> pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
+    pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
+        id,
+        query_fingerprint: fp.clone(),
+        fp_source: .Sql,
+        tags: tags.clone(),
+        label: label.clone(),
+        pg_version: "16.4",
+        git_rev: "abc123",
+        source: "file",
+        input_format: "json",
+        created_at_ns: 100i64,
+        is_analyzed: true,
+        execution_ms: 12.5,
+        planning_ms: 0.4,
+        total_buffers: 100i64,
+        shared_read_blocks: 10i64,
+        temp_written_blocks: 0i64,
+        max_row_skew: 1.0,
+        node_count: 3i64,
+        critical_advice_count: crit,
+    }
+}
+
+test "cli.run handles --help, --version, history --help, history --version, and unknown commands" {
+    provide { std.sys.Host } {
+        assert exit_code(pgclot.adapters.cli.run(["--help"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["-h"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["--version"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["-V"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "--help"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "--version"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "-V"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "bogus"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["no-such-command-or-file"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["--unknown-flag"])) == 2u8
+    }
+}
+
+test "cli.run dispatches analyze, diff, export, open, and history lifecycle end-to-end" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-cli-unit-")?
+        defer t.close_quiet()
+        let db = std.path.join(t.path(), "history.db")
+        let out_md = std.path.join(t.path(), "out.md")
+        let fx = "tests/fixtures/01_simple_seq_vs_idx.json"
+
+        // Save two runs via `history save` and `analyze --save`
+        assert exit_code(pgclot.adapters.cli.run(["history", "save", fx.clone(), "--tag", "v1", "--label", "first", "--db", db.clone()])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["analyze", fx.clone(), "--save", "--tag", "v2", "--label", "second", "--db", db.clone(), "--format", "json"])) == 0u8
+
+        // Reject conflicting flags via CLI parser
+        assert exit_code(pgclot.adapters.cli.run(["analyze", fx.clone(), "--tui", "--format", "json"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["analyze", fx.clone(), "--web", "--format", "md"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["analyze", fx.clone(), "--label", "no-save"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["analyze", fx.clone(), "--git-rev", "deadbeef"])) == 2u8
+        assert exit_code(pgclot.adapters.cli.run(["analyze", fx.clone(), "--max-db-mb", "32"])) == 2u8
+
+        // List, show, tag, diff (prev vs latest sharing one Store handle), export, prune
+        assert exit_code(pgclot.adapters.cli.run(["history", "list", "--db", db.clone(), "--ascii", "--no-color"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "show", "latest", "--db", db.clone(), "--format", "json"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "tag", "latest", "v3", "--db", db.clone()])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["history", "diff", "prev", "latest", "--db", db.clone(), "--format", "json"])) == 0u8
+        assert exit_code(pgclot.adapters.cli.run(["export", "prev", "latest", "--db", db.clone(), "--format", "md", "--ascii", "--no-color", "--out", out_md.clone()])) == 0u8
+        let md = std.sys.Fs.read_text(out_md)?
+        assert !md.contains("\x1b")
+        assert !md.contains("Δ")
+
+        // `open` returns LaunchTuiPlan / LaunchTuiDiff directly without launching a PTY
+        let o1 = pgclot.adapters.cli.run(["open", fx])
+        assert o1 is .LaunchTuiPlan { .. }
+        let o2 = pgclot.adapters.cli.run(["open", "prev", "latest", "--db", db.clone()])
+        assert o2 is .LaunchTuiDiff { .. }
+
+        assert exit_code(pgclot.adapters.cli.run(["history", "prune", "--keep", "1", "--include-tagged", "--db", db])) == 0u8
+    }
+}
+
+test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP, and honours --ascii/--no-color" {
+    let fp = "946a90069b34a80b"
+    let c1 = std.text.from_scalar(0x85u32)
+    let bidi = std.text.from_scalar(0x202Eu32)
+    let evil_label = "ok\x1b[31mSPOOF\x1b]0;title\x07\n#99 fake\r${c1}${bidi}é"
+    let evil_tag = "t\x1b[32m1\nbad"
+    let rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = [mk_row(1i64, fp, evil_label, [evil_tag], 2i64)]
+
+    let plain = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+    assert plain.contains(fp)
+    assert !plain.contains("\x1b")
+    assert !plain.contains("\r")
+    assert !plain.contains(c1)
+    assert !plain.contains(bidi)
+    // Exactly 2 lines: header + 1 row (no injected #99 newline row)
+    let nl = 0u64
+    let i = 0u64
+    while i < plain.len() {
+        if plain.byte(i) == '\n' { nl += 1u64 }
+        i += 1u64
+    }
+    assert nl == 2u64
+    assert plain.contains("okSPOOF #99 fake é")
+
+    let ascii_out = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+    let j = 0u64
+    while j < ascii_out.len() {
+        assert ascii_out.byte(j) < 128u8
+        j += 1u64
+    }
+
+    let colored = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: false })
+    assert colored.contains("\x1b[1m")
+    assert colored.contains("\x1b[31m")
+}
+
+test "detect_git_rev_from handles loose refs, detached HEAD, worktree .git files, and packed-refs (Medium #11)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-gitrev-")?
+        defer t.close_quiet()
+
+        // 1. Standard .git directory with loose ref
+        let r1 = std.path.join(t.path(), "repo1")
+        let sub1 = std.path.join(r1, "nested/dir")
+        std.sys.Fs.make_dir_all(std.path.join(r1, ".git/refs/heads"))?
+        std.sys.Fs.make_dir_all(sub1)?
+        std.sys.Fs.write(std.path.join(r1, ".git/HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(std.path.join(r1, ".git/refs/heads/main"), std.bytes.of_str("1111111111111111111111111111111111111111\n"))?
+        assert pgclot.adapters.cli_commands.detect_git_rev_from(sub1) == "1111111111111111111111111111111111111111"
+
+        // 2. Detached HEAD
+        let r2 = std.path.join(t.path(), "repo2")
+        std.sys.Fs.make_dir_all(std.path.join(r2, ".git"))?
+        std.sys.Fs.write(std.path.join(r2, ".git/HEAD"), std.bytes.of_str("2222222222222222222222222222222222222222\n"))?
+        assert pgclot.adapters.cli_commands.detect_git_rev_from(r2) == "2222222222222222222222222222222222222222"
+
+        // 3. Worktree `.git` file + `commondir` + `packed-refs`
+        let common = std.path.join(t.path(), "main_git")
+        let wt_git = std.path.join(common, "worktrees/wt1")
+        let wt_dir = std.path.join(t.path(), "wt1_work")
+        std.sys.Fs.make_dir_all(wt_git)?
+        std.sys.Fs.make_dir_all(wt_dir)?
+        std.sys.Fs.write(std.path.join(wt_dir, ".git"), std.bytes.of_str("gitdir: ${wt_git}\n"))?
+        std.sys.Fs.write(std.path.join(wt_git, "commondir"), std.bytes.of_str("../..\n"))?
+        std.sys.Fs.write(std.path.join(wt_git, "HEAD"), std.bytes.of_str("ref: refs/heads/packed-branch\n"))?
+        let packed = "# pack-refs with: peeled fully-peeled sorted\n3333333333333333333333333333333333333333 refs/heads/packed-branch\n^4444444444444444444444444444444444444444\n"
+        std.sys.Fs.write(std.path.join(common, "packed-refs"), std.bytes.of_str(packed))?
+        assert pgclot.adapters.cli_commands.detect_git_rev_from(wt_dir) == "3333333333333333333333333333333333333333"
+    }
+}
+
+priv fn write_exec_stub(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o755u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(body).view_of())?
+}
+
+test "cli.run run --file reads SQL from file and rejects conflicting --sql + --file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-cli-runfile-")?
+        defer t.close_quiet()
+        let bin_dir = std.path.join(t.path(), "bin")
+        let out_dir = std.path.join(t.path(), "out")
+        std.sys.Fs.create_dir_mode(bin_dir, 0o700u32)?
+        std.sys.Fs.create_dir_mode(out_dir, 0o700u32)?
+        let sql_file = std.path.join(t.path(), "q.sql")
+        std.sys.Fs.write(sql_file, std.bytes.of_str("SELECT 1;\n"))?
+        let stub_path = std.path.join(bin_dir, "psql")
+        let stub_body = r##"#!/bin/sh
+cat > "$STUB_OUT/stdin"
+printf '__PGCLOT_PG_VERSION__ 17.1\n'
+cat tests/fixtures/01_simple_seq_vs_idx.json
+"##
+        write_exec_stub(stub_path, stub_body)?
+
+        let old_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let patch = std.sys.EnvPatch.new()
+        patch = std.sys.EnvPatch.set(move patch, "PATH", "${bin_dir}:${old_path}")?
+        patch = std.sys.EnvPatch.set(move patch, "STUB_OUT", out_dir)?
+        let out_json = std.path.join(t.path(), "plan.json")
+        provide { std.sys.Env.Overlay(patch) } {
+            assert exit_code(pgclot.adapters.cli.run(["run", "--sql", "SELECT 1", "--file", sql_file.clone()])) == 2u8
+            assert exit_code(pgclot.adapters.cli.run(["run", "--file", sql_file, "--format", "json", "--out", out_json.clone()])) == 0u8
+        }
+        let plan_json = std.sys.Fs.read_text(out_json)?
+        assert plan_json.contains("\"pg_version\":\"17.1\"")
+    }
+}
+
+test "exec_run rejects DATABASE_URL sslpassword in preflight before ALLOW_DML_WARNING or psql lookup (P2 #5)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-cli-dburl-")?
+        defer t.close_quiet()
+        let empty_bin = std.path.join(t.path(), "empty_bin")
+        let stub_bin = std.path.join(t.path(), "stub_bin")
+        let marker = std.path.join(t.path(), "spawned")
+        std.sys.Fs.create_dir_mode(empty_bin, 0o700u32)?
+        std.sys.Fs.create_dir_mode(stub_bin, 0o700u32)?
+        let stub_path = std.path.join(stub_bin, "psql")
+        write_exec_stub(stub_path, "#!/bin/sh\necho spawned > \"$$MARKER\"\n")?
+
+        // Case 1: missing psql in PATH + --allow-dml + DATABASE_URL with sslpassword -> fails with sslpassword, not missing psql or DML warning.
+        let p1 = std.sys.EnvPatch.new()
+        p1 = std.sys.EnvPatch.set(move p1, "PATH", empty_bin)?
+        p1 = std.sys.EnvPatch.set(move p1, "DATABASE_URL", "postgres://u@h/db?sslpassword=TOPSECRET")?
+        provide { std.sys.Env.Overlay(p1), std.sys.Stdio.Capture } {
+            assert exit_code(pgclot.adapters.cli.run(["run", "--allow-dml", "--sql", "DELETE FROM orders WHERE id = 1"])) == 2u8
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("sslpassword") && err.contains("PGSERVICE")
+            assert !err.contains("WARNING: --allow-dml")
+            assert !err.contains("psql executable not found")
+        }
+
+        // Case 2: stub psql in PATH + --allow-dml + DATABASE_URL with percent-encoded %73slpassword -> fails before DML warning and never spawns psql.
+        let p2 = std.sys.EnvPatch.new()
+        p2 = std.sys.EnvPatch.set(move p2, "PATH", stub_bin)?
+        p2 = std.sys.EnvPatch.set(move p2, "MARKER", marker)?
+        p2 = std.sys.EnvPatch.set(move p2, "DATABASE_URL", "postgres://u@h/db?%73slpassword=SECRET73")?
+        provide { std.sys.Env.Overlay(p2), std.sys.Stdio.Capture } {
+            assert exit_code(pgclot.adapters.cli.run(["run", "--allow-dml", "--sql", "DELETE FROM orders WHERE id = 1"])) == 2u8
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains("sslpassword") && err.contains("PGSERVICE")
+            assert !err.contains("WARNING: --allow-dml")
+        }
+        assert !std.sys.Fs.exists(marker)?
+    }
+}

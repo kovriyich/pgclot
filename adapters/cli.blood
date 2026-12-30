@@ -1,0 +1,739 @@
+namespace pgclot.adapters.cli
+
+// Argument parsing and routing for the seven `pgclot` commands.
+//
+// Blood v0.0.26 exposes the top-level `cli` module (there is no `std.cli`). Every command is a
+// `@derive(cli.Command)` struct; root-level routing (`pgclot [FILE]`, `-h`, `-V`, unknown
+// commands) is done explicitly so `pgclot unknown-cmd` is a clean `exit 2`. Options whose
+// "explicitly passed" state matters (`--max-*-regression`) are `Option<f64>`: `None` means the
+// user did not pass the flag, so no default can masquerade as an explicit value.
+
+pub const VERSION_TEXT: str = "pgclot 1.0.0"
+
+pub const ROOT_HELP: str = "pgclot - PostgreSQL EXPLAIN plan analyzer\n\nUsage:\n  pgclot [FILE]\n  pgclot <command> [options]\n\nCommands:\n  analyze   Analyze an EXPLAIN plan (FORMAT JSON or plain text)\n  run       Run EXPLAIN through psql and analyze it\n  diff      Compare two plans (supports --ci gating)\n  open      Open a plan or a diff in the TUI\n  history   Manage saved runs (save/list/show/diff/tag/prune)\n  export    Export a plan or a diff as html, md or json\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes: 0 ok, 1 CI gate failed, 2 invalid input or flags."
+
+pub const HISTORY_HELP: str = "pgclot history - manage saved runs\n\nUsage: pgclot history <command> [options]\n\nCommands:\n  save   Save a plan into the history database\n  list   List saved runs\n  show   Show a saved run\n  diff   Diff two saved runs (same flags as `pgclot diff`)\n  tag    Assign a tag to a saved run\n  prune  Delete old runs\n\nUse `pgclot history <command> --help` for details."
+
+// ---------------------------------------------------------------------------------------------
+// Derived command structs
+// ---------------------------------------------------------------------------------------------
+
+@derive(cli.Command)
+@cli.Command(name: "analyze", about: "Analyze an EXPLAIN plan (FORMAT JSON or plain text)")
+pub struct AnalyzeArgs {
+    @cli.Command(positional: true, help: "Plan file, or - for stdin", value_name: "FILE")
+    file: Option<str>,
+    @cli.Command(help: "table|json|md|html (default: table)", value_name: "FMT")
+    format: Option<str>,
+    @cli.Command(help: "Write the report to a file", value_name: "FILE")
+    out: Option<str>,
+    @cli.Command(help: "Token budget for JSON output (min 200)", value_name: "TOKENS")
+    budget: Option<i64>,
+    @cli.Command(help: "Redact SQL literals")
+    redact: bool,
+    @cli.Command(help: "Redact all identifiers and literals")
+    redact_all: bool,
+    @cli.Command(help: "Save the run into the history database")
+    save: bool,
+    @cli.Command(help: "Tag for the saved run (needs --save)", value_name: "NAME")
+    tag: Option<str>,
+    @cli.Command(help: "Move an existing tag (needs --save)")
+    force: bool,
+    @cli.Command(help: "Label for the saved run (needs --save)", value_name: "TEXT")
+    label: Option<str>,
+    @cli.Command(help: "Query text or @file for the fingerprint", value_name: "SQL|@FILE")
+    query: Option<str>,
+    @cli.Command(help: "Git revision to store (needs --save; default: auto)", value_name: "REV")
+    git_rev: Option<str>,
+    @cli.Command(help: "Open the interactive TUI")
+    tui: bool,
+    @cli.Command(help: "Render HTML and open it in a browser")
+    web: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "History size limit in MiB (needs --save; env: PGCLOT_MAX_DB_MB)", value_name: "MIB")
+    max_db_mb: Option<i64>,
+    @cli.Command(help: "Input size limit in MiB (max 64)", default: "16", value_name: "MIB")
+    max_input_mb: i64,
+    @cli.Command(help: "Use 7-bit ASCII only")
+    ascii: bool,
+    @cli.Command(help: "Disable ANSI colors (also NO_COLOR)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "run",
+    about: "Run EXPLAIN through psql and analyze it\n\nWARNING: --allow-dml runs EXPLAIN ANALYZE on DML inside BEGIN..ROLLBACK; it holds exclusive row/table locks until completion, generates WAL and dead-tuple bloat, and does NOT roll back non-transactional side effects (nextval/setval, dblink/postgres_fdw, pg_advisory_lock)."
+)
+pub struct RunArgs {
+    @cli.Command(help: "Connection string (env: DATABASE_URL)", value_name: "DSN")
+    dsn: Option<str>,
+    @cli.Command(help: "SQL text to explain", value_name: "QUERY")
+    sql: Option<str>,
+    @cli.Command(help: "File with the SQL to explain, or - for stdin", value_name: "FILE")
+    file: Option<str>,
+    @cli.Command(help: "Add VERBOSE", negatable: true, default: "true")
+    verbose: bool,
+    @cli.Command(help: "Plain EXPLAIN without ANALYZE")
+    no_analyze: bool,
+    @cli.Command(help: "Allow DML (really executes it, see above)")
+    allow_dml: bool,
+    @cli.Command(help: "Add SETTINGS")
+    settings: bool,
+    @cli.Command(help: "Add WAL (needs ANALYZE)")
+    wal: bool,
+    @cli.Command(help: "Add MEMORY")
+    memory: bool,
+    @cli.Command(help: "Add SERIALIZE text|binary (needs ANALYZE)", value_name: "MODE")
+    serialize: Option<str>,
+    @cli.Command(help: "Statement timeout in ms", default: "30000", value_name: "MS")
+    timeout: i64,
+    @cli.Command(help: "Lock timeout in ms", default: "5000", value_name: "MS")
+    lock_timeout: i64,
+    @cli.Command(help: "Connect timeout in seconds", default: "10", value_name: "SEC")
+    connect_timeout: i64,
+    @cli.Command(help: "table|json|md|html (default: table)", value_name: "FMT")
+    format: Option<str>,
+    @cli.Command(help: "Write the report to a file", value_name: "FILE")
+    out: Option<str>,
+    @cli.Command(help: "Token budget for JSON output (min 200)", value_name: "TOKENS")
+    budget: Option<i64>,
+    @cli.Command(help: "Redact SQL literals")
+    redact: bool,
+    @cli.Command(help: "Redact all identifiers and literals")
+    redact_all: bool,
+    @cli.Command(help: "Save the run into the history database")
+    save: bool,
+    @cli.Command(help: "Tag for the saved run (needs --save)", value_name: "NAME")
+    tag: Option<str>,
+    @cli.Command(help: "Move an existing tag (needs --save)")
+    force: bool,
+    @cli.Command(help: "Label for the saved run (needs --save)", value_name: "TEXT")
+    label: Option<str>,
+    @cli.Command(help: "Git revision to store (needs --save; default: auto)", value_name: "REV")
+    git_rev: Option<str>,
+    @cli.Command(help: "Open the interactive TUI")
+    tui: bool,
+    @cli.Command(help: "Render HTML and open it in a browser")
+    web: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "History size limit in MiB (needs --save; env: PGCLOT_MAX_DB_MB)", value_name: "MIB")
+    max_db_mb: Option<i64>,
+    @cli.Command(help: "Output size limit in MiB (max 64)", default: "16", value_name: "MIB")
+    max_input_mb: i64,
+    @cli.Command(help: "Use 7-bit ASCII only")
+    ascii: bool,
+    @cli.Command(help: "Disable ANSI colors (also NO_COLOR)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "diff", about: "Compare two plans (supports --ci gating)")
+pub struct DiffArgs {
+    @cli.Command(positional: true, help: "Plan A: file, #id, @tag, prev, latest, -", value_name: "A")
+    a: str,
+    @cli.Command(positional: true, help: "Plan B: file, #id, @tag, prev, latest, -", value_name: "B")
+    b: str,
+    @cli.Command(help: "table|json|md|html (default: table)", value_name: "FMT")
+    format: Option<str>,
+    @cli.Command(help: "Write the report to a file", value_name: "FILE")
+    out: Option<str>,
+    @cli.Command(help: "Token budget for JSON output (min 200)", value_name: "TOKENS")
+    budget: Option<i64>,
+    @cli.Command(help: "Redact SQL literals")
+    redact: bool,
+    @cli.Command(help: "Redact all identifiers and literals")
+    redact_all: bool,
+    @cli.Command(help: "Gate mode: exit 1 on regression, 2 on bad flags")
+    ci: bool,
+    @cli.Command(help: "Max time regression %, default 15 (needs --ci)", value_name: "PCT", allow_hyphen_values: true)
+    max_time_regression: Option<f64>,
+    @cli.Command(help: "Max buffer regression %, default 25 (needs --ci)", value_name: "PCT", allow_hyphen_values: true)
+    max_buffer_regression: Option<f64>,
+    @cli.Command(help: "Max cost regression %, default 15 (needs --ci)", value_name: "PCT", allow_hyphen_values: true)
+    max_cost_regression: Option<f64>,
+    @cli.Command(help: "Noise floor for time deltas in ms", default: "1.0", value_name: "MS", allow_hyphen_values: true)
+    min_ms: f64,
+    @cli.Command(help: "Noise floor for buffer deltas in blocks", default: "128", value_name: "N", allow_hyphen_values: true)
+    min_buffer_blocks: i64,
+    @cli.Command(help: "Fail on a new TEMP_DISK_SPILL advice (needs --ci)")
+    fail_on_spill: bool,
+    @cli.Command(help: "Fail on a new SEQ_SCAN_LARGE advice (needs --ci)")
+    fail_on_seq_scan: bool,
+    @cli.Command(help: "Fail on any new critical advice (needs --ci)")
+    fail_on_critical: bool,
+    @cli.Command(help: "Fail when the plan shape changed (needs --ci)")
+    fail_on_shape_change: bool,
+    @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
+    fp: Option<str>,
+    @cli.Command(help: "Open the interactive TUI")
+    tui: bool,
+    @cli.Command(help: "Render HTML and open it in a browser")
+    web: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "Input size limit in MiB (max 64)", default: "16", value_name: "MIB")
+    max_input_mb: i64,
+    @cli.Command(help: "Use 7-bit ASCII only")
+    ascii: bool,
+    @cli.Command(help: "Disable ANSI colors (also NO_COLOR)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "open", about: "Open a plan or a diff in the TUI")
+pub struct OpenArgs {
+    @cli.Command(positional: true, help: "Zero, one (plan) or two (diff) plans", value_name: "REF")
+    refs: Vec<str>,
+    @cli.Command(help: "Enable mouse reporting (off by default)")
+    mouse: bool,
+    @cli.Command(help: "Redact SQL literals")
+    redact: bool,
+    @cli.Command(help: "Redact all identifiers and literals")
+    redact_all: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
+    fp: Option<str>,
+    @cli.Command(help: "Input size limit in MiB (max 64)", default: "16", value_name: "MIB")
+    max_input_mb: i64,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "export", about: "Export a plan or a diff as html, md or json")
+pub struct ExportArgs {
+    @cli.Command(positional: true, help: "Plan A: file, #id, @tag, prev, latest, -", value_name: "A")
+    a: str,
+    @cli.Command(positional: true, help: "Plan B: exports a diff when given", value_name: "B")
+    b: Option<str>,
+    @cli.Command(help: "html|md|json (default: html)", value_name: "FMT")
+    format: Option<str>,
+    @cli.Command(help: "Write the report to a file", value_name: "FILE")
+    out: Option<str>,
+    @cli.Command(help: "Redact SQL literals")
+    redact: bool,
+    @cli.Command(help: "Redact all identifiers and literals")
+    redact_all: bool,
+    @cli.Command(help: "Token budget for JSON output (min 200)", value_name: "TOKENS")
+    budget: Option<i64>,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
+    fp: Option<str>,
+    @cli.Command(help: "Input size limit in MiB (max 64)", default: "16", value_name: "MIB")
+    max_input_mb: i64,
+    @cli.Command(help: "Use 7-bit ASCII only")
+    ascii: bool,
+    @cli.Command(help: "Disable ANSI colors (also NO_COLOR)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "save", about: "Save a plan into the history database")
+pub struct HistorySaveArgs {
+    @cli.Command(positional: true, help: "Plan file, or - for stdin", value_name: "FILE")
+    file: Option<str>,
+    @cli.Command(help: "Tag for the saved run", value_name: "NAME")
+    tag: Option<str>,
+    @cli.Command(help: "Move an existing tag")
+    force: bool,
+    @cli.Command(help: "Label for the saved run", value_name: "TEXT")
+    label: Option<str>,
+    @cli.Command(help: "Query text or @file for the fingerprint", value_name: "SQL|@FILE")
+    query: Option<str>,
+    @cli.Command(help: "Git revision to store (default: auto)", value_name: "REV")
+    git_rev: Option<str>,
+    @cli.Command(help: "Redact SQL literals before saving")
+    redact: bool,
+    @cli.Command(help: "Rejected: history never stores --redact-all data")
+    redact_all: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "History size limit in MiB (env: PGCLOT_MAX_DB_MB)", value_name: "MIB")
+    max_db_mb: Option<i64>,
+    @cli.Command(help: "Input size limit in MiB (max 64)", default: "16", value_name: "MIB")
+    max_input_mb: i64,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "list", about: "List saved runs")
+pub struct HistoryListArgs {
+    @cli.Command(help: "Only runs of this fingerprint", value_name: "FP")
+    fp: Option<str>,
+    @cli.Command(help: "Only runs with this tag", value_name: "TAG")
+    tag: Option<str>,
+    @cli.Command(help: "Maximum rows", default: "50", value_name: "N")
+    limit: i64,
+    @cli.Command(help: "table|json (default: table)", value_name: "FMT")
+    format: Option<str>,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "Use 7-bit ASCII only")
+    ascii: bool,
+    @cli.Command(help: "Disable ANSI colors (also NO_COLOR)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "show", about: "Show a saved run")
+pub struct HistoryShowArgs {
+    @cli.Command(positional: true, help: "Run: #id, @tag, @fp:tag, prev, latest", value_name: "REF")
+    reference: str,
+    @cli.Command(help: "table|json|md|html (default: table)", value_name: "FMT")
+    format: Option<str>,
+    @cli.Command(help: "Write the report to a file", value_name: "FILE")
+    out: Option<str>,
+    @cli.Command(help: "Token budget for JSON output (min 200)", value_name: "TOKENS")
+    budget: Option<i64>,
+    @cli.Command(help: "Open the interactive TUI")
+    tui: bool,
+    @cli.Command(help: "Render HTML and open it in a browser")
+    web: bool,
+    @cli.Command(help: "Redact SQL literals")
+    redact: bool,
+    @cli.Command(help: "Redact all identifiers and literals")
+    redact_all: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
+    fp: Option<str>,
+    @cli.Command(help: "Use 7-bit ASCII only")
+    ascii: bool,
+    @cli.Command(help: "Disable ANSI colors (also NO_COLOR)")
+    no_color: bool,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "tag", about: "Assign a tag to a saved run")
+pub struct HistoryTagArgs {
+    @cli.Command(positional: true, help: "Run: #id, @tag, @fp:tag, prev, latest", value_name: "REF")
+    reference: str,
+    @cli.Command(positional: true, help: "Tag name", value_name: "NAME")
+    name: str,
+    @cli.Command(help: "Move the tag if it already exists")
+    force: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+    @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
+    fp: Option<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "prune", about: "Delete old runs")
+pub struct HistoryPruneArgs {
+    @cli.Command(help: "Keep the newest N runs", value_name: "N")
+    keep: Option<i64>,
+    @cli.Command(help: "Delete runs older than N days", value_name: "DAYS")
+    older_than: Option<i64>,
+    @cli.Command(help: "Shrink the database below this size", value_name: "MIB")
+    max_db_mb: Option<i64>,
+    @cli.Command(help: "Also delete tagged runs")
+    include_tagged: bool,
+    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    db: Option<str>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Conversions into `cli_commands` option structs
+// ---------------------------------------------------------------------------------------------
+
+priv fn common(
+    format: Option<str>, out: Option<str>, budget: Option<i64>, redact: bool, redact_all: bool,
+    tui: bool, web: bool, ascii: bool, no_color: bool, db: Option<str>, fp: Option<str>, max_input_mb: i64,
+) -> pgclot.adapters.cli_commands.CommonOptions {
+    pgclot.adapters.cli_commands.CommonOptions {
+        format: format.clone(),
+        out: out.clone(),
+        budget,
+        redact,
+        redact_all,
+        tui,
+        web,
+        ascii,
+        no_color,
+        db: db.clone(),
+        fp: fp.clone(),
+        max_input_mb,
+    }
+}
+
+priv fn analyze_opts(a: AnalyzeArgs) -> pgclot.adapters.cli_commands.AnalyzeOptions {
+    pgclot.adapters.cli_commands.AnalyzeOptions {
+        file: a.file.clone(),
+        common: common(a.format, a.out, a.budget, a.redact, a.redact_all, a.tui, a.web, a.ascii, a.no_color, a.db, .None, a.max_input_mb),
+        save: pgclot.adapters.cli_commands.SaveOptions {
+            save: a.save,
+            tag: a.tag.clone(),
+            force: a.force,
+            label: a.label.clone(),
+            git_rev: a.git_rev.clone(),
+            max_db_mb: a.max_db_mb,
+            query: a.query.clone(),
+        },
+    }
+}
+
+priv fn run_opts(a: RunArgs) -> pgclot.adapters.cli_commands.RunOptions {
+    pgclot.adapters.cli_commands.RunOptions {
+        dsn: a.dsn.clone(),
+        sql: a.sql.clone(),
+        file: a.file.clone(),
+        verbose: a.verbose,
+        no_analyze: a.no_analyze,
+        allow_dml: a.allow_dml,
+        settings: a.settings,
+        wal: a.wal,
+        memory: a.memory,
+        serialize: a.serialize.clone(),
+        timeout_ms: a.timeout,
+        lock_timeout_ms: a.lock_timeout,
+        connect_timeout_sec: a.connect_timeout,
+        common: common(a.format, a.out, a.budget, a.redact, a.redact_all, a.tui, a.web, a.ascii, a.no_color, a.db, .None, a.max_input_mb),
+        save: pgclot.adapters.cli_commands.SaveOptions {
+            save: a.save,
+            tag: a.tag.clone(),
+            force: a.force,
+            label: a.label.clone(),
+            git_rev: a.git_rev.clone(),
+            max_db_mb: a.max_db_mb,
+            query: .None,
+        },
+    }
+}
+
+priv fn diff_opts(a: DiffArgs) -> pgclot.adapters.cli_commands.DiffCommandOptions {
+    let gate = pgclot.adapters.ci_gate.CiGateConfig.default()
+    gate.enabled = a.ci
+    gate.max_time_regression = a.max_time_regression ?? gate.max_time_regression
+    gate.max_time_regression_explicit = a.max_time_regression.is_some()
+    gate.max_buffer_regression = a.max_buffer_regression ?? gate.max_buffer_regression
+    gate.max_buffer_regression_explicit = a.max_buffer_regression.is_some()
+    gate.max_cost_regression = a.max_cost_regression ?? gate.max_cost_regression
+    gate.max_cost_regression_explicit = a.max_cost_regression.is_some()
+    gate.min_ms = a.min_ms
+    gate.min_buffer_blocks = a.min_buffer_blocks
+    gate.fail_on_spill = a.fail_on_spill
+    gate.fail_on_seq_scan = a.fail_on_seq_scan
+    gate.fail_on_critical = a.fail_on_critical
+    gate.fail_on_shape_change = a.fail_on_shape_change
+    pgclot.adapters.cli_commands.DiffCommandOptions {
+        a: a.a.clone(),
+        b: a.b.clone(),
+        common: common(a.format, a.out, a.budget, a.redact, a.redact_all, a.tui, a.web, a.ascii, a.no_color, a.db, a.fp, a.max_input_mb),
+        gate,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------------------------
+
+priv fn usage_exit(move u: cli.Usage) -> pgclot.adapters.cli_commands.CommandOutcome needs { std.sys.Stdio } {
+    pgclot.adapters.cli_commands.CommandOutcome.Exit { code: cli.report(move u) }
+}
+
+priv fn exit_code(code: u8) -> pgclot.adapters.cli_commands.CommandOutcome {
+    pgclot.adapters.cli_commands.CommandOutcome.Exit { code }
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b.push_byte('\n')
+    let _ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_known_command(s: str) -> bool {
+    s == "analyze" || s == "run" || s == "diff" || s == "open" || s == "history" || s == "export"
+}
+
+priv fn tty_available() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1i32) {
+        return false
+    }
+    try {
+        let fd = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn default_analyze(file: Option<str>) -> pgclot.adapters.cli_commands.AnalyzeOptions {
+    pgclot.adapters.cli_commands.AnalyzeOptions {
+        file: file.clone(),
+        common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        save: pgclot.adapters.cli_commands.SaveOptions.default(),
+    }
+}
+
+priv fn default_open(refs: Vec<str>) -> pgclot.adapters.cli_commands.OpenOptions {
+    pgclot.adapters.cli_commands.OpenOptions {
+        refs: refs.clone(),
+        mouse: false,
+        common: pgclot.adapters.cli_commands.CommonOptions.default(),
+    }
+}
+
+/// `pgclot` / `pgclot [FILE]` / `pgclot -` handling (no subcommand).
+priv fn route_shortcut(args: Vec<str>) -> pgclot.adapters.cli_commands.CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    if args.len() == 0u64 {
+        if tty_available() {
+            return pgclot.adapters.cli_commands.exec_open(default_open([]))
+        }
+        if !std.sys.Stdio.is_tty(0i32) {
+            return pgclot.adapters.cli_commands.exec_analyze(default_analyze(.None))
+        }
+        std.sys.Stdio.eprintln("pgclot: no input; pass a plan file or pipe EXPLAIN (FORMAT JSON or plain text) to stdin\n\n${ROOT_HELP}")
+        return exit_code(2u8)
+    }
+    let first = args[0u64].clone()
+    if args.len() > 1u64 || (first.starts_with("-") && first != "-") {
+        std.sys.Stdio.eprintln("pgclot: unexpected argument '${first}'; try `pgclot --help`")
+        return exit_code(2u8)
+    }
+    if first != "-" {
+        let exists = try {
+            std.sys.Fs.exists(first)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            std.sys.Stdio.eprintln("unknown command or file not found: ${first}")
+            return exit_code(2u8)
+        }
+    }
+    if tty_available() {
+        return pgclot.adapters.cli_commands.exec_open(default_open([first.clone()]))
+    }
+    pgclot.adapters.cli_commands.exec_analyze(default_analyze(.Some(first.clone())))
+}
+
+priv fn route_history(rest: Vec<str>) -> pgclot.adapters.cli_commands.CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    if rest.len() == 0u64 {
+        std.sys.Stdio.eprintln(HISTORY_HELP)
+        return exit_code(2u8)
+    }
+    let sub = rest[0u64].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        print_out(HISTORY_HELP)
+        return exit_code(0u8)
+    }
+    if sub == "-V" || sub == "--version" {
+        print_out(VERSION_TEXT)
+        return exit_code(0u8)
+    }
+    let tail: Vec<str> = []
+    let i = 1u64
+    while i < rest.len() {
+        tail.push(rest[i].clone())
+        i += 1u64
+    }
+    let name = "pgclot history ${sub}"
+    if sub == "save" {
+        let r: std.Result<HistorySaveArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<HistorySaveArgs>(name, VERSION_TEXT, tail)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_history_save(pgclot.adapters.cli_commands.AnalyzeOptions {
+                file: a.file.clone(),
+                common: common(.None, .None, .None, a.redact, a.redact_all, false, false, false, false, a.db, .None, a.max_input_mb),
+                save: pgclot.adapters.cli_commands.SaveOptions {
+                    save: true,
+                    tag: a.tag.clone(),
+                    force: a.force,
+                    label: a.label.clone(),
+                    git_rev: a.git_rev.clone(),
+                    max_db_mb: a.max_db_mb,
+                    query: a.query.clone(),
+                },
+            }),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if sub == "list" {
+        let r: std.Result<HistoryListArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<HistoryListArgs>(name, VERSION_TEXT, tail)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_history_list(pgclot.adapters.cli_commands.ListOptions {
+                fp: a.fp.clone(),
+                tag: a.tag.clone(),
+                limit: a.limit,
+                format: a.format.clone(),
+                db: a.db.clone(),
+                ascii: a.ascii,
+                no_color: a.no_color,
+            }),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if sub == "show" {
+        let r: std.Result<HistoryShowArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<HistoryShowArgs>(name, VERSION_TEXT, tail)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_history_show(pgclot.adapters.cli_commands.ShowOptions {
+                reference: a.reference.clone(),
+                common: common(a.format, a.out, a.budget, a.redact, a.redact_all, a.tui, a.web, a.ascii, a.no_color, a.db, a.fp, pgclot.adapters.cli_commands.DEFAULT_MAX_INPUT_MB),
+            }),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if sub == "diff" {
+        let r: std.Result<DiffArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<DiffArgs>(name, VERSION_TEXT, tail)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_diff(diff_opts(a)),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if sub == "tag" {
+        let r: std.Result<HistoryTagArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<HistoryTagArgs>(name, VERSION_TEXT, tail)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_history_tag(pgclot.adapters.cli_commands.TagOptions {
+                reference: a.reference.clone(),
+                name: a.name.clone(),
+                force: a.force,
+                db: a.db.clone(),
+                fp: a.fp.clone(),
+            }),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if sub == "prune" {
+        let r: std.Result<HistoryPruneArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<HistoryPruneArgs>(name, VERSION_TEXT, tail)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_history_prune(pgclot.adapters.cli_commands.PruneCommandOptions {
+                keep: a.keep,
+                older_than_days: a.older_than,
+                max_db_mb: a.max_db_mb,
+                include_tagged: a.include_tagged,
+                db: a.db.clone(),
+            }),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    std.sys.Stdio.eprintln("unknown history command '${sub}'\n\n${HISTORY_HELP}")
+    exit_code(2u8)
+}
+
+/// Entry point used by `src/main.blood`. `args` excludes the program name.
+pub fn run(args: Vec<str>) -> pgclot.adapters.cli_commands.CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+{
+    if args.len() > 0u64 {
+        let first = args[0u64].clone()
+        if first == "-h" || first == "--help" || first == "help" {
+            print_out(ROOT_HELP)
+            return exit_code(0u8)
+        }
+        if first == "-V" || first == "--version" {
+            print_out(VERSION_TEXT)
+            return exit_code(0u8)
+        }
+    }
+    if args.len() == 0u64 || !is_known_command(args[0u64]) {
+        return route_shortcut(args)
+    }
+    let cmd = args[0u64].clone()
+    let rest: Vec<str> = []
+    let i = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if cmd == "history" {
+        return route_history(rest)
+    }
+    let name = "pgclot ${cmd}"
+    if cmd == "analyze" {
+        let r: std.Result<AnalyzeArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<AnalyzeArgs>(name, VERSION_TEXT, rest)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_analyze(analyze_opts(a)),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if cmd == "run" {
+        let r: std.Result<RunArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<RunArgs>(name, VERSION_TEXT, rest)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_run(run_opts(a)),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if cmd == "diff" {
+        let r: std.Result<DiffArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<DiffArgs>(name, VERSION_TEXT, rest)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_diff(diff_opts(a)),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    if cmd == "open" {
+        let r: std.Result<OpenArgs, cli.Usage> = try {
+            std.Result.Ok(cli.parse_versioned<OpenArgs>(name, VERSION_TEXT, rest)?)
+        } catch {
+            u => std.Result.Err(u),
+        }
+        return match r {
+            .Ok(a) => pgclot.adapters.cli_commands.exec_open(pgclot.adapters.cli_commands.OpenOptions {
+                refs: a.refs.clone(),
+                mouse: a.mouse,
+                common: common(.None, .None, .None, a.redact, a.redact_all, false, false, false, false, a.db, a.fp, a.max_input_mb),
+            }),
+            .Err(u) => usage_exit(move u),
+        }
+    }
+    let r: std.Result<ExportArgs, cli.Usage> = try {
+        std.Result.Ok(cli.parse_versioned<ExportArgs>(name, VERSION_TEXT, rest)?)
+    } catch {
+        u => std.Result.Err(u),
+    }
+    match r {
+        .Ok(a) => pgclot.adapters.cli_commands.exec_export(pgclot.adapters.cli_commands.ExportOptions {
+            a: a.a.clone(),
+            b: a.b.clone(),
+            common: common(a.format, a.out, a.budget, a.redact, a.redact_all, false, false, a.ascii, a.no_color, a.db, a.fp, a.max_input_mb),
+        }),
+        .Err(u) => usage_exit(move u),
+    }
+}

@@ -1,0 +1,9 @@
+|                                QUERY PLAN
+|---------------------------------------------------------------------------
+| [{"Plan": {"Node Type": "Limit",        +
+|   "Plan Rows": 120, "Plan Width": 32,   +
+|   "Actual Rows": 120, "Actual Loops": 1},+
+|  "Execution Time": 14.82}]
+|(1 row)
+
+Time: 14.820 ms

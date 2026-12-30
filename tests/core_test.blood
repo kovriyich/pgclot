@@ -1,0 +1,329 @@
+namespace pgclot_core_e2e_test
+
+priv fn read_fx(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn read_golden(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/golden/${name}")?
+}
+
+priv fn analyze_fx(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    pgclot_core.analyze_input(read_fx(name)?, pgclot_core.AnalyzeOptions.default())?
+}
+
+priv fn assert_valid_json(s: str) {
+    let ok = try {
+        let _ = std.json.Doc.parse(s)?
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert ok
+}
+
+test "all 11 fixtures parse through facade and 10b parses plain text" {
+    provide { std.sys.Host } {
+        let files: Vec<str> = [
+            "01_simple_seq_vs_idx.json",
+            "01_simple_seq_vs_idx_after.json",
+            "02_estimate_only.json",
+            "03_parallel_gather.json",
+            "04_parallel_edge_cases.json",
+            "05_nested_loop_and_parallel_nl.json",
+            "06_cte_initplan_subplan.json",
+            "07_partitions_250_nodes.json",
+            "08_disk_spill_and_lossy.json",
+            "09_pg17_pg18_features.json",
+            "09b_pg15_legacy_io.json",
+            "10_psql_wrapped_json.txt",
+        ]
+        for f in files {
+            let p = analyze_fx(f)?
+            assert p.schema_version == "1.0"
+            assert p.kind == "plan"
+            assert p.nodes.len() > 0u64
+        }
+
+        let plain = read_fx("10b_plain_text_rejected.txt")?
+        let plain_res = pgclot_core.analyze_input(plain, pgclot_core.AnalyzeOptions.default())?
+        assert plain_res.input_format == "text"
+        assert plain_res.nodes.len() == 1u64
+        assert plain_res.is_analyzed
+        assert plain_res.has_buffers
+
+        let got_invalid = try {
+            let _ = pgclot_core.analyze_input("hello this is not a plan\nSELECT 1;", pgclot_core.AnalyzeOptions.default())?
+            false
+        } catch {
+            e => {
+                match e {
+                    pgclot_core.model.CoreError.InvalidInput { .. } => e.display().contains("invalid input"),
+                    _ => false,
+                }
+            },
+        }
+        assert got_invalid
+
+        // All 7 diff pairs: verify verdict, match_kind, advice changes, delta_pct: null
+        let d1 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/01_seq_to_idx_a.json")?,
+            analyze_fx("11_diff_pairs/01_seq_to_idx_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d1.verdict == .Improved
+        assert d1.node_diffs.any { x => x.match_kind == .OperatorChanged }
+        assert d1.advice_resolved.any { x => x.code == "SEQ_SCAN_LARGE" }
+
+        let d2 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/02_added_sort_memoize_a.json")?,
+            analyze_fx("11_diff_pairs/02_added_sort_memoize_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d2.verdict == .Regressed
+        assert d2.node_diffs.any { x => x.match_kind == .Added }
+        assert d2.advice_added.is_empty()
+        assert d2.advice_resolved.is_empty()
+        assert d2.shape_changes.any { x => x.contains("Sort") }
+        assert d2.shape_changes.any { x => x.contains("Memoize") }
+
+        let d3 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/03_join_reordered_a.json")?,
+            analyze_fx("11_diff_pairs/03_join_reordered_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d3.verdict == .Neutral
+        assert d3.node_diffs.any { x => x.match_kind == .JoinReordered }
+
+        let d4 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/04_spill_regression_a.json")?,
+            analyze_fx("11_diff_pairs/04_spill_regression_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d4.verdict == .Regressed
+        assert d4.advice_added.any { x => x.code == "TEMP_DISK_SPILL" }
+        assert d4.diff_summary.temp_written_blocks.delta_pct == .None
+
+        let d5 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/05_warn_to_critical_a.json")?,
+            analyze_fx("11_diff_pairs/05_warn_to_critical_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d5.verdict == .Regressed
+        assert d5.advice_added.any { x => x.severity == .Critical }
+        assert d5.advice_resolved.any { x => x.severity == .Warn }
+
+        let d6 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/06_mixed_verdict_a.json")?,
+            analyze_fx("11_diff_pairs/06_mixed_verdict_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d6.verdict == .Mixed
+        assert d6.advice_added.any { x => x.code == "TEMP_DISK_SPILL" && x.severity == .Critical }
+
+        let d7 = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/07_zero_baseline_and_noise_a.json")?,
+            analyze_fx("11_diff_pairs/07_zero_baseline_and_noise_b.json")?,
+            pgclot_core.DiffRequest { ref_a: "a", ref_b: "b", diff_opts: pgclot_core.model.DiffOptions.default(), redact: .None },
+        )
+        assert d7.verdict == .Neutral
+        assert d7.diff_summary.temp_written_blocks.delta_pct == .None
+    }
+}
+
+test "all 8 golden snapshots match byte-for-byte" {
+    provide { std.sys.Host } {
+        let ascii_opts = pgclot_core.format_md.FormatOptions { ascii: true, no_color: true }
+        let p01 = analyze_fx("01_simple_seq_vs_idx.json")?
+        let p01_after = analyze_fx("01_simple_seq_vs_idx_after.json")?
+        let p02 = analyze_fx("02_estimate_only.json")?
+        let p06 = analyze_fx("06_cte_initplan_subplan.json")?
+        let p09 = analyze_fx("09_pg17_pg18_features.json")?
+
+        assert pgclot_core.format_analysis_json(p01, .None)? == read_golden("01_simple_seq.analysis.json")?
+        assert pgclot_core.format_analysis_md(p01, ascii_opts) == read_golden("01_simple_seq.analysis.md")?
+        assert pgclot_core.format_analysis_table(p01, ascii_opts) == read_golden("01_simple_seq.analysis.table.txt")?
+
+        let d01 = pgclot_core.diff_analyses(
+            p01,
+            p01_after,
+            pgclot_core.DiffRequest {
+                ref_a: "before",
+                ref_b: "after",
+                diff_opts: pgclot_core.model.DiffOptions.default(),
+                redact: .None,
+            },
+        )
+        assert pgclot_core.format_diff_json(d01, .None)? == read_golden("01_seq_vs_idx.diff.json")?
+        assert pgclot_core.format_diff_md(d01, ascii_opts) == read_golden("01_seq_vs_idx.diff.md")?
+
+        let d02 = pgclot_core.diff_analyses(
+            p02,
+            p01_after,
+            pgclot_core.DiffRequest {
+                ref_a: "estimate_a",
+                ref_b: "analyzed_b",
+                diff_opts: pgclot_core.model.DiffOptions.default(),
+                redact: .None,
+            },
+        )
+        assert pgclot_core.format_diff_md(d02, ascii_opts) == read_golden("02_estimate.diff.md")?
+        assert pgclot_core.format_analysis_json(p06, .None)? == read_golden("06_cte_initplan.analysis.json")?
+        assert pgclot_core.format_analysis_json(p09, .None)? == read_golden("09_pg17_pg18.analysis.json")?
+    }
+}
+
+test "end-to-end guardrail 1 and error guards" {
+    provide { std.sys.Host } {
+        let single_fx: Vec<str> = [
+            "06_cte_initplan_subplan.json",
+            "07_partitions_250_nodes.json",
+            "08_disk_spill_and_lossy.json",
+            "09_pg17_pg18_features.json",
+        ]
+        let budgets: Vec<u64> = [200u64, 300u64, 600u64]
+        for fx in single_fx {
+            let p = analyze_fx(fx)?
+            for b in budgets {
+                let lim = pgclot_core.budget_json.budget_byte_limit(b)
+                let j = pgclot_core.format_analysis_json(p, .Some(b))?
+                assert j.len() <= lim
+                assert_valid_json(j)
+            }
+        }
+        let all_pairs: Vec<(str, str)> = [
+            ("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json"),
+            ("11_diff_pairs/02_added_sort_memoize_a.json", "11_diff_pairs/02_added_sort_memoize_b.json"),
+            ("11_diff_pairs/03_join_reordered_a.json", "11_diff_pairs/03_join_reordered_b.json"),
+            ("11_diff_pairs/04_spill_regression_a.json", "11_diff_pairs/04_spill_regression_b.json"),
+            ("11_diff_pairs/05_warn_to_critical_a.json", "11_diff_pairs/05_warn_to_critical_b.json"),
+            ("11_diff_pairs/06_mixed_verdict_a.json", "11_diff_pairs/06_mixed_verdict_b.json"),
+            ("11_diff_pairs/07_zero_baseline_and_noise_a.json", "11_diff_pairs/07_zero_baseline_and_noise_b.json"),
+        ]
+        let last_d = pgclot_core.diff_analyses(
+            analyze_fx("11_diff_pairs/04_spill_regression_a.json")?,
+            analyze_fx("11_diff_pairs/04_spill_regression_b.json")?,
+            pgclot_core.DiffRequest {
+                ref_a: "before",
+                ref_b: "after",
+                diff_opts: pgclot_core.model.DiffOptions.default(),
+                redact: .None,
+            },
+        )
+        for pair in all_pairs {
+            let da = analyze_fx(pair.0)?
+            let db = analyze_fx(pair.1)?
+            let dp = pgclot_core.diff_analyses(
+                da,
+                db,
+                pgclot_core.DiffRequest {
+                    ref_a: "before",
+                    ref_b: "after",
+                    diff_opts: pgclot_core.model.DiffOptions.default(),
+                    redact: .None,
+                },
+            )
+            for b in budgets {
+                let lim = pgclot_core.budget_json.budget_byte_limit(b)
+                let dj = pgclot_core.format_diff_json(dp, .Some(b))?
+                assert dj.len() <= lim
+                assert_valid_json(dj)
+                if pair.0.contains("04_spill_regression") || pair.0.contains("07_zero_baseline") {
+                    assert dj.contains("\"delta_pct\":null")
+                }
+            }
+        }
+        let bad_b = try {
+            let _ = pgclot_core.format_diff_json(last_d, .Some(199u64))?
+            false
+        } catch {
+            pgclot_core.model.CoreError.InvalidBudget { budget, min_budget } => budget == 199u64 && min_budget == 200u64,
+            other => fail other,
+        }
+        assert bad_b
+        let bad_save = try {
+            pgclot_core.validate_redact_with_save(.All, true)?
+            false
+        } catch {
+            pgclot_core.model.CoreError.IncompatibleFlags { .. } => true,
+            other => fail other,
+        }
+        assert bad_save
+    }
+}
+
+test "end-to-end diff redact-all on 03_join_reordered uses joint A union B" {
+    provide { std.sys.Host } {
+        let pa = analyze_fx("11_diff_pairs/03_join_reordered_a.json")?
+        let pb = analyze_fx("11_diff_pairs/03_join_reordered_b.json")?
+        let rd = pgclot_core.diff_analyses_with_plans(
+            pa,
+            pb,
+            pgclot_core.DiffRequest {
+                ref_a: "before",
+                ref_b: "after",
+                diff_opts: pgclot_core.model.DiffOptions.default(),
+                redact: .All,
+            },
+        )
+        // Sorted union {o, orders, u, users}: o->tbl_1, orders->tbl_2, u->tbl_3, users->tbl_4
+        assert rd.diff.node_diffs.any { d => d.match_kind == .JoinReordered }
+        assert rd.plan_a.nodes[1].relation == .Some("tbl_2")
+        assert rd.plan_a.nodes[1].alias == .Some("tbl_1")
+        assert rd.plan_a.nodes[2].relation == .Some("tbl_4")
+        assert rd.plan_a.nodes[2].alias == .Some("tbl_3")
+        assert rd.plan_b.nodes[1].relation == .Some("tbl_4")
+        assert rd.plan_b.nodes[1].alias == .Some("tbl_3")
+        assert rd.plan_b.nodes[2].relation == .Some("tbl_2")
+        assert rd.plan_b.nodes[2].alias == .Some("tbl_1")
+        assert rd.diff.shape_changes.any { s => s.contains("tbl_2, tbl_4") }
+        let json = pgclot_core.format_diff_json(rd.diff, .None)?
+        let md = pgclot_core.format_diff_md(rd.diff, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
+        assert !json.contains("orders")
+        assert !json.contains("users")
+        assert !json.contains("\"o\"")
+        assert !json.contains("\"u\"")
+        assert !md.contains("orders")
+        assert !md.contains("users")
+    }
+}
+
+test "query fingerprint topology invariance and MetaContext rehydration" {
+    provide { std.sys.Host } {
+        let p01 = analyze_fx("01_simple_seq_vs_idx.json")?
+        let p01_after = analyze_fx("01_simple_seq_vs_idx_after.json")?
+        assert p01.meta.fp_source == .Relations
+        assert p01.meta.query_fingerprint.len() == 16u64
+        assert p01.meta.query_fingerprint == p01_after.meta.query_fingerprint
+
+        let j3a = analyze_fx("11_diff_pairs/03_join_reordered_a.json")?
+        let j3b = analyze_fx("11_diff_pairs/03_join_reordered_b.json")?
+        assert j3a.meta.query_fingerprint == j3b.meta.query_fingerprint
+
+        // MetaContext rehydration preserves SQL fingerprint after --save --redact --query
+        let saved_redacted_json = pgclot_core.redact_raw_json_for_save(
+            read_fx("01_simple_seq_vs_idx.json")?,
+            pgclot_core.model.DEFAULT_MAX_INPUT_BYTES,
+        )?
+        let ov = pgclot_core.MetaContext {
+            run_id: .Some(42i64),
+            query_fingerprint: .Some("deadbeefcafebabe"),
+            fp_source: .Some(.Sql),
+            tags: ["prod"],
+            label: .Some("saved"),
+            pg_version: .Some("18.1"),
+        }
+        let opts = pgclot_core.AnalyzeOptions {
+            sql: .None,
+            redact: .LiteralsOnly,
+            max_input_bytes: pgclot_core.model.DEFAULT_MAX_INPUT_BYTES,
+            meta_overrides: ov,
+        }
+        let rehydrated = pgclot_core.analyze_input(saved_redacted_json, opts)?
+        assert rehydrated.redacted
+        assert rehydrated.meta.run_id == .Some(42i64)
+        assert rehydrated.meta.query_fingerprint == "deadbeefcafebabe"
+        assert rehydrated.meta.fp_source == .Sql
+        assert rehydrated.meta.label == "saved"
+        assert rehydrated.meta.pg_version == "18.1"
+        assert rehydrated.meta.tags.len() == 1u64
+    }
+}

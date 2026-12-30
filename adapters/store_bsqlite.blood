@@ -1,0 +1,947 @@
+namespace pgclot.adapters.store_bsqlite
+
+// Local history store (`history.db`) on top of `pkg/bsqlite` (Stage 0 decision G2 = GO:
+// WAL + `wal_checkpoint(TRUNCATE)` + `VACUUM` strictly outside transactions).
+// No `auto_vacuum = INCREMENTAL`, no `incremental_vacuum`, no sidecar lock file.
+
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 1
+pub const DEFAULT_MAX_RUNS: i64 = 2000
+pub const DEFAULT_MAX_DB_MB: i64 = 256
+pub const MAX_SAFE_DB_MB: i64 = 1_048_576
+pub const POST_COMMIT_RECLAIM_THRESHOLD_BYTES: i64 = 16 * 1024 * 1024
+pub const BUSY_RETRY_SLEEP_MS: i64 = 50
+pub const BUSY_RETRY_MAX_ATTEMPTS: u64 = 40
+pub const RECLAIM_BUSY_RETRY_ATTEMPTS: u64 = 10
+pub const BYTES_PER_MIB: i64 = 1_048_576
+
+pub struct AmbiguousTagCandidate {
+    pub run_id: i64,
+    pub query_fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+    pub label: str,
+    pub created_at_ns: i64,
+}
+
+pub enum StoreError {
+    InvalidArgs { message: str },
+    InvalidTagName { tag: str, message: str },
+    InvalidRef { raw: str, message: str },
+    NotFound { message: str },
+    AmbiguousTag { tag: str, candidates: Vec<AmbiguousTagCandidate> },
+    TagAlreadyExists { tag: str, query_fingerprint: str, existing_run_id: i64 },
+    SchemaNewer { found: i64, supported: i64 },
+    RedactAllWithSave { message: str },
+    BusyTimeout { message: str },
+    Corrupt { message: str },
+    Io { message: str },
+    Sqlite { message: str },
+}
+
+pub fn error_text(err: StoreError) -> str {
+    match err {
+        .InvalidArgs { message } => "Error: ${message}",
+        .InvalidTagName { tag, message } => "Error: invalid tag name '${tag}': ${message}",
+        .InvalidRef { raw, message } => "Error: invalid <ref> '${raw}': ${message}",
+        .NotFound { message } => "Error: ${message}",
+        .AmbiguousTag { tag, candidates } => {
+            let out: str = "Error: tag '${tag}' is ambiguous (${candidates.len()} candidates); disambiguate with #<id>, @<fp>:<tag> or --fp <fp>:"
+            for c in candidates {
+                out.push("\n  #${c.run_id}  fp=${c.query_fingerprint}  fp_source=${pgclot_core.model.FpSource.as_str(c.fp_source)}  label='${c.label}'  created_at_ns=${c.created_at_ns}")
+            }
+            out
+        },
+        .TagAlreadyExists { tag, query_fingerprint, existing_run_id } => "Error: tag '${tag}' already exists for query ${query_fingerprint} (points to #${existing_run_id}); use --force to overwrite",
+        .SchemaNewer { found, supported } => "Error: history.db schema version ${found} is newer than supported v${supported}; upgrade pgclot",
+        .RedactAllWithSave { message } => "Error: ${message}",
+        .BusyTimeout { message } => "Error: ${message}",
+        .Corrupt { message } => "Error: history.db is corrupt or inconsistent: ${message}",
+        .Io { message } => "Error: ${message}",
+        .Sqlite { message } => "Error: history.db: ${message}",
+    }
+}
+
+pub fn error_exit_code(err: StoreError) -> i32 {
+    match err {
+        _ => 2i32,
+    }
+}
+
+pub linear struct Store {
+    pub db: bsqlite.Database,
+    pub path: str,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Error mapping and thin bsqlite helpers
+// ---------------------------------------------------------------------------------------------
+
+pub fn map_bsqlite(e: bsqlite.Error) -> StoreError {
+    match e {
+        .Busy => StoreError.BusyTimeout { message: "history.db is busy" },
+        .Corrupt => StoreError.Corrupt { message: bsqlite.error_text(e) },
+        .InvalidHeader => StoreError.Corrupt { message: bsqlite.error_text(e) },
+        .Truncated => StoreError.Corrupt { message: bsqlite.error_text(e) },
+        .Io => StoreError.Io { message: bsqlite.error_text(e) },
+        .Full => StoreError.Io { message: bsqlite.error_text(e) },
+        _ => StoreError.Sqlite { message: bsqlite.error_text(e) },
+    }
+}
+
+priv fn io_err(e: std.sys.IoError) -> StoreError {
+    StoreError.Io { message: "I/O error on '${e.path}': ${e.kind}" }
+}
+
+pub fn exec_sql(mut db: bsqlite.Database, sql: str) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    try {
+        let o = db.exec(sql)?
+        o.changes
+    } catch {
+        e => fail map_bsqlite(e),
+    }
+}
+
+pub fn exec_p(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.exec_params(sql, params.view_of())?
+    } catch {
+        e => fail map_bsqlite(e),
+    }
+}
+
+pub fn query_sql(mut db: bsqlite.Database, sql: str) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.query(sql)?
+    } catch {
+        e => fail map_bsqlite(e),
+    }
+}
+
+pub fn query_p(mut db: bsqlite.Database, sql: str, params: Vec<bsqlite.OwnedVal>) -> bsqlite.RowSet needs { std.sys.Fs } fails { StoreError } {
+    try {
+        db.query_params(sql, params.view_of())?
+    } catch {
+        e => fail map_bsqlite(e),
+    }
+}
+
+pub fn cell_i64(rs: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+pub fn cell_f64(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rs.cell(row, col) {
+        .Some(v) => {
+            if v.as_f64() is .Some(f) {
+                f
+            } else if v.as_i64() is .Some(n) {
+                n.to_f64()
+            } else {
+                0.0
+            }
+        },
+        .None => 0.0,
+    }
+}
+
+pub fn cell_str(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn p_int(n: i64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(n) }
+
+pub fn p_real(f: f64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Real(f) }
+
+pub fn p_text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+
+// ---------------------------------------------------------------------------------------------
+// Path / limit resolution and tag validation
+// ---------------------------------------------------------------------------------------------
+
+pub fn resolve_db_path(cli_db: Option<str>) -> str needs { std.sys.Env } fails { StoreError } {
+    if cli_db is .Some(p) {
+        if p.trim().is_empty() {
+            fail StoreError.InvalidArgs { message: "--db must not be empty" }
+        }
+        return p.clone()
+    }
+    if std.sys.Env.var_non_empty("PGCLOT_DB") is .Some(p) {
+        if p.trim().is_empty() {
+            fail StoreError.InvalidArgs { message: "PGCLOT_DB must not be empty" }
+        }
+        return p
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let is_mac = match std.os.target() {
+        .MacOs => true,
+        _ => false,
+    }
+    if is_mac {
+        if home.is_empty() {
+            fail StoreError.InvalidArgs { message: "HOME is not set; pass --db <path> or set PGCLOT_DB" }
+        }
+        return std.path.join(home, "Library/Application Support/pgclot/history.db")
+    }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(x) {
+        if std.path.is_abs(x) {
+            return std.path.join(std.path.join(x, "pgclot"), "history.db")
+        }
+    }
+    if home.is_empty() {
+        fail StoreError.InvalidArgs { message: "HOME is not set; pass --db <path> or set PGCLOT_DB" }
+    }
+    std.path.join(home, ".local/share/pgclot/history.db")
+}
+
+pub fn resolve_max_db_mb(cli_max_db_mb: Option<i64>) -> i64 needs { std.sys.Env } fails { StoreError } {
+    let mb: i64 = DEFAULT_MAX_DB_MB
+    if cli_max_db_mb is .Some(v) {
+        mb = v
+    } else if std.sys.Env.var_non_empty("PGCLOT_MAX_DB_MB") is .Some(s) {
+        mb = try {
+            std.num.parse_i64(s.trim())?
+        } catch {
+            _ => fail StoreError.InvalidArgs { message: "PGCLOT_MAX_DB_MB must be an integer in 1..=${MAX_SAFE_DB_MB}, got '${s}'" },
+        }
+    }
+    if mb < 1i64 || mb > MAX_SAFE_DB_MB {
+        fail StoreError.InvalidArgs { message: "--max-db-mb must be in 1..=${MAX_SAFE_DB_MB}, got ${mb}" }
+    }
+    mb
+}
+
+pub fn validate_tag_name(tag: str) fails { StoreError } {
+    let n = tag.len()
+    if n < 1u64 || n > 64u64 {
+        fail StoreError.InvalidTagName { tag: tag.clone(), message: "length must be 1..=64" }
+    }
+    let i = 0u64
+    while i < n {
+        let c = tag.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'
+        if !ok {
+            fail StoreError.InvalidTagName { tag: tag.clone(), message: "only [A-Za-z0-9._-/] characters are allowed" }
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filesystem preparation (0700 directory, 0600 files; no umask/path-chmod in Blood v0.0.26)
+// ---------------------------------------------------------------------------------------------
+
+priv fn parent_of(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+}
+
+priv fn lstat_opt(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        Option.Some(std.sys.Fs.lstat(p)?)
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                Option.None
+            } else {
+                fail io_err(e)
+            }
+        },
+    }
+}
+
+// `volatile` files (-wal/-shm) may be retired by a peer's clean close at any moment: a vanished
+// file is benign there.
+priv fn chmod_nofollow(p: str, mode: u32, volatile: bool) needs { std.sys.Fs } fails { StoreError } {
+    let opened: Option<std.os.Fd> = try {
+        Option.Some(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), std.sys.OpenHow.ReadWriteNoFollow, mode)?)
+    } catch {
+        e => {
+            if volatile && e.kind is .NotFound {
+                Option.None
+            } else {
+                fail io_err(e)
+            }
+        },
+    }
+    let .Some(fd) = opened else { return }
+    let res: std.Result<(), StoreError> = try {
+        std.sys.set_file_mode(fd, mode)?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(io_err(e)),
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(_) => (),
+        .Err(e) => fail e,
+    }
+}
+
+// Tighten an existing regular file to 0600; symlinks and directories are rejected.
+priv fn tighten_if_exists(p: str, volatile: bool) needs { std.sys.Fs } fails { StoreError } {
+    let st = lstat_opt(p)?
+    if st is .Some(s) {
+        if s.kind is .Symlink {
+            fail StoreError.Io { message: "refusing to use symlink '${p}' as history storage" }
+        }
+        if !(s.kind is .File) {
+            fail StoreError.Io { message: "'${p}' is not a regular file" }
+        }
+        if (s.mode & 0o777u16) != 0o600u16 {
+            chmod_nofollow(p, 0o600u32, volatile)?
+        }
+    }
+}
+
+priv fn tighten_all(path: str) needs { std.sys.Fs } fails { StoreError } {
+    tighten_if_exists(path, false)?
+    tighten_if_exists("${path}-wal", true)?
+    tighten_if_exists("${path}-shm", true)?
+}
+
+priv fn ensure_leaf_dir(parent: str) needs { std.sys.Fs } fails { StoreError } {
+    let st = lstat_opt(parent)?
+    if st is .Some(s) {
+        if s.kind is .Dir {
+            return
+        }
+        // A symlink at the directory slot is accepted only when it resolves to a directory
+        // (e.g. /tmp on macOS); history.db itself is never allowed to be a symlink.
+        let followed = try {
+            std.sys.Fs.stat(parent)?
+        } catch {
+            e => fail io_err(e),
+        }
+        if followed.kind is .Dir {
+            return
+        }
+        fail StoreError.Io { message: "'${parent}' exists and is not a directory" }
+    }
+    let grand = parent_of(parent)
+    if grand != "" && grand != "." {
+        try {
+            std.sys.Fs.make_dir_all(grand)?
+        } catch {
+            e => fail io_err(e),
+        }
+    }
+    let created = try {
+        std.sys.Fs.create_dir_mode(parent, 0o700u32)?
+        true
+    } catch {
+        e => {
+            if e.kind is .Exists {
+                false
+            } else {
+                fail io_err(e)
+            }
+        },
+    }
+    if !created {
+        let st2 = lstat_opt(parent)?
+        if st2 is .Some(s2) {
+            if s2.kind is .Dir {
+                return
+            }
+        }
+        fail StoreError.Io { message: "'${parent}' is not a directory" }
+    }
+}
+
+priv fn prepare_paths(path: str) needs { std.sys.Fs } fails { StoreError } {
+    let parent = parent_of(path)
+    if parent != "" && parent != "." {
+        ensure_leaf_dir(parent)?
+    }
+    let st = lstat_opt(path)?
+    if st is .Some(s) {
+        if s.kind is .Symlink {
+            fail StoreError.Io { message: "refusing to use symlink '${path}' as history.db" }
+        }
+        if !(s.kind is .File) {
+            fail StoreError.Io { message: "'${path}' is not a regular file" }
+        }
+    } else {
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNoFollow, 0o600u32)?
+        } catch {
+            e => fail io_err(e),
+        }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    tighten_all(path)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------------------------
+
+priv fn schema_statements() -> Vec<str> {
+    [
+        "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS queries (fingerprint TEXT PRIMARY KEY, fp_source TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', sample_sql TEXT NOT NULL DEFAULT '', created_at_ns INTEGER NOT NULL, last_seen_at_ns INTEGER NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY AUTOINCREMENT, query_fingerprint TEXT NOT NULL, created_at_ns INTEGER NOT NULL, source TEXT NOT NULL, input_format TEXT NOT NULL DEFAULT 'json', is_analyzed INTEGER NOT NULL, pg_version TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '', git_rev TEXT NOT NULL DEFAULT '', execution_ms REAL NOT NULL DEFAULT 0.0, planning_ms REAL NOT NULL DEFAULT 0.0, total_buffers INTEGER NOT NULL DEFAULT 0, shared_read_blocks INTEGER NOT NULL DEFAULT 0, temp_written_blocks INTEGER NOT NULL DEFAULT 0, max_row_skew REAL NOT NULL DEFAULT 1.0, node_count INTEGER NOT NULL DEFAULT 0, critical_advice_count INTEGER NOT NULL DEFAULT 0, raw_input TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS tags (tag TEXT NOT NULL, query_fingerprint TEXT NOT NULL, run_id INTEGER NOT NULL, updated_at_ns INTEGER NOT NULL, PRIMARY KEY (tag, query_fingerprint))",
+        "CREATE INDEX IF NOT EXISTS idx_runs_fp_time ON runs (query_fingerprint, created_at_ns DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_runs_time ON runs (created_at_ns DESC)",
+        "CREATE INDEX IF NOT EXISTS idx_tags_tag ON tags (tag)",
+        "CREATE INDEX IF NOT EXISTS idx_tags_run ON tags (run_id)",
+    ]
+}
+
+// Returns the stored schema version, or `.None` when `schema_meta` / the key is absent.
+priv fn read_schema_version(mut db: bsqlite.Database) -> Option<i64> needs { std.sys.Fs } fails { StoreError } {
+    let rs: Option<bsqlite.RowSet> = try {
+        Option.Some(db.query("SELECT value FROM schema_meta WHERE key = 'schema_version'")?)
+    } catch {
+        bsqlite.Error.Sql { .. } => Option.None,
+        bsqlite.Error.NotFound => Option.None,
+        e => fail map_bsqlite(e),
+    }
+    let .Some(set) = rs else { return .None }
+    if set.is_empty() {
+        return .None
+    }
+    let raw = cell_str(set, 0u64, 0u64)
+    let v = try {
+        std.num.parse_i64(raw.trim())?
+    } catch {
+        _ => fail StoreError.Corrupt { message: "schema_version '${raw}' is not an integer" },
+    }
+    if v > SUPPORTED_SCHEMA_VERSION {
+        fail StoreError.SchemaNewer { found: v, supported: SUPPORTED_SCHEMA_VERSION }
+    }
+    .Some(v)
+}
+
+priv fn prepare_db_handle(mut db: bsqlite.Database) needs { std.sys.Clock } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+    db.set_busy_timeout(std.time.millis(2000))
+}
+
+priv fn open_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    // open_rw runs before any busy_timeout can be set, and a peer's first WAL setup or last
+    // close (checkpoint + retiring -wal/-shm) makes it fail with Busy: retry here.
+    let attempt = 0u64
+    while true {
+        match try_open_rw(path)? {
+            .Some(db) => {
+                prepare_db_handle(mut db)
+                return db
+            },
+            .None => (),
+        }
+        attempt += 1u64
+        if attempt >= BUSY_RETRY_MAX_ATTEMPTS {
+            fail StoreError.BusyTimeout { message: "history.db is busy after ${BUSY_RETRY_MAX_ATTEMPTS} open retries (2s)" }
+        }
+        std.time.sleep(std.time.millis(BUSY_RETRY_SLEEP_MS))
+    }
+    fail StoreError.Corrupt { message: "unreachable" }
+}
+
+// `.None` means Busy (retryable).
+priv fn try_open_rw(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        Option.Some(bsqlite.Database.open_rw(path)?)
+    } catch {
+        bsqlite.Error.Busy => Option.None,
+        e => fail map_bsqlite(e),
+    }
+}
+
+// Runs `sql` retrying on Busy; returns false when still busy after `attempts` tries.
+priv fn exec_busy_retry(mut db: bsqlite.Database, sql: str, attempts: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let i = 0u64
+    while i < attempts {
+        let done = try {
+            let _ = db.exec(sql)?
+            true
+        } catch {
+            bsqlite.Error.Busy => false,
+            e => fail map_bsqlite(e),
+        }
+        if done {
+            return true
+        }
+        i += 1u64
+        std.time.sleep(std.time.millis(BUSY_RETRY_SLEEP_MS))
+    }
+    false
+}
+
+priv fn journal_mode_is_wal(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(mut db, "PRAGMA journal_mode")?
+    cell_str(rs, 0u64, 0u64).trim() == "wal"
+}
+
+priv fn ensure_wal(mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if !journal_mode_is_wal(mut store.db)? {
+        // Manual 50 ms x 40 retry loop: no compounding in-engine busy wait.
+        store.db.set_busy_timeout(std.time.millis(0))
+        let ok: std.Result<bool, StoreError> = try {
+            std.Result.Ok(exec_busy_retry(mut store.db, "PRAGMA journal_mode = WAL", BUSY_RETRY_MAX_ATTEMPTS)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        store.db.set_busy_timeout(std.time.millis(2000))
+        let done = match ok {
+            .Ok(b) => b,
+            .Err(e) => fail e,
+        }
+        if !done {
+            fail StoreError.BusyTimeout { message: "history.db is busy; could not switch journal_mode to WAL" }
+        }
+    }
+    tighten_all(store.path)?
+}
+
+priv fn init_schema(mut store: Store) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let current = read_schema_version(mut store.db)?
+    if current is .Some(v) {
+        if v >= SUPPORTED_SCHEMA_VERSION {
+            return
+        }
+    }
+    with_immediate_tx(mut store, { db =>
+        try {
+            // Double-checked locking: another process may have initialised the schema meanwhile.
+            let again = read_schema_version(mut db)?
+            let need = match again {
+                .Some(v) => v < SUPPORTED_SCHEMA_VERSION,
+                .None => true,
+            }
+            if need {
+                for s in schema_statements() {
+                    let _ = exec_sql(mut db, s)?
+                }
+                let ps: Vec<bsqlite.OwnedVal> = [p_text("schema_version"), p_text("1")]
+                let _ = exec_p(mut db, "INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", ps)?
+            }
+            std.Result.Ok(())
+        } catch {
+            e => std.Result.Err(e),
+        }
+    })?
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    prepare_paths(path)?
+    let db = open_db(path)?
+    let store = Store { db: db, path: path.clone() }
+    let res: std.Result<(), StoreError> = try {
+        ensure_wal(mut store)?
+        init_schema(mut store)?
+        tighten_all(store.path)?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(_) => store,
+        .Err(e) => {
+            Store.close(move store)
+            fail e
+        },
+    }
+}
+
+pub fn Store.open_existing(path: str) -> Option<Store> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let st = lstat_opt(path)?
+    let .Some(s) = st else { return .None }
+    if s.kind is .Symlink {
+        fail StoreError.Io { message: "refusing to use symlink '${path}' as history.db" }
+    }
+    if !(s.kind is .File) {
+        fail StoreError.Io { message: "'${path}' is not a regular file" }
+    }
+    tighten_all(path)?
+    let db = open_db(path)?
+    let store = Store { db: db, path: path.clone() }
+    let res: std.Result<bool, StoreError> = try {
+        let v = read_schema_version(mut store.db)?
+        std.Result.Ok(v.is_some())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(has_schema) => {
+            if has_schema {
+                .Some(store)
+            } else {
+                // Pre-created but never initialised file: there is no history yet.
+                Store.close(move store)
+                .None
+            }
+        },
+        .Err(e) => {
+            Store.close(move store)
+            fail e
+        },
+    }
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } {
+    let Store { db: d, path: _p } = store
+    bsqlite.Database.close(move d)
+}
+
+// ---------------------------------------------------------------------------------------------
+// BEGIN IMMEDIATE + busy-retry (50 ms x 40) with guaranteed ROLLBACK
+// ---------------------------------------------------------------------------------------------
+
+priv fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        let _ = try {
+            let _ = db.exec("ROLLBACK")?
+            true
+        } catch {
+            bsqlite.Error.Busy | bsqlite.Error.Transaction | bsqlite.Error.Io | bsqlite.Error.Corrupt
+            | bsqlite.Error.InvalidHeader | bsqlite.Error.Truncated | bsqlite.Error.Full
+            | bsqlite.Error.NotFound | bsqlite.Error.Unsupported | bsqlite.Error.Sql { .. } => false,
+            e => {
+                let _ = bsqlite.error_text(e)
+                false
+            },
+        }
+    }
+}
+
+@inline
+pub fn with_immediate_tx<T>(
+    mut store: Store,
+    body: (mut bsqlite.Database) -> std.Result<T, StoreError> from { body },
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    store.db.set_busy_timeout(std.time.millis(0))
+    let out: Option<T> = .None
+    let failure: Option<StoreError> = .None
+    let attempt = 0u64
+    while out.is_none() && failure.is_none() {
+        let step: std.Result<T, StoreError> = try {
+            let _ = exec_sql(mut store.db, "BEGIN IMMEDIATE")?
+            let v = match body(mut store.db) {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+            let _ = exec_sql(mut store.db, "COMMIT")?
+            std.Result.Ok(v)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        match step {
+            .Ok(v) => {
+                out = .Some(v)
+            },
+            .Err(e) => {
+                rollback_quiet(mut store.db)
+                match e {
+                    .BusyTimeout { .. } => {
+                        attempt += 1u64
+                        if attempt >= BUSY_RETRY_MAX_ATTEMPTS {
+                            failure = .Some(StoreError.BusyTimeout { message: "history.db is busy after ${BUSY_RETRY_MAX_ATTEMPTS} retries (2s)" })
+                        } else {
+                            std.time.sleep(std.time.millis(BUSY_RETRY_SLEEP_MS))
+                        }
+                    },
+                    other => {
+                        failure = .Some(other)
+                    },
+                }
+            },
+        }
+    }
+    store.db.set_busy_timeout(std.time.millis(2000))
+    if failure is .Some(f) {
+        fail f
+    }
+    let .Some(v) = out else {
+        fail StoreError.Corrupt { message: "transaction produced no result" }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------------------------
+// save_run
+// ---------------------------------------------------------------------------------------------
+
+pub struct SaveRequest {
+    pub analysis: pgclot_core.model.AnalysisResult,
+    pub raw_input: str,
+    pub sample_sql: str,
+    pub source: str,
+    pub label: str,
+    pub git_rev: str,
+    pub tag: Option<str>,
+    pub force_tag: bool,
+    pub redact_mode: pgclot_core.redact.RedactMode,
+    pub max_runs: i64,
+    pub max_db_mb: i64,
+}
+
+pub struct SaveResult {
+    pub run_id: i64,
+    pub query_fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+    pub pruned_runs: i64,
+    pub deleted_live_bytes: i64,
+    pub warnings: Vec<str>,
+}
+
+priv struct TxOut {
+    run_id: i64,
+    pruned_runs: i64,
+    deleted_live_bytes: i64,
+    warnings: Vec<str>,
+}
+
+priv fn sat_i64(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() { std.i64.MAX } else { v.to_i64() }
+}
+
+priv fn sat_add(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b { std.i64.MAX } else { a + b }
+}
+
+priv fn total_buffers_of(b: pgclot_core.model.SummaryBuffers) -> i64 {
+    let t = 0i64
+    t = sat_add(t, sat_i64(b.shared_hit))
+    t = sat_add(t, sat_i64(b.shared_read))
+    t = sat_add(t, sat_i64(b.shared_dirtied))
+    t = sat_add(t, sat_i64(b.shared_written))
+    t = sat_add(t, sat_i64(b.local_hit))
+    t = sat_add(t, sat_i64(b.local_read))
+    t = sat_add(t, sat_i64(b.local_dirtied))
+    t = sat_add(t, sat_i64(b.local_written))
+    t = sat_add(t, sat_i64(b.temp_read))
+    t = sat_add(t, sat_i64(b.temp_written))
+    t
+}
+
+priv fn max_row_skew_of(nodes: Vec<pgclot_core.model.PlanNode>) -> f64 {
+    let max_skew = 1.0
+    for n in nodes {
+        if n.rows.skew_factor is .Some(sk) {
+            if sk > max_skew {
+                max_skew = sk
+            }
+        }
+    }
+    max_skew
+}
+
+priv fn critical_advice_count_of(advices: Vec<pgclot_core.model.Advice>) -> i64 {
+    let critical = 0i64
+    for a in advices {
+        if a.severity == .Critical {
+            critical += 1i64
+        }
+    }
+    critical
+}
+
+pub fn delete_ids_batched(mut db: bsqlite.Database, table: str, col: str, ids: Vec<i64>) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let total = 0i64
+    let n = ids.len()
+    let offset = 0u64
+    let chunk_size = 200u64
+    while offset < n {
+        let end = if offset + chunk_size < n { offset + chunk_size } else { n }
+        let sql: str = "DELETE FROM ${table} WHERE ${col} IN ("
+        let params: Vec<bsqlite.OwnedVal> = []
+        let i = offset
+        while i < end {
+            if i > offset {
+                sql.push(",")
+            }
+            sql.push("?")
+            params.push(p_int(ids[i]))
+            i += 1u64
+        }
+        sql.push(")")
+        total += exec_p(mut db, sql, params)?
+        offset = end
+    }
+    total
+}
+
+pub fn live_bytes(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { StoreError } {
+    let rs = query_sql(mut db, "SELECT COALESCE(SUM(OCTET_LENGTH(raw_input)), 0) FROM runs")?
+    cell_i64(rs, 0u64, 0u64)
+}
+
+pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    // 1. Fail-fast validation before any write.
+    try {
+        pgclot_core.validate_redact_with_save(req.redact_mode, true)?
+    } catch {
+        e => fail StoreError.RedactAllWithSave { message: pgclot_core.model.CoreError.display(e) },
+    }
+    if req.max_runs < 1i64 {
+        fail StoreError.InvalidArgs { message: "max_runs must be >= 1, got ${req.max_runs}" }
+    }
+    if req.max_db_mb < 1i64 || req.max_db_mb > MAX_SAFE_DB_MB {
+        fail StoreError.InvalidArgs { message: "--max-db-mb must be in 1..=${MAX_SAFE_DB_MB}, got ${req.max_db_mb}" }
+    }
+    let max_live_bytes = req.max_db_mb * BYTES_PER_MIB
+    let max_db_mb = req.max_db_mb
+    let max_runs = req.max_runs
+    if req.tag is .Some(t) {
+        validate_tag_name(t)?
+    }
+
+    // 2. Literal redaction for --save --redact. Fingerprint is taken from the pre-redaction analysis.
+    let stored_raw = req.raw_input.clone()
+    let stored_sql = req.sample_sql.clone()
+    if req.redact_mode == .LiteralsOnly {
+        let input_fmt = req.analysis.input_format.clone()
+        stored_raw = try {
+            pgclot_core.redact_raw_input_for_save(req.raw_input, input_fmt, pgclot_core.model.HARD_MAX_INPUT_BYTES)?
+        } catch {
+            e => fail StoreError.InvalidArgs { message: pgclot_core.model.CoreError.display(e) },
+        }
+        stored_sql = pgclot_core.redact_sql_for_save(req.sample_sql)
+    }
+
+    // 3. Summary columns.
+    let fp = req.analysis.meta.query_fingerprint.clone()
+    let fp_source = req.analysis.meta.fp_source
+    let fp_source_str = pgclot_core.model.FpSource.as_str(fp_source)
+    let input_format = req.analysis.input_format.clone()
+    let is_analyzed: i64 = if req.analysis.is_analyzed { 1i64 } else { 0i64 }
+    let total_buffers = total_buffers_of(req.analysis.summary.buffers)
+    let shared_read = sat_i64(req.analysis.summary.buffers.shared_read)
+    let temp_written = sat_i64(req.analysis.summary.buffers.temp_written)
+    let node_count = req.analysis.summary.node_count.to_i64()
+    let max_skew = max_row_skew_of(req.analysis.nodes)
+    let critical = critical_advice_count_of(req.analysis.advices)
+    let exec_ms = req.analysis.summary.execution_ms
+    let plan_ms = req.analysis.summary.planning_ms
+    let pg_version = req.analysis.meta.pg_version.clone()
+    let tag_opt: Option<str> = req.tag.clone()
+    let force_tag = req.force_tag
+
+    let now_ns = std.sys.Clock.wall().ns
+    store.db.set_clock_wall_ns(now_ns)
+
+    let tx = with_immediate_tx(mut store, { db =>
+        try {
+        if tag_opt is .Some(tag_name) {
+            if !force_tag {
+                let ps: Vec<bsqlite.OwnedVal> = [p_text(tag_name), p_text(fp)]
+                let rs = query_p(mut db, "SELECT run_id FROM tags WHERE tag = ? AND query_fingerprint = ?", ps)?
+                if !rs.is_empty() {
+                    fail StoreError.TagAlreadyExists { tag: tag_name.clone(), query_fingerprint: fp.clone(), existing_run_id: cell_i64(rs, 0u64, 0u64) }
+                }
+            }
+        }
+        let qp: Vec<bsqlite.OwnedVal> = [p_text(fp), p_text(fp_source_str), p_text(req.label), p_text(stored_sql), p_int(now_ns), p_int(now_ns)]
+        let _ = exec_p(mut db, "INSERT INTO queries (fingerprint, fp_source, label, sample_sql, created_at_ns, last_seen_at_ns) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(fingerprint) DO UPDATE SET last_seen_at_ns = excluded.last_seen_at_ns, label = CASE WHEN excluded.label != '' THEN excluded.label ELSE queries.label END, sample_sql = CASE WHEN excluded.sample_sql != '' THEN excluded.sample_sql ELSE queries.sample_sql END", qp)?
+        let rp: Vec<bsqlite.OwnedVal> = [
+            p_text(fp), p_int(now_ns), p_text(req.source), p_text(input_format), p_int(is_analyzed),
+            p_text(pg_version), p_text(req.label), p_text(req.git_rev), p_real(exec_ms), p_real(plan_ms),
+            p_int(total_buffers), p_int(shared_read), p_int(temp_written), p_real(max_skew), p_int(node_count),
+            p_int(critical), p_text(stored_raw),
+        ]
+        let _ = exec_p(mut db, "INSERT INTO runs (query_fingerprint, created_at_ns, source, input_format, is_analyzed, pg_version, label, git_rev, execution_ms, planning_ms, total_buffers, shared_read_blocks, temp_written_blocks, max_row_skew, node_count, critical_advice_count, raw_input) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rp)?
+        let run_id = db.last_insert_rowid()
+        if tag_opt is .Some(tag_name) {
+            let tp: Vec<bsqlite.OwnedVal> = [p_text(tag_name), p_text(fp), p_int(run_id), p_int(now_ns)]
+            let _ = exec_p(mut db, "INSERT INTO tags (tag, query_fingerprint, run_id, updated_at_ns) VALUES (?, ?, ?, ?) ON CONFLICT(tag, query_fingerprint) DO UPDATE SET run_id = excluded.run_id, updated_at_ns = excluded.updated_at_ns", tp)?
+        }
+
+        // Double auto-prune: run count and live bytes (single stats scan + batched victim delete).
+        let stats = query_sql(mut db, "SELECT COUNT(*), COALESCE(SUM(OCTET_LENGTH(raw_input)), 0) FROM runs")?
+        let total_runs = cell_i64(stats, 0u64, 0u64)
+        let live = cell_i64(stats, 0u64, 1u64)
+        let pruned = 0i64
+        let deleted = 0i64
+        let warnings: Vec<str> = []
+        if total_runs > max_runs || live > max_live_bytes {
+            let vp: Vec<bsqlite.OwnedVal> = [p_int(run_id)]
+            let victims = query_p(mut db, "SELECT r.id, OCTET_LENGTH(r.raw_input) FROM runs r WHERE r.id != ? AND NOT EXISTS (SELECT 1 FROM tags t WHERE t.run_id = r.id) ORDER BY r.created_at_ns ASC, r.id ASC", vp)?
+            let victim_ids: Vec<i64> = []
+            let vi = 0u64
+            while vi < victims.len() && (total_runs > max_runs || live > max_live_bytes) {
+                let vid = cell_i64(victims, vi, 0u64)
+                let vbytes = cell_i64(victims, vi, 1u64)
+                victim_ids.push(vid)
+                total_runs -= 1i64
+                live -= vbytes
+                pruned += 1i64
+                deleted += vbytes
+                vi += 1u64
+            }
+            if victim_ids.len() > 0u64 {
+                let _ = delete_ids_batched(mut db, "runs", "id", victim_ids)?
+            }
+            if live > max_live_bytes {
+                let new_bytes = stored_raw.len().to_i64()
+                if tag_opt.is_none() && (total_runs == 1i64 || new_bytes > max_live_bytes) {
+                    warnings.push("saved run #${run_id} alone exceeds --max-db-mb (${max_db_mb} MiB)")
+                } else if tag_opt.is_none() && live - new_bytes <= max_live_bytes {
+                    warnings.push("saved run #${run_id} together with tagged runs exceeds --max-db-mb (${max_db_mb} MiB) and cannot be pruned; run 'pgclot history prune --include-tagged' to reclaim space")
+                } else {
+                    warnings.push("history.db live_bytes exceeds --max-db-mb (${max_db_mb} MiB), but all remaining runs are tagged; run 'pgclot history prune --include-tagged' to reclaim space")
+                }
+            }
+        }
+        if pruned > 0i64 {
+            let _ = exec_sql(mut db, "DELETE FROM queries WHERE fingerprint NOT IN (SELECT DISTINCT query_fingerprint FROM runs)")?
+        }
+        std.Result.Ok(TxOut { run_id: run_id, pruned_runs: pruned, deleted_live_bytes: deleted, warnings: warnings })
+        } catch {
+            e => std.Result.Err(e),
+        }
+    })?
+
+    let warnings = tx.warnings.clone()
+    if tx.deleted_live_bytes > POST_COMMIT_RECLAIM_THRESHOLD_BYTES {
+        if reclaim_disk_post_commit(mut store)? is .Some(w) {
+            warnings.push(w)
+        }
+    }
+    SaveResult {
+        run_id: tx.run_id,
+        query_fingerprint: fp,
+        fp_source: fp_source,
+        pruned_runs: tx.pruned_runs,
+        deleted_live_bytes: tx.deleted_live_bytes,
+        warnings: warnings,
+    }
+}
+
+// Physical disk reclamation; must be called OUTSIDE any transaction. A persistent Busy is
+// reported as a non-fatal warning (the data change is already committed).
+pub fn reclaim_disk_post_commit(mut store: Store) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    if store.db.is_in_transaction() {
+        fail StoreError.Corrupt { message: "reclaim_disk_post_commit called inside a transaction" }
+    }
+    store.db.set_busy_timeout(std.time.millis(0))
+    let busy_ok: std.Result<bool, StoreError> = try {
+        let a = exec_busy_retry(mut store.db, "PRAGMA wal_checkpoint(TRUNCATE)", RECLAIM_BUSY_RETRY_ATTEMPTS)?
+        let b = if a { exec_busy_retry(mut store.db, "VACUUM", RECLAIM_BUSY_RETRY_ATTEMPTS)? } else { false }
+        let c = if b { exec_busy_retry(mut store.db, "PRAGMA wal_checkpoint(TRUNCATE)", RECLAIM_BUSY_RETRY_ATTEMPTS)? } else { false }
+        std.Result.Ok(c)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    store.db.set_busy_timeout(std.time.millis(2000))
+    match busy_ok {
+        .Err(e) => fail e,
+        .Ok(done) => {
+            tighten_all(store.path)?
+            if done {
+                Option.None
+            } else {
+                Option.Some("post-commit disk reclamation skipped because history.db is busy; run 'pgclot history prune' later")
+            }
+        },
+    }
+}

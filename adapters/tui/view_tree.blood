@@ -1,0 +1,1163 @@
+namespace pgclot.adapters.tui.view_tree
+
+// Screen 1: plan tree + inspector (SPEC §2.3). All state transitions are pure and maintain cached
+// visible/inspector projections; `lines` is a pure read-borrow renderer producing styled text lines.
+
+@derive(Eq, Copy)
+pub enum BarMetric {
+    Time,
+    Buffers,
+    Rows,
+    Cost,
+}
+
+pub fn BarMetric.label(m: BarMetric) -> str {
+    match m {
+        .Time => "time",
+        .Buffers => "buffers",
+        .Rows => "rows",
+        .Cost => "cost",
+    }
+}
+
+pub const NO_PLAN_HINT: str = "No plan loaded. Press 4 (History) and Enter to open a run."
+
+pub struct TreeViewState {
+    pub plan: Option<pgclot_core.model.AnalysisResult>,
+    pub selected_idx: u64,
+    pub scroll_offset: u64,
+    pub collapsed: Set<u32>,
+    pub metric: BarMetric,
+    pub filter_query: str,
+    pub inspector_scroll: u64,
+    pub inspector_max: u64,
+    pub viewport_rows: u64,
+    pub viewport_cols: u64,
+    body_rows_raw: u64,
+    filter_editing: bool,
+    node_by_id: std.BTreeMap<u32, u64>,
+    node_sev_rank: Vec<u8>,
+    cached_visible: Vec<u64>,
+    cached_insp: Vec<pgclot.adapters.tui.text.Line>,
+    cached_insp_node: Option<u64>,
+    cached_insp_w: u64,
+}
+
+pub fn TreeViewState.empty() -> TreeViewState {
+    TreeViewState {
+        plan: Option.None,
+        selected_idx: 0u64,
+        scroll_offset: 0u64,
+        collapsed: Set.new<u32>(),
+        metric: BarMetric.Time,
+        filter_query: "",
+        inspector_scroll: 0u64,
+        inspector_max: 0u64,
+        viewport_rows: 20u64,
+        viewport_cols: 80u64,
+        body_rows_raw: 22u64,
+        filter_editing: false,
+        node_by_id: std.BTreeMap.new<u32, u64>(),
+        node_sev_rank: [],
+        cached_visible: [],
+        cached_insp: [],
+        cached_insp_node: Option.None,
+        cached_insp_w: 0u64,
+    }
+}
+
+priv fn build_id_map(p: pgclot_core.model.AnalysisResult) -> std.BTreeMap<u32, u64> {
+    let m = std.BTreeMap.new<u32, u64>()
+    let i = 0u64
+    while i < p.nodes.len() {
+        m.insert(p.nodes[i].id, i)
+        i += 1u64
+    }
+    m
+}
+
+priv fn build_sev_ranks(p: pgclot_core.model.AnalysisResult, by_id: std.BTreeMap<u32, u64>) -> Vec<u8> {
+    let ranks: Vec<u8> = Vec.filled<u8>(p.nodes.len(), 3u8)
+    for a in p.advices {
+        if a.node_id is .Some(nid) {
+            if by_id.get_cloned(nid) is .Some(idx) {
+                let r = a.severity.rank()
+                if r < ranks[idx] {
+                    ranks[idx] = r
+                }
+            }
+        }
+    }
+    ranks
+}
+
+pub fn TreeViewState.from_plan(move plan: pgclot_core.model.AnalysisResult) -> TreeViewState {
+    let metric = if plan.summary.node_count == 0u32 || plan.is_analyzed { BarMetric.Time } else { BarMetric.Cost }
+    let by_id = build_id_map(plan)
+    let sev = build_sev_ranks(plan, by_id)
+    let st = TreeViewState {
+        plan: Option.Some(plan),
+        selected_idx: 0u64,
+        scroll_offset: 0u64,
+        collapsed: Set.new<u32>(),
+        metric,
+        filter_query: "",
+        inspector_scroll: 0u64,
+        inspector_max: 0u64,
+        viewport_rows: 20u64,
+        viewport_cols: 80u64,
+        body_rows_raw: 22u64,
+        filter_editing: false,
+        node_by_id: by_id,
+        node_sev_rank: sev,
+        cached_visible: [],
+        cached_insp: [],
+        cached_insp_node: Option.None,
+        cached_insp_w: 0u64,
+    }
+    rebuild_visible(mut st)
+    st
+}
+
+pub fn TreeViewState.has_plan(s: TreeViewState) -> bool {
+    s.plan is .Some(_)
+}
+
+// ---------------------------------------------------------------------------------------------
+// plan helpers & cached projections
+// ---------------------------------------------------------------------------------------------
+
+priv fn has_children(p: pgclot_core.model.AnalysisResult, i: u64) -> bool {
+    i + 1u64 < p.nodes.len() && p.nodes[i + 1u64].depth > p.nodes[i].depth
+}
+
+priv fn opt_has(o: Option<str>, q: str) -> bool {
+    match o {
+        .Some(v) => pgclot.adapters.tui.text.lower(v).contains(q),
+        .None => false,
+    }
+}
+
+priv fn node_matches(p: pgclot_core.model.AnalysisResult, n: pgclot_core.model.PlanNode, q: str) -> bool {
+    if pgclot.adapters.tui.text.lower(n.node_type).contains(q) { return true }
+    if opt_has(n.relation, q) || opt_has(n.index_name, q) || opt_has(n.alias, q) { return true }
+    if opt_has(n.cte_name, q) || opt_has(n.subplan_name, q) { return true }
+    if opt_has(n.details.filter, q) || opt_has(n.details.index_cond, q) || opt_has(n.details.hash_cond, q) { return true }
+    for a in p.advices {
+        if a.node_id is .Some(nid) {
+            if nid == n.id && pgclot.adapters.tui.text.lower(a.code).contains(q) { return true }
+        }
+    }
+    false
+}
+
+priv fn compute_visible(s: TreeViewState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.plan is .Some(p) {
+        let n = p.nodes.len()
+        if s.filter_query.len() > 0u64 {
+            let q = pgclot.adapters.tui.text.lower(s.filter_query)
+            let keep: Vec<bool> = Vec.filled<bool>(n, false)
+            let i = 0u64
+            while i < n {
+                if node_matches(p, p.nodes[i], q) {
+                    let cur: Option<u64> = Option.Some(i)
+                    let guard = 0u64
+                    while cur is .Some(ci) {
+                        keep[ci] = true
+                        guard += 1u64
+                        let par = p.nodes[ci].parent_id
+                        cur = match par {
+                            .Some(pid) => {
+                                if guard < 256u64 { s.node_by_id.get_cloned(pid) } else { Option.None }
+                            },
+                            .None => Option.None,
+                        }
+                    }
+                }
+                i += 1u64
+            }
+            let j = 0u64
+            while j < n {
+                if keep[j] { out.push(j) }
+                j += 1u64
+            }
+        } else {
+            let skip: Option<u32> = Option.None
+            let i = 0u64
+            while i < n {
+                let depth = p.nodes[i].depth
+                let hidden = match skip {
+                    .Some(d) => depth > d,
+                    .None => false,
+                }
+                if !hidden {
+                    skip = Option.None
+                    out.push(i)
+                    if s.collapsed.contains(p.nodes[i].id) && has_children(p, i) {
+                        skip = Option.Some(depth)
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+priv fn split_widths(cols: u64) -> (bool, u64, u64) {
+    let two = cols >= 60u64
+    let lw = if two { cols * 60u64 / 100u64 } else { cols }
+    let rw = if two && cols > lw + 1u64 { cols - lw - 1u64 } else { 0u64 }
+    (two, lw, rw)
+}
+
+priv fn body_height(rows: u64, show_filter: bool) -> (bool, u64) {
+    let base_head = if show_filter { 2u64 } else { 1u64 }
+    let show_subhead = rows >= base_head + 3u64
+    let head = base_head + (if show_subhead { 1u64 } else { 0u64 })
+    let body = if rows > head { rows - head } else { 0u64 }
+    (show_subhead, body)
+}
+
+priv fn clamp_scroll_for(vis_len: u64, sel: u64, cur_scroll: u64, body_h: u64) -> u64 {
+    let h = if body_h == 0u64 { 1u64 } else { body_h }
+    if vis_len == 0u64 || vis_len <= h {
+        return 0u64
+    }
+    let sc = cur_scroll
+    if sel < sc {
+        sc = sel
+    } else if sel >= sc + h {
+        sc = sel + 1u64 - h
+    }
+    if sc + h > vis_len {
+        sc = vis_len - h
+    }
+    sc
+}
+
+priv fn refresh_inspector(mut s: TreeViewState) {
+    let (two, _lw, rw) = split_widths(s.viewport_cols)
+    let sel_ni: Option<u64> = if s.selected_idx < s.cached_visible.len() {
+        Option.Some(s.cached_visible[s.selected_idx])
+    } else {
+        Option.None
+    }
+    if !two || sel_ni.is_none() {
+        s.cached_insp = []
+        s.cached_insp_node = Option.None
+        s.cached_insp_w = rw
+        s.inspector_max = 0u64
+        s.inspector_scroll = 0u64
+        return
+    }
+    if sel_ni is .Some(ni) {
+        if s.cached_insp_node != Option.Some(ni) || s.cached_insp_w != rw {
+            if s.plan is .Some(p) {
+                s.cached_insp = inspector_lines_wrapped(p, p.nodes[ni], rw)
+            } else {
+                s.cached_insp = []
+            }
+            s.cached_insp_node = Option.Some(ni)
+            s.cached_insp_w = rw
+        }
+    }
+    let total = s.cached_insp.len()
+    let body = s.viewport_rows
+    s.inspector_max = if total > body { total - body } else { 0u64 }
+    if s.inspector_scroll > s.inspector_max {
+        s.inspector_scroll = s.inspector_max
+    }
+}
+
+priv fn clamp_sel(mut s: TreeViewState) {
+    let n = s.visible_count()
+    if n == 0u64 {
+        s.selected_idx = 0u64
+        s.scroll_offset = 0u64
+    } else if s.selected_idx >= n {
+        s.selected_idx = n - 1u64
+    }
+}
+
+priv fn ensure_visible(mut s: TreeViewState) {
+    s.scroll_offset = clamp_scroll_for(s.cached_visible.len(), s.selected_idx, s.scroll_offset, s.viewport_rows)
+}
+
+priv fn rebuild_visible(mut s: TreeViewState) {
+    s.cached_visible = compute_visible(s)
+    clamp_sel(mut s)
+    ensure_visible(mut s)
+    refresh_inspector(mut s)
+}
+
+pub fn TreeViewState.visible_count(s: TreeViewState) -> u64 {
+    s.cached_visible.len()
+}
+
+/// Index into `plan.nodes` of the selected row.
+pub fn TreeViewState.selected_node_index(s: TreeViewState) -> Option<u64> {
+    if s.selected_idx < s.cached_visible.len() { Option.Some(s.cached_visible[s.selected_idx]) } else { Option.None }
+}
+
+pub fn TreeViewState.selected_node_id(s: TreeViewState) -> Option<u32> {
+    if s.plan is .Some(p) {
+        if s.selected_node_index() is .Some(i) {
+            return Option.Some(p.nodes[i].id)
+        }
+    }
+    Option.None
+}
+
+/// Updates cached viewport dimensions and clamps scroll offsets / inspector bounds outside `render()`.
+pub fn TreeViewState.set_viewport(mut s: TreeViewState, cols: u64, body_rows: u64, editing: bool) {
+    s.viewport_cols = cols
+    s.body_rows_raw = body_rows
+    s.filter_editing = editing
+    let show_filter = editing || s.filter_query.len() > 0u64
+    let (_sh, body) = body_height(body_rows, show_filter)
+    s.viewport_rows = body
+    clamp_sel(mut s)
+    ensure_visible(mut s)
+    refresh_inspector(mut s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// transitions
+// ---------------------------------------------------------------------------------------------
+
+priv fn set_selected(mut s: TreeViewState, idx: u64) {
+    if idx != s.selected_idx {
+        s.inspector_scroll = 0u64
+    }
+    s.selected_idx = idx
+    clamp_sel(mut s)
+    ensure_visible(mut s)
+    refresh_inspector(mut s)
+}
+
+pub fn TreeViewState.move_down(mut s: TreeViewState) {
+    let n = s.visible_count()
+    if n > 0u64 && s.selected_idx + 1u64 < n {
+        set_selected(mut s, s.selected_idx + 1u64)
+    }
+}
+
+pub fn TreeViewState.move_up(mut s: TreeViewState) {
+    if s.selected_idx > 0u64 {
+        set_selected(mut s, s.selected_idx - 1u64)
+    }
+}
+
+pub fn TreeViewState.jump_top(mut s: TreeViewState) {
+    set_selected(mut s, 0u64)
+}
+
+pub fn TreeViewState.jump_bottom(mut s: TreeViewState) {
+    let n = s.visible_count()
+    if n > 0u64 {
+        set_selected(mut s, n - 1u64)
+    }
+}
+
+pub fn TreeViewState.cycle_metric(mut s: TreeViewState) {
+    s.metric = match s.metric {
+        .Time => BarMetric.Buffers,
+        .Buffers => BarMetric.Rows,
+        .Rows => BarMetric.Cost,
+        .Cost => BarMetric.Time,
+    }
+}
+
+pub fn TreeViewState.inspector_scroll_down(mut s: TreeViewState) {
+    if s.inspector_scroll < s.inspector_max {
+        s.inspector_scroll += 1u64
+    }
+}
+
+pub fn TreeViewState.inspector_scroll_up(mut s: TreeViewState) {
+    if s.inspector_scroll > 0u64 {
+        s.inspector_scroll -= 1u64
+    }
+}
+
+/// Position of plan node index `node_idx` among the visible rows.
+priv fn visible_pos(vis: Vec<u64>, node_idx: u64) -> Option<u64> {
+    let i = 0u64
+    while i < vis.len() {
+        if vis[i] == node_idx { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn TreeViewState.collapse_selected(mut s: TreeViewState) {
+    let action_collapse: Option<u32> = Option.None
+    let action_parent: Option<u64> = Option.None
+    if s.plan is .Some(p) {
+        if s.selected_node_index() is .Some(ni) {
+            let nid = p.nodes[ni].id
+            if has_children(p, ni) && !s.collapsed.contains(nid) && s.filter_query.len() == 0u64 {
+                action_collapse = Option.Some(nid)
+            } else if p.nodes[ni].parent_id is .Some(pid) {
+                if s.node_by_id.get_cloned(pid) is .Some(pi) {
+                    action_parent = visible_pos(s.cached_visible, pi)
+                }
+            }
+        }
+    }
+    if action_collapse is .Some(nid) {
+        let _ = s.collapsed.insert(nid)
+        rebuild_visible(mut s)
+    } else if action_parent is .Some(pos) {
+        set_selected(mut s, pos)
+    }
+}
+
+pub fn TreeViewState.expand_selected(mut s: TreeViewState) {
+    if s.filter_query.len() > 0u64 {
+        return
+    }
+    let do_expand: Option<u32> = Option.None
+    let step_child = false
+    if s.plan is .Some(p) {
+        if s.selected_node_index() is .Some(ni) {
+            let id = p.nodes[ni].id
+            if s.collapsed.contains(id) {
+                do_expand = Option.Some(id)
+            } else if has_children(p, ni) {
+                if s.selected_idx + 1u64 < s.cached_visible.len() {
+                    let next = s.cached_visible[s.selected_idx + 1u64]
+                    if p.nodes[next].depth > p.nodes[ni].depth {
+                        step_child = true
+                    }
+                }
+            }
+        }
+    }
+    if do_expand is .Some(id) {
+        let _ = s.collapsed.remove(id)
+        rebuild_visible(mut s)
+    } else if step_child {
+        set_selected(mut s, s.selected_idx + 1u64)
+    }
+}
+
+pub fn TreeViewState.toggle_expand_selected(mut s: TreeViewState) {
+    if s.filter_query.len() > 0u64 {
+        return
+    }
+    let toggle_remove: Option<u32> = Option.None
+    let toggle_insert: Option<u32> = Option.None
+    if s.plan is .Some(p) {
+        if s.selected_node_index() is .Some(ni) {
+            let id = p.nodes[ni].id
+            if s.collapsed.contains(id) {
+                toggle_remove = Option.Some(id)
+            } else if has_children(p, ni) {
+                toggle_insert = Option.Some(id)
+            }
+        }
+    }
+    if toggle_remove is .Some(id) {
+        let _ = s.collapsed.remove(id)
+        rebuild_visible(mut s)
+    } else if toggle_insert is .Some(id) {
+        let _ = s.collapsed.insert(id)
+        rebuild_visible(mut s)
+    }
+}
+
+pub fn TreeViewState.set_filter(mut s: TreeViewState, q: str) {
+    s.filter_query = q.clone()
+    s.inspector_scroll = 0u64
+    let show_filter = s.filter_editing || s.filter_query.len() > 0u64
+    let (_sh, body) = body_height(s.body_rows_raw, show_filter)
+    s.viewport_rows = body
+    rebuild_visible(mut s)
+}
+
+pub fn TreeViewState.clear_filter(mut s: TreeViewState) {
+    s.set_filter("")
+}
+
+pub fn TreeViewState.filter_push(mut s: TreeViewState, code: u32) {
+    let q = s.filter_query.clone()
+    let _ = q.push_scalar(code)
+    s.set_filter(q)
+}
+
+pub fn TreeViewState.filter_backspace(mut s: TreeViewState) {
+    if s.filter_query.len() == 0u64 { return }
+    let prev = std.text.prev_grapheme(s.filter_query, s.filter_query.len())
+    let out: str = s.filter_query[0u64..prev]
+    s.set_filter(out.clone())
+}
+
+/// Clears a hiding filter, expands all ancestors and puts the cursor on `target`.
+pub fn TreeViewState.focus_node(mut s: TreeViewState, target: u32) -> bool {
+    let target_idx = match s.node_by_id.get_cloned(target) {
+        .Some(idx) => idx,
+        .None => return false,
+    }
+    let ancestors: Vec<u32> = []
+    if s.plan is .Some(p) {
+        let cur = p.nodes[target_idx].parent_id
+        let guard = 0u64
+        while cur is .Some(pid) {
+            ancestors.push(pid)
+            guard += 1u64
+            if guard > 256u64 { break }
+            cur = match s.node_by_id.get_cloned(pid) {
+                .Some(pi) => p.nodes[pi].parent_id,
+                .None => Option.None,
+            }
+        }
+    } else {
+        return false
+    }
+    s.filter_query = ""
+    let (_sh, body) = body_height(s.body_rows_raw, s.filter_editing)
+    s.viewport_rows = body
+    for pid in ancestors {
+        let _ = s.collapsed.remove(pid)
+    }
+    s.cached_visible = compute_visible(s)
+    if visible_pos(s.cached_visible, target_idx) is .Some(pos) {
+        set_selected(mut s, pos)
+        return true
+    }
+    rebuild_visible(mut s)
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// rendering (pure read-borrow)
+// ---------------------------------------------------------------------------------------------
+
+priv fn metric_value(p: pgclot_core.model.AnalysisResult, n: pgclot_core.model.PlanNode, m: BarMetric) -> f64 {
+    match m {
+        .Time => n.time.exclusive_ms,
+        .Buffers => pgclot_core.metrics.exclusive_buffers_total(n).to_f64(),
+        .Rows => if p.is_analyzed { n.rows.actual_total } else { n.rows.planned },
+        .Cost => n.cost.total,
+    }
+}
+
+priv fn metric_max(p: pgclot_core.model.AnalysisResult, m: BarMetric) -> f64 {
+    let mx = 0.0
+    for n in p.nodes {
+        let v = metric_value(p, n, m)
+        if std.f64.is_finite(v) && v > mx { mx = v }
+    }
+    mx
+}
+
+priv fn target_of(n: pgclot_core.model.PlanNode) -> str {
+    let out: str = ""
+    if n.relation is .Some(r) {
+        out.push(" on ")
+        out.push(r)
+        if n.alias is .Some(a) {
+            if a != r {
+                out.push(" ")
+                out.push(a)
+            }
+        }
+    }
+    if n.index_name is .Some(ix) {
+        out.push(" using ")
+        out.push(ix)
+    }
+    if n.cte_name is .Some(c) {
+        out.push(" CTE ")
+        out.push(c)
+    }
+    if n.subplan_name is .Some(sp) {
+        out.push(" [")
+        out.push(sp)
+        out.push("]")
+    }
+    out
+}
+
+priv fn bar_line(p: pgclot_core.model.AnalysisResult, n: pgclot_core.model.PlanNode, m: BarMetric, mx: f64, width: u64, mut l: pgclot.adapters.tui.text.Line) {
+    let v = metric_value(p, n, m)
+    let frac = if mx > 0.0 && std.f64.is_finite(v) && v > 0.0 { v / mx } else { 0.0 }
+    let filled = (frac * width.to_f64() + 0.5).to_u64()
+    let w = if filled > width { width } else { filled }
+    let fg = if m == BarMetric.Cost {
+        pgclot.adapters.tui.text.C_BLUE
+    } else if frac >= 0.4 {
+        pgclot.adapters.tui.text.C_RED
+    } else if frac >= 0.25 {
+        pgclot.adapters.tui.text.C_SEVERE
+    } else if frac >= 0.15 {
+        pgclot.adapters.tui.text.C_YELLOW
+    } else {
+        pgclot.adapters.tui.text.C_GREEN
+    }
+    l.add(pgclot.adapters.tui.text.repeat("█", w), fg)
+    l.add(pgclot.adapters.tui.text.repeat("·", width - w), pgclot.adapters.tui.text.C_FAINT)
+}
+
+/// Counts hidden descendant rows under a collapsed node `ni`.
+priv fn hidden_descendants(p: pgclot_core.model.AnalysisResult, ni: u64) -> u64 {
+    let d0 = p.nodes[ni].depth
+    let count = 0u64
+    let j = ni + 1u64
+    while j < p.nodes.len() && p.nodes[j].depth > d0 {
+        count += 1u64
+        j += 1u64
+    }
+    count
+}
+
+/// Backward O(|vis|) pass computing box-drawing guide bitmasks for rows `[scroll_off, scroll_off + body)`.
+/// Bit 0 = is_last_sibling, bits 1..=12 = ancestor vertical pipe present at depth k.
+priv fn compute_tree_guides(p: pgclot_core.model.AnalysisResult, vis: Vec<u64>, scroll_off: u64, body: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(body, 0u32)
+    if vis.is_empty() || body == 0u64 { return out }
+    let has_next: [bool; 129] = [false; 129]
+    let i = vis.len()
+    while i > 0u64 {
+        i -= 1u64
+        let raw_d = p.nodes[vis[i]].depth
+        let d = if raw_d > 128u32 { 128u64 } else { raw_d.to_u64() }
+        let is_last = !has_next[d]
+        if i >= scroll_off && i < scroll_off + body {
+            let mask = if is_last { 1u32 } else { 0u32 }
+            let k = 1u64
+            while k < d && k <= 12u64 {
+                if has_next[k] {
+                    mask = mask | (1u32 << k.to_u32())
+                }
+                k += 1u64
+            }
+            out[i - scroll_off] = mask
+        }
+        has_next[d] = true
+        let clr = d + 1u64
+        while clr <= 128u64 {
+            has_next[clr] = false
+            clr += 1u64
+        }
+    }
+    out
+}
+
+priv fn fmt_inline_metric(p: pgclot_core.model.AnalysisResult, n: pgclot_core.model.PlanNode, m: BarMetric, wide: bool) -> (str, u8) {
+    match m {
+        .Time => {
+            if !p.is_analyzed { return ("-", pgclot.adapters.tui.text.C_FAINT) }
+            let ms = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_compact_ms(n.time.exclusive_ms), 7u64)
+            let fg = if n.time.time_pct >= 25.0 { pgclot.adapters.tui.text.C_RED } else if n.time.time_pct >= 10.0 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_GRAY }
+            if wide {
+                let pct = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_pct(n.time.time_pct), 6u64)
+                ("${ms} ${pct}", fg)
+            } else {
+                (ms, fg)
+            }
+        },
+        .Buffers => {
+            let buf = pgclot_core.metrics.exclusive_buffers_total(n)
+            let bs = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_compact_u64(buf), 7u64)
+            let fg = if buf > 0u64 { pgclot.adapters.tui.text.C_DEF } else { pgclot.adapters.tui.text.C_FAINT }
+            (if wide { "${bs} buf   " } else { bs }, fg)
+        },
+        .Rows => {
+            let rv = if p.is_analyzed { n.rows.actual_total } else { n.rows.planned }
+            let rs = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_compact_f64(rv), 7u64)
+            (if wide { "${rs} rows  " } else { rs }, pgclot.adapters.tui.text.C_GRAY)
+        },
+        .Cost => {
+            let cs = pgclot.adapters.tui.text.pad_start(pgclot.adapters.tui.text.fmt_compact_f64(n.cost.total), 7u64)
+            (if wide { "${cs} cost  " } else { cs }, pgclot.adapters.tui.text.C_BLUE)
+        },
+    }
+}
+
+priv fn tree_row(s: TreeViewState, p: pgclot_core.model.AnalysisResult, ni: u64, mx: f64, width: u64, selected: bool, guide_mask: u32, cols: u64) -> pgclot.adapters.tui.text.Line {
+    let n = p.nodes[ni]
+    let l = pgclot.adapters.tui.text.Line.new()
+    if selected {
+        l.add_bold("▎", pgclot.adapters.tui.text.C_BLOOD)
+    } else {
+        l.add(" ", pgclot.adapters.tui.text.C_DEF)
+    }
+    let wide = cols >= 100u64
+    let bar_w = if wide { 8u64 } else { 6u64 }
+    bar_line(p, n, s.metric, mx, bar_w, mut l)
+    l.add(" ", pgclot.adapters.tui.text.C_DEF)
+    let (mtxt, mfg) = fmt_inline_metric(p, n, s.metric, wide)
+    l.add(mtxt, mfg)
+    l.add(" ", pgclot.adapters.tui.text.C_DEF)
+    let max_dep = if wide { 12u32 } else { 6u32 }
+    let d_vis = if n.depth > max_dep { max_dep.to_u64() } else { n.depth.to_u64() }
+    if d_vis > 0u64 {
+        let g: str = ""
+        let k = 1u64
+        while k < d_vis {
+            if (guide_mask & (1u32 << k.to_u32())) != 0u32 { g.push("│ ") } else { g.push("  ") }
+            k += 1u64
+        }
+        if (guide_mask & 1u32) != 0u32 { g.push("└─") } else { g.push("├─") }
+        l.add(g, pgclot.adapters.tui.text.C_FAINT)
+    }
+    if n.depth > max_dep {
+        l.add("»+${n.depth - max_dep} ", pgclot.adapters.tui.text.C_FAINT)
+    }
+    let is_collapsed = has_children(p, ni) && s.collapsed.contains(n.id) && s.filter_query.len() == 0u64
+    if has_children(p, ni) {
+        if is_collapsed {
+            l.add_bold("▶ ", pgclot.adapters.tui.text.C_BLOOD)
+            l.add_bold("(+${hidden_descendants(p, ni)}) ", pgclot.adapters.tui.text.C_BLOOD)
+        } else {
+            l.add("▼ ", pgclot.adapters.tui.text.C_GRAY)
+        }
+    } else {
+        l.add("• ", pgclot.adapters.tui.text.C_FAINT)
+    }
+    l.add_bold(n.node_type, pgclot.adapters.tui.text.C_DEF)
+    l.add(target_of(n), pgclot.adapters.tui.text.C_CYAN)
+    let sev = if ni < s.node_sev_rank.len() { s.node_sev_rank[ni] } else { 3u8 }
+    if sev == 0u8 {
+        l.add_bold(" [CRIT]", pgclot.adapters.tui.text.C_RED)
+    } else if sev == 1u8 {
+        l.add_bold(" [WARN]", pgclot.adapters.tui.text.C_YELLOW)
+    } else if sev == 2u8 {
+        l.add(" [INFO]", pgclot.adapters.tui.text.C_BLUE)
+    }
+    if p.is_analyzed && n.rows.loops == 0u64 {
+        l.add(" (never executed)", pgclot.adapters.tui.text.C_GRAY)
+    }
+    if n.rows.skew_factor is .Some(f) {
+        if std.f64.is_finite(f) && f >= 2.0 {
+            let arrow = match n.rows.skew_dir {
+                .Some(d) => if d == pgclot_core.model.SkewDir.Under { "↑" } else { "↓" },
+                .None => "",
+            }
+            l.add(" ${pgclot.adapters.tui.text.fmt_skew(f)}${arrow}", pgclot.adapters.tui.text.skew_color(f))
+        }
+    }
+    let fitted = l.fit(width)
+    if selected {
+        fitted.set_selected()
+    }
+    fitted
+}
+
+priv fn kv_w(mut out: Vec<pgclot.adapters.tui.text.Line>, label: str, value: str, vfg: u8, wrap_w: u64) {
+    let lw = 18u64
+    let vroom = if wrap_w > lw + 1u64 { wrap_w - lw } else { 0u64 }
+    if vroom >= 8u64 && pgclot.adapters.tui.text.display_width(value) > vroom {
+        let parts = pgclot.adapters.tui.text.wrap_text(value, vroom)
+        let i = 0u64
+        while i < parts.len() {
+            let l = pgclot.adapters.tui.text.Line.new()
+            if i == 0u64 {
+                l.add(pgclot.adapters.tui.text.pad_end(label, lw), pgclot.adapters.tui.text.C_GRAY)
+            } else {
+                l.add(pgclot.adapters.tui.text.repeat(" ", lw), pgclot.adapters.tui.text.C_GRAY)
+            }
+            l.add(parts[i], vfg)
+            out.push(l)
+            i += 1u64
+        }
+    } else {
+        let l = pgclot.adapters.tui.text.Line.new()
+        l.add(pgclot.adapters.tui.text.pad_end(label, lw), pgclot.adapters.tui.text.C_GRAY)
+        l.add(value, vfg)
+        out.push(l)
+    }
+}
+
+priv fn kv_opt_w(mut out: Vec<pgclot.adapters.tui.text.Line>, label: str, value: Option<str>, wrap_w: u64) {
+    if value is .Some(v) {
+        kv_w(mut out, label, pgclot.adapters.tui.text.sanitize(v), pgclot.adapters.tui.text.C_DEF, wrap_w)
+    }
+}
+
+priv fn kv_opt_list_w(mut out: Vec<pgclot.adapters.tui.text.Line>, label: str, value: Option<Vec<str>>, wrap_w: u64) {
+    if value is .Some(v) {
+        if v.len() > 0u64 {
+            kv_w(mut out, label, pgclot.adapters.tui.text.sanitize(std.text.join(v, ", ")), pgclot.adapters.tui.text.C_DEF, wrap_w)
+        }
+    }
+}
+
+priv fn section(mut out: Vec<pgclot.adapters.tui.text.Line>, title: str) {
+    let l = pgclot.adapters.tui.text.Line.new()
+    l.add_bold("── ${title}", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(l)
+}
+
+priv fn io_lines(mut out: Vec<pgclot.adapters.tui.text.Line>, io: pgclot_core.model.IoTiming, wrap_w: u64) {
+    let tag = if io.io_legacy_combined { " (legacy combined)" } else { "" }
+    if io.shared_read != 0.0 { kv_w(mut out, "I/O shared rd", "${pgclot.adapters.tui.text.fmt_ms(io.shared_read)}${tag}", pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if io.shared_write != 0.0 { kv_w(mut out, "I/O shared wr", "${pgclot.adapters.tui.text.fmt_ms(io.shared_write)}${tag}", pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if io.local_read != 0.0 { kv_w(mut out, "I/O local rd", "${pgclot.adapters.tui.text.fmt_ms(io.local_read)}${tag}", pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if io.local_write != 0.0 { kv_w(mut out, "I/O local wr", "${pgclot.adapters.tui.text.fmt_ms(io.local_write)}${tag}", pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if io.temp_read != 0.0 { kv_w(mut out, "I/O temp rd", "${pgclot.adapters.tui.text.fmt_ms(io.temp_read)}${tag}", pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if io.temp_write != 0.0 { kv_w(mut out, "I/O temp wr", "${pgclot.adapters.tui.text.fmt_ms(io.temp_write)}${tag}", pgclot.adapters.tui.text.C_DEF, wrap_w) }
+}
+
+priv fn t(v: u64) -> str {
+    pgclot.adapters.tui.text.fmt_u64(v)
+}
+
+priv fn fmt_buf_pool(hit: u64, read: u64, dirtied: u64, written: u64) -> str {
+    let s = "hit ${t(hit)} read ${t(read)}"
+    if dirtied > 0u64 || written > 0u64 {
+        s.push(" dirtied ${t(dirtied)} written ${t(written)}")
+    }
+    s
+}
+
+/// Inspector content for one node (empty fields are omitted; wraps values inside `wrap_w` when > 0).
+pub fn inspector_lines_wrapped(p: pgclot_core.model.AnalysisResult, n: pgclot_core.model.PlanNode, wrap_w: u64) -> Vec<pgclot.adapters.tui.text.Line> {
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    if p.redacted {
+        let rl = pgclot.adapters.tui.text.Line.new()
+        rl.add_pill(" REDACTED ", pgclot.adapters.tui.text.C_BLUE, pgclot.adapters.tui.text.BG_RAISED)
+        out.push(rl)
+    }
+    section(mut out, "Node")
+    kv_w(mut out, "#${n.id}", n.node_type, pgclot.adapters.tui.text.C_BONE, wrap_w)
+    if n.parent_rel.len() > 0u64 { kv_w(mut out, "Relationship", pgclot.adapters.tui.text.sanitize(n.parent_rel), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    kv_opt_w(mut out, "Relation", n.relation, wrap_w)
+    kv_opt_w(mut out, "Schema", n.schema, wrap_w)
+    kv_opt_w(mut out, "Alias", n.alias, wrap_w)
+    kv_opt_w(mut out, "Index", n.index_name, wrap_w)
+    kv_opt_w(mut out, "CTE", n.cte_name, wrap_w)
+    kv_opt_w(mut out, "Subplan", n.subplan_name, wrap_w)
+    kv_w(mut out, "Path", pgclot.adapters.tui.text.sanitize(n.logical_path), pgclot.adapters.tui.text.C_GRAY, wrap_w)
+    if p.is_analyzed {
+        section(mut out, "Timing")
+        let tfg = if n.time.time_pct >= 25.0 { pgclot.adapters.tui.text.C_RED } else if n.time.time_pct >= 10.0 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_DEF }
+        kv_w(mut out, "Exclusive", "${pgclot.adapters.tui.text.fmt_ms(n.time.exclusive_ms)} (${pgclot.adapters.tui.text.fmt_pct(n.time.time_pct)})", tfg, wrap_w)
+        kv_w(mut out, "Inclusive", "${pgclot.adapters.tui.text.fmt_ms(n.time.inclusive_ms)} (${pgclot.adapters.tui.text.fmt_pct(n.time.inclusive_time_pct)})", pgclot.adapters.tui.text.C_DEF, wrap_w)
+        if n.time.worker_cpu_ms != 0.0 { kv_w(mut out, "Worker CPU", pgclot.adapters.tui.text.fmt_ms(n.time.worker_cpu_ms), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+        let attr = match n.attribution {
+            .Some(a) => a.as_str(),
+            .None => "n/a",
+        }
+        kv_w(mut out, "Attribution", attr, pgclot.adapters.tui.text.C_GRAY, wrap_w)
+        if n.time.timing_clamped {
+            let l = pgclot.adapters.tui.text.Line.new()
+            l.add_bold("▲ [TIMING CLAMPED]", pgclot.adapters.tui.text.C_YELLOW)
+            out.push(l)
+        }
+        section(mut out, "Buffers & I/O")
+        let be = n.buffers_exclusive
+        let bi = n.buffers_inclusive
+        kv_w(mut out, "Shared", "excl ${fmt_buf_pool(be.shared_hit, be.shared_read, be.shared_dirtied, be.shared_written)} | incl ${fmt_buf_pool(bi.shared_hit, bi.shared_read, bi.shared_dirtied, bi.shared_written)}", pgclot.adapters.tui.text.C_DEF, wrap_w)
+        kv_w(mut out, "Local", "excl ${fmt_buf_pool(be.local_hit, be.local_read, be.local_dirtied, be.local_written)} | incl ${fmt_buf_pool(bi.local_hit, bi.local_read, bi.local_dirtied, bi.local_written)}", pgclot.adapters.tui.text.C_DEF, wrap_w)
+        kv_w(mut out, "Temp", "excl rd ${t(be.temp_read)} wr ${t(be.temp_written)} | incl rd ${t(bi.temp_read)} wr ${t(bi.temp_written)}", if be.temp_written > 0u64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_DEF }, wrap_w)
+        let tot_incl = std.u64.saturating_add(bi.shared_hit, bi.shared_read)
+        if tot_incl > 0u64 {
+            let ratio = bi.shared_hit.to_f64() * 100.0 / tot_incl.to_f64()
+            let hfg = if ratio < 70.0 { pgclot.adapters.tui.text.C_RED } else if ratio < 90.0 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_GREEN }
+            kv_w(mut out, "Hit ratio (incl.)", pgclot.adapters.tui.text.fmt_pct(ratio), hfg, wrap_w)
+        }
+        let spill = be.temp_spill_bytes()
+        if spill > 0u64 {
+            kv_w(mut out, "Spill", pgclot.adapters.tui.text.fmt_bytes(spill), pgclot.adapters.tui.text.C_RED, wrap_w)
+        }
+        io_lines(mut out, n.io_timing_exclusive_ms, wrap_w)
+        if n.io_wall_ms != 0.0 { kv_w(mut out, "I/O wall", pgclot.adapters.tui.text.fmt_ms(n.io_wall_ms), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+        if n.wal.records > 0u64 || n.wal.fpi > 0u64 || n.wal.bytes > 0u64 {
+            kv_w(mut out, "WAL", "rec ${t(n.wal.records)}, fpi ${t(n.wal.fpi)}, ${pgclot.adapters.tui.text.fmt_bytes(n.wal.bytes)}", pgclot.adapters.tui.text.C_DEF, wrap_w)
+        }
+    }
+    section(mut out, "Rows & Cost")
+    kv_w(mut out, "Planned", pgclot.adapters.tui.text.fmt_fixed(n.rows.planned, 0u8), pgclot.adapters.tui.text.C_DEF, wrap_w)
+    if p.is_analyzed {
+        kv_w(mut out, "Actual/loop", pgclot.adapters.tui.text.fmt_fixed(n.rows.actual_per_loop, 1u8), pgclot.adapters.tui.text.C_DEF, wrap_w)
+        kv_w(mut out, "Loops", t(n.rows.loops), if n.rows.loops == 0u64 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_DEF }, wrap_w)
+        kv_w(mut out, "Actual total", pgclot.adapters.tui.text.fmt_fixed(n.rows.actual_total, 0u8), pgclot.adapters.tui.text.C_DEF, wrap_w)
+        if n.rows.skew_factor is .Some(f) {
+            if std.f64.is_finite(f) {
+                let dir = match n.rows.skew_dir {
+                    .Some(d) => d.as_str(),
+                    .None => "",
+                }
+                kv_w(mut out, "Skew", "${pgclot.adapters.tui.text.fmt_skew(f)} ${dir}", pgclot.adapters.tui.text.skew_color(f), wrap_w)
+            }
+        }
+    }
+    kv_w(mut out, "Cost", "${pgclot.adapters.tui.text.fmt_fixed(n.cost.startup, 2u8)}..${pgclot.adapters.tui.text.fmt_fixed(n.cost.total, 2u8)}", pgclot.adapters.tui.text.C_BLUE, wrap_w)
+    section(mut out, "Expressions & Details")
+    kv_opt_w(mut out, "Filter", n.details.filter, wrap_w)
+    kv_opt_w(mut out, "Index Cond", n.details.index_cond, wrap_w)
+    kv_opt_w(mut out, "Hash Cond", n.details.hash_cond, wrap_w)
+    kv_opt_w(mut out, "Merge Cond", n.details.merge_cond, wrap_w)
+    kv_opt_w(mut out, "Join Filter", n.details.join_filter, wrap_w)
+    kv_opt_w(mut out, "Recheck Cond", n.details.recheck_cond, wrap_w)
+    kv_opt_w(mut out, "One-Time Filter", n.details.one_time_filter, wrap_w)
+    kv_opt_list_w(mut out, "Sort Key", n.details.sort_key, wrap_w)
+    kv_opt_list_w(mut out, "Group Key", n.details.group_key, wrap_w)
+    kv_opt_w(mut out, "Sort Method", n.details.sort_method, wrap_w)
+    if n.details.sort_space_type is .Some(st) {
+        let kb = match n.details.sort_space_kb {
+            .Some(k) => "${k} kB",
+            .None => "",
+        }
+        kv_w(mut out, "Sort Space", "${st} ${kb}", pgclot.adapters.tui.text.C_DEF, wrap_w)
+    }
+    if n.details.hash_batches is .Some(v) { kv_w(mut out, "Hash Batches", t(v), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if n.details.heap_fetches is .Some(v) { kv_w(mut out, "Heap Fetches", t(v), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if n.details.lossy_heap_blocks is .Some(v) { kv_w(mut out, "Lossy Heap Blks", t(v), pgclot.adapters.tui.text.C_YELLOW, wrap_w) }
+    if n.details.rows_removed_by_filter is .Some(v) { kv_w(mut out, "Rows Rm Filter", pgclot.adapters.tui.text.fmt_fixed(v, 0u8), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if n.details.rows_removed_by_join_filter is .Some(v) { kv_w(mut out, "Rows Rm JoinF", pgclot.adapters.tui.text.fmt_fixed(v, 0u8), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if n.details.rows_removed_by_index_recheck is .Some(v) { kv_w(mut out, "Rows Rm Recheck", pgclot.adapters.tui.text.fmt_fixed(v, 0u8), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    if n.details.subplans_removed is .Some(v) { kv_w(mut out, "Subplans Removed", t(v), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+    kv_opt_list_w(mut out, "Output", n.details.output, wrap_w)
+    kv_opt_w(mut out, "Cache Key", n.details.cache_key, wrap_w)
+    kv_opt_w(mut out, "Function Call", n.details.function_call, wrap_w)
+    kv_opt_w(mut out, "Join Type", n.details.join_type, wrap_w)
+    kv_opt_w(mut out, "Strategy", n.details.strategy, wrap_w)
+    kv_opt_w(mut out, "Scan Direction", n.details.scan_direction, wrap_w)
+    kv_opt_w(mut out, "Partial Mode", n.details.partial_mode, wrap_w)
+    if n.parallel.workers_planned > 0u32 || n.parallel.workers_launched > 0u32 || n.parallel.workers.len() > 0u64 {
+        section(mut out, "Parallel")
+        kv_w(mut out, "Planned/Launched", "${n.parallel.workers_planned}/${n.parallel.workers_launched}", pgclot.adapters.tui.text.C_DEF, wrap_w)
+        kv_w(mut out, "Participants", "P(${n.parallel.effective_participants})", pgclot.adapters.tui.text.C_CYAN, wrap_w)
+        if n.parallel.max_worker_ms is .Some(m) { kv_w(mut out, "Max worker", pgclot.adapters.tui.text.fmt_ms(m), pgclot.adapters.tui.text.C_DEF, wrap_w) }
+        if n.parallel.workers.len() > 0u64 {
+            let h = pgclot.adapters.tui.text.Line.new()
+            h.add_dim("W#   Loops      Rows       Total ms")
+            out.push(h)
+            for w in n.parallel.workers {
+                let loops = match w.actual_loops {
+                    .Some(x) => pgclot.adapters.tui.text.fmt_compact_u64(x),
+                    .None => "-",
+                }
+                let rws = match w.actual_rows {
+                    .Some(x) => pgclot.adapters.tui.text.fmt_compact_f64(x),
+                    .None => "n/a",
+                }
+                let tm = pgclot.adapters.tui.text.fmt_opt_f(w.actual_total_time, 2u8)
+                // pad_start never clips numeric values; explicit two-space separators prevent gluing.
+                let wnum = pgclot.adapters.tui.text.pad_start("${w.worker_number}", 2u64)
+                let lcol = pgclot.adapters.tui.text.pad_start(loops, 7u64)
+                let rcol = pgclot.adapters.tui.text.pad_start(rws, 8u64)
+                out.push(pgclot.adapters.tui.text.Line.plain("${wnum}   ${lcol}  ${rcol}  ${tm}"))
+            }
+        }
+    }
+    let first = true
+    for a in p.advices {
+        if a.node_id is .Some(nid) {
+            if nid == n.id {
+                if first {
+                    section(mut out, "Advice")
+                    first = false
+                }
+                let l = pgclot.adapters.tui.text.Line.new()
+                let (tag, fg) = match a.severity {
+                    .Critical => ("[CRIT] ", pgclot.adapters.tui.text.C_RED),
+                    .Warn => ("[WARN] ", pgclot.adapters.tui.text.C_YELLOW),
+                    .Info => ("[INFO] ", pgclot.adapters.tui.text.C_BLUE),
+                }
+                l.add_bold(tag, fg)
+                l.add("${a.code}: ${pgclot.adapters.tui.text.sanitize(a.title)}", pgclot.adapters.tui.text.C_DEF)
+                out.push(l)
+            }
+        }
+    }
+    out
+}
+
+priv fn summary_line(p: pgclot_core.model.AnalysisResult, cols: u64) -> pgclot.adapters.tui.text.Line {
+    let l = pgclot.adapters.tui.text.Line.new()
+    let c = 0u64
+    let w = 0u64
+    let i = 0u64
+    for a in p.advices {
+        match a.severity {
+            .Critical => { c += 1u64 },
+            .Warn => { w += 1u64 },
+            .Info => { i += 1u64 },
+        }
+    }
+    if p.redacted {
+        l.add_pill(" REDACTED ", pgclot.adapters.tui.text.C_BLUE, pgclot.adapters.tui.text.BG_RAISED)
+        l.add(" ", pgclot.adapters.tui.text.C_DEF)
+    }
+    let compact = cols < 115u64
+    if p.is_analyzed {
+        let ratio_pct = match p.summary.buffers.shared_hit_ratio {
+            .Some(r) => r * 100.0,
+            .None => -1.0,
+        }
+        let ratio_s = if ratio_pct >= 0.0 { pgclot.adapters.tui.text.fmt_pct(ratio_pct) } else { "n/a" }
+        let hfg = if ratio_pct < 0.0 { pgclot.adapters.tui.text.C_GRAY } else if ratio_pct < 70.0 { pgclot.adapters.tui.text.C_RED } else if ratio_pct < 90.0 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_GREEN }
+        let efg = if p.summary.execution_ms >= 5000.0 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_DEF }
+        l.add_bold("Exec ${if compact { pgclot.adapters.tui.text.fmt_compact_ms(p.summary.execution_ms) } else { pgclot.adapters.tui.text.fmt_ms(p.summary.execution_ms) }}", efg)
+        if !compact {
+            l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+            l.add("Plan ${pgclot.adapters.tui.text.fmt_ms(p.summary.planning_ms)}", pgclot.adapters.tui.text.C_GRAY)
+        }
+        l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+        l.add("Hit ${ratio_s}", hfg)
+        if !compact {
+            let tot_shared = std.u64.saturating_add(p.summary.buffers.shared_hit, p.summary.buffers.shared_read)
+            l.add(" (${pgclot.adapters.tui.text.fmt_compact_u64(p.summary.buffers.shared_hit)}/${pgclot.adapters.tui.text.fmt_compact_u64(tot_shared)})", pgclot.adapters.tui.text.C_GRAY)
+        }
+        l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+        l.add("Spill ${pgclot.adapters.tui.text.fmt_bytes(p.summary.buffers.temp_spill_bytes)}", if p.summary.buffers.temp_spill_bytes > 0u64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_GREEN })
+        if !compact && p.summary.io_wall_ms > 0.0 {
+            l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+            l.add("I/O ${pgclot.adapters.tui.text.fmt_compact_ms(p.summary.io_wall_ms)}", pgclot.adapters.tui.text.C_DEF)
+        }
+        if !compact && p.summary.jit_ms > 0.0 {
+            l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+            l.add("JIT ${pgclot.adapters.tui.text.fmt_compact_ms(p.summary.jit_ms)}", pgclot.adapters.tui.text.C_DEF)
+        }
+    } else {
+        l.add_pill(" ESTIMATE ONLY ", pgclot.adapters.tui.text.C_YELLOW, pgclot.adapters.tui.text.BG_WARN_TINT)
+        l.add(" Cost ${pgclot.adapters.tui.text.fmt_fixed(p.summary.root_total_cost, 2u8)}", pgclot.adapters.tui.text.C_BLUE)
+        if !compact {
+            l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+            l.add("Plan ${pgclot.adapters.tui.text.fmt_ms(p.summary.planning_ms)}", pgclot.adapters.tui.text.C_GRAY)
+        }
+    }
+    l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+    l.add("Nodes ${p.summary.node_count}", pgclot.adapters.tui.text.C_DEF)
+    l.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+    l.add("Advice ", pgclot.adapters.tui.text.C_GRAY)
+    l.add_bold("${c}C", if c > 0u64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_GRAY })
+    l.add("/", pgclot.adapters.tui.text.C_FAINT)
+    l.add_bold("${w}W", if w > 0u64 { pgclot.adapters.tui.text.C_YELLOW } else { pgclot.adapters.tui.text.C_GRAY })
+    l.add("/", pgclot.adapters.tui.text.C_FAINT)
+    l.add("${i}I", if i > 0u64 { pgclot.adapters.tui.text.C_BLUE } else { pgclot.adapters.tui.text.C_GRAY })
+    l
+}
+
+/// Centered single-line hint padded to `rows` lines (the hint sits on the middle row).
+pub fn centered_hint(msg: str, cols: u64, rows: u64) -> Vec<pgclot.adapters.tui.text.Line> {
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    if rows == 0u64 {
+        return out
+    }
+    let mid = rows / 2u64
+    let i = 0u64
+    while i < rows {
+        if i == mid {
+            let len = pgclot.adapters.tui.text.display_width(msg)
+            let pad = if cols > len { (cols - len) / 2u64 } else { 0u64 }
+            out.push(pgclot.adapters.tui.text.Line.plain("${pgclot.adapters.tui.text.repeat(" ", pad)}${pgclot.adapters.tui.text.clip(msg, cols)}"))
+        } else {
+            out.push(pgclot.adapters.tui.text.Line.new())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Whole body of the screen (at most `rows` lines, pure read-borrow). `editing` shows the filter cursor.
+pub fn TreeViewState.lines(s: TreeViewState, cols: u64, rows: u64, editing: bool) -> Vec<pgclot.adapters.tui.text.Line> {
+    if rows == 0u64 {
+        let empty: Vec<pgclot.adapters.tui.text.Line> = []
+        return empty
+    }
+    if !s.has_plan() {
+        return centered_hint(NO_PLAN_HINT, cols, rows)
+    }
+    let show_filter = editing || s.filter_query.len() > 0u64
+    let (show_subhead, body) = body_height(rows, show_filter)
+    let (two, lw, rw) = split_widths(cols)
+    let vis_len = s.cached_visible.len()
+    let sel = if vis_len == 0u64 { 0u64 } else if s.selected_idx >= vis_len { vis_len - 1u64 } else { s.selected_idx }
+    let scroll_off = clamp_scroll_for(vis_len, sel, s.scroll_offset, body)
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    if s.plan is .Some(p) {
+        out.push(summary_line(p, cols).fit(cols))
+        if show_filter && out.len() < rows {
+            let l = pgclot.adapters.tui.text.Line.new()
+            l.add_bold("Filter: /", pgclot.adapters.tui.text.C_BLOOD)
+            l.add(pgclot.adapters.tui.text.sanitize(s.filter_query), pgclot.adapters.tui.text.C_DEF)
+            if editing { l.add("_", pgclot.adapters.tui.text.C_BLOOD) }
+            out.push(l.fit(cols))
+        }
+        let mx = metric_max(p, s.metric)
+        let sel_nid = s.selected_node_id()
+        let use_cached = two && s.cached_insp_w == rw && s.cached_insp_node == s.selected_node_index()
+        let fallback_insp: Vec<pgclot.adapters.tui.text.Line> = if two && !use_cached && sel < vis_len {
+            inspector_lines_wrapped(p, p.nodes[s.cached_visible[sel]], rw)
+        } else {
+            []
+        }
+        let total = if use_cached { s.cached_insp.len() } else { fallback_insp.len() }
+        let eff_max = if total > body { total - body } else { 0u64 }
+        let start = if s.inspector_scroll > eff_max { eff_max } else { s.inspector_scroll }
+        if show_subhead && out.len() < rows {
+            let sh = pgclot.adapters.tui.text.Line.new()
+            let ml = if cols >= 100u64 { "metric: ${s.metric.label()}" } else { s.metric.label() }
+            let left_hd = pgclot.adapters.tui.text.Line.new()
+            left_hd.add_bold("Plan Tree", pgclot.adapters.tui.text.C_DEF)
+            left_hd.add(" [${ml}]", pgclot.adapters.tui.text.C_GRAY)
+            if vis_len > 0u64 {
+                left_hd.add(" (${sel + 1u64}/${vis_len})", pgclot.adapters.tui.text.C_FAINT)
+            }
+            sh.append(left_hd.fit(lw))
+            if two {
+                sh.add("│", pgclot.adapters.tui.text.C_FAINT)
+                let rh_lbl = match sel_nid {
+                    .Some(nid) => "Inspector #${nid}",
+                    .None => "Inspector",
+                }
+                let ind = if total == 0u64 || body == 0u64 {
+                    ""
+                } else {
+                    let lo = start + 1u64
+                    let hi = if start + body < total { start + body } else { total }
+                    let arr = if start > 0u64 && hi < total { " ↑↓" } else if start > 0u64 { " ↑" } else if hi < total { " ↓" } else { "" }
+                    "${lo}..${hi}/${total}${arr}"
+                }
+                let rhl = pgclot.adapters.tui.text.Line.new()
+                rhl.add_bold(rh_lbl, pgclot.adapters.tui.text.C_DEF)
+                let lbl_w = pgclot.adapters.tui.text.display_width(rh_lbl)
+                let ind_w = pgclot.adapters.tui.text.display_width(ind)
+                if ind_w > 0u64 && rw >= lbl_w + ind_w + 1u64 {
+                    rhl.add(pgclot.adapters.tui.text.repeat(" ", rw - lbl_w - ind_w), pgclot.adapters.tui.text.C_DEF)
+                    rhl.add(ind, pgclot.adapters.tui.text.C_GRAY)
+                }
+                sh.append(rhl.fit(rw))
+            }
+            out.push(sh.fit(cols))
+        }
+        let guides = compute_tree_guides(p, s.cached_visible, scroll_off, body)
+        let r = 0u64
+        while r < body && out.len() < rows {
+            let li = scroll_off + r
+            let left = if li < vis_len {
+                tree_row(s, p, s.cached_visible[li], mx, lw, li == sel, guides[r], cols)
+            } else if vis_len == 0u64 && r == 0u64 {
+                pgclot.adapters.tui.text.Line.plain("No nodes match filter '/${pgclot.adapters.tui.text.sanitize(s.filter_query)}'.").fit(lw)
+            } else {
+                pgclot.adapters.tui.text.Line.new().fit(lw)
+            }
+            if two {
+                left.add("│", pgclot.adapters.tui.text.C_FAINT)
+                let ri = start + r
+                let right = if use_cached {
+                    if ri < s.cached_insp.len() { s.cached_insp[ri].fit(rw) } else { pgclot.adapters.tui.text.Line.new().fit(rw) }
+                } else {
+                    if ri < fallback_insp.len() { fallback_insp[ri].fit(rw) } else { pgclot.adapters.tui.text.Line.new().fit(rw) }
+                }
+                left.append(right)
+                out.push(left)
+            } else {
+                out.push(left)
+            }
+            r += 1u64
+        }
+    }
+    while out.len() < rows {
+        out.push(pgclot.adapters.tui.text.Line.new())
+    }
+    out
+}

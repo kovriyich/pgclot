@@ -1,0 +1,1586 @@
+namespace pgclot.adapters.cli_commands
+
+// Business-command layer (`analyze`, `run`, `diff`, `open`, `history ...`, `export`).
+//
+// Depends one-way on `pgclot.adapters.tui.app.TuiLaunchOptions` via `CommandOutcome.LaunchTui*`;
+// the TUI adapter never imports back into CLI.
+// All math/heuristics/diffing/redaction are delegated to the `pgclot_core` facade (`05`).
+
+pub const MIN_BUDGET_TOKENS: i64 = 200
+pub const DEFAULT_MAX_INPUT_MB: i64 = 16
+pub const HARD_MAX_INPUT_MB: i64 = 64
+pub const BYTES_PER_MIB_U64: u64 = 1_048_576
+
+// ---------------------------------------------------------------------------------------------
+// Public contract
+// ---------------------------------------------------------------------------------------------
+
+pub enum CommandOutcome {
+    Exit { code: u8 },
+    LaunchTuiPlan { plan: pgclot_core.model.AnalysisResult, opts: pgclot.adapters.tui.app.TuiLaunchOptions },
+    LaunchTuiDiff {
+        diff: pgclot_core.model.DiffResult,
+        plan_a: pgclot_core.model.AnalysisResult,
+        plan_b: pgclot_core.model.AnalysisResult,
+        opts: pgclot.adapters.tui.app.TuiLaunchOptions,
+    },
+    LaunchTuiHistory { opts: pgclot.adapters.tui.app.TuiLaunchOptions },
+}
+
+/// Flags shared by almost every command.
+pub struct CommonOptions {
+    pub format: Option<str>,
+    pub out: Option<str>,
+    pub budget: Option<i64>,
+    pub redact: bool,
+    pub redact_all: bool,
+    pub tui: bool,
+    pub web: bool,
+    pub ascii: bool,
+    pub no_color: bool,
+    pub db: Option<str>,
+    pub fp: Option<str>,
+    pub max_input_mb: i64,
+}
+
+pub fn CommonOptions.default() -> CommonOptions {
+    CommonOptions {
+        format: .None,
+        out: .None,
+        budget: .None,
+        redact: false,
+        redact_all: false,
+        tui: false,
+        web: false,
+        ascii: false,
+        no_color: false,
+        db: .None,
+        fp: .None,
+        max_input_mb: DEFAULT_MAX_INPUT_MB,
+    }
+}
+
+pub struct SaveOptions {
+    pub save: bool,
+    pub tag: Option<str>,
+    pub force: bool,
+    pub label: Option<str>,
+    pub git_rev: Option<str>,
+    pub max_db_mb: Option<i64>,
+    pub query: Option<str>,
+}
+
+pub fn SaveOptions.default() -> SaveOptions {
+    SaveOptions { save: false, tag: .None, force: false, label: .None, git_rev: .None, max_db_mb: .None, query: .None }
+}
+
+pub struct AnalyzeOptions {
+    pub file: Option<str>,
+    pub common: CommonOptions,
+    pub save: SaveOptions,
+}
+
+pub struct RunOptions {
+    pub dsn: Option<str>,
+    pub sql: Option<str>,
+    pub file: Option<str>,
+    pub verbose: bool,
+    pub no_analyze: bool,
+    pub allow_dml: bool,
+    pub settings: bool,
+    pub wal: bool,
+    pub memory: bool,
+    pub serialize: Option<str>,
+    pub timeout_ms: i64,
+    pub lock_timeout_ms: i64,
+    pub connect_timeout_sec: i64,
+    pub common: CommonOptions,
+    pub save: SaveOptions,
+}
+
+pub struct DiffCommandOptions {
+    pub a: str,
+    pub b: str,
+    pub common: CommonOptions,
+    pub gate: pgclot.adapters.ci_gate.CiGateConfig,
+}
+
+pub struct OpenOptions {
+    pub refs: Vec<str>,
+    pub mouse: bool,
+    pub common: CommonOptions,
+}
+
+pub struct ShowOptions {
+    pub reference: str,
+    pub common: CommonOptions,
+}
+
+pub struct ExportOptions {
+    pub a: str,
+    pub b: Option<str>,
+    pub common: CommonOptions,
+}
+
+pub struct ListOptions {
+    pub fp: Option<str>,
+    pub tag: Option<str>,
+    pub limit: i64,
+    pub format: Option<str>,
+    pub db: Option<str>,
+    pub ascii: bool,
+    pub no_color: bool,
+}
+
+pub struct TagOptions {
+    pub reference: str,
+    pub name: str,
+    pub force: bool,
+    pub db: Option<str>,
+    pub fp: Option<str>,
+}
+
+pub struct PruneCommandOptions {
+    pub keep: Option<i64>,
+    pub older_than_days: Option<i64>,
+    pub max_db_mb: Option<i64>,
+    pub include_tagged: bool,
+    pub db: Option<str>,
+}
+
+pub struct CmdError {
+    pub message: str,
+    pub code: u8,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Error plumbing
+// ---------------------------------------------------------------------------------------------
+
+pub fn cmd_err(message: str) -> CmdError {
+    CmdError { message: message.clone(), code: 2u8 }
+}
+
+priv fn e_store(e: pgclot.adapters.store_bsqlite.StoreError) -> CmdError {
+    let code = pgclot.adapters.store_bsqlite.error_exit_code(e).to_u8()
+    CmdError { message: pgclot.adapters.store_bsqlite.error_text(e), code }
+}
+
+priv fn e_psql(e: pgclot.adapters.psql_runner.PsqlError) -> CmdError {
+    let code = pgclot.adapters.psql_runner.error_exit_code(e).to_u8()
+    CmdError { message: pgclot.adapters.psql_runner.error_text(e), code }
+}
+
+priv fn e_core(e: pgclot_core.model.CoreError) -> CmdError {
+    CmdError { message: pgclot_core.model.CoreError.display(e), code: 2u8 }
+}
+
+priv fn e_io(what: str, e: std.sys.IoError) -> CmdError {
+    CmdError { message: "${what}: ${e.kind.message()}", code: 2u8 }
+}
+
+priv fn e_html(e: pgclot.adapters.html_export.HtmlExportError) -> CmdError {
+    CmdError { message: pgclot.adapters.html_export.error_text(e), code: 2u8 }
+}
+
+priv fn exit_with(code: u8) -> CommandOutcome {
+    CommandOutcome.Exit { code }
+}
+
+priv fn fail_outcome(e: CmdError) -> CommandOutcome needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(e.message)
+    exit_with(e.code)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bounded I/O
+// ---------------------------------------------------------------------------------------------
+
+pub fn input_cap_bytes(max_input_mb: i64) -> u64 fails { CmdError } {
+    if max_input_mb < 1i64 || max_input_mb > HARD_MAX_INPUT_MB {
+        fail cmd_err("--max-input-mb must be in 1..=${HARD_MAX_INPUT_MB}, got ${max_input_mb}")
+    }
+    max_input_mb.to_u64() * BYTES_PER_MIB_U64
+}
+
+/// Reads a regular file, FIFO or process substitution, never more than `max_bytes`.
+pub fn read_file_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { CmdError } {
+    let fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail e_io("cannot open '${path}'", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail e_io("cannot stat '${path}'", e),
+    }
+    if st.kind is .Dir {
+        fail cmd_err("'${path}' is a directory")
+    }
+    let buf = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        // Probe one byte beyond the limit so oversize input is detected deterministically.
+        let want = max_bytes + 1u64 - buf.len()
+        if want == 0u64 {
+            done = true
+        } else {
+            let n = try {
+                std.sys.Fs.read_some_max(fd, mut buf, want)?
+            } catch {
+                e => fail e_io("cannot read '${path}'", e),
+            }
+            if n == 0u64 {
+                done = true
+            }
+            if buf.len() > max_bytes {
+                fail cmd_err("input '${path}' exceeds the --max-input-mb limit")
+            }
+        }
+    }
+    let text = try {
+        buf.to_str()?
+    } catch {
+        _ => fail cmd_err("input '${path}' is not valid UTF-8"),
+    }
+    text
+}
+
+pub fn read_stdin_bounded(max_bytes: u64) -> str needs { std.sys.Stdio } fails { CmdError } {
+    let bytes = try {
+        std.sys.Stdio.read_all_bytes(max_bytes)?
+    } catch {
+        e => {
+            if e.kind is .Invalid {
+                fail cmd_err("stdin exceeds the --max-input-mb limit")
+            }
+            fail e_io("cannot read stdin", e)
+        },
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        _ => fail cmd_err("stdin is not valid UTF-8"),
+    }
+    text
+}
+
+priv fn read_input(path: Option<str>, max_bytes: u64) -> str needs { std.sys.Fs, std.sys.Stdio } fails { CmdError } {
+    match path {
+        .Some(p) => if p == "-" { read_stdin_bounded(max_bytes)? } else { read_file_bounded(p, max_bytes)? },
+        .None => read_stdin_bounded(max_bytes)?,
+    }
+}
+
+/// `--query <sql|@file>`
+pub fn resolve_query(q: Option<str>, max_bytes: u64) -> Option<str> needs { std.sys.Fs } fails { CmdError } {
+    let .Some(raw) = q else { return .None }
+    if raw.starts_with("@") {
+        let path = raw[1u64..raw.len()]
+        if path.is_empty() {
+            fail cmd_err("--query @<file> needs a file path")
+        }
+        return .Some(read_file_bounded(path, max_bytes)?)
+    }
+    .Some(raw.clone())
+}
+
+priv fn write_stdout(text: str, newline: bool) needs { std.sys.Stdio } fails { CmdError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    if newline && !text.ends_with("\n") {
+        b.push_byte('\n')
+    }
+    let ok = try {
+        std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
+    } catch {
+        e => fail e_io("cannot write stdout", e),
+    }
+    let _ = ok
+}
+
+/// Writes the rendered report to `--out <file>` or stdout.
+priv fn emit(text: str, out: Option<str>, newline: bool) needs { std.sys.Stdio, std.sys.Fs } fails { CmdError } {
+    match out {
+        .Some(path) => {
+            let b = std.bytes.Bytes.new()
+            b.push_str(text)
+            if newline && !text.ends_with("\n") {
+                b.push_byte('\n')
+            }
+            try {
+                std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+            } catch {
+                e => fail e_io("cannot write '${path}'", e),
+            }
+        },
+        .None => write_stdout(text, newline)?,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------------------------
+
+priv fn one_of(s: str, options: Vec<str>) -> bool {
+    for o in options {
+        if o == s {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mode_of(c: CommonOptions) -> pgclot_core.redact.RedactMode {
+    if c.redact_all {
+        .All
+    } else if c.redact {
+        .LiteralsOnly
+    } else {
+        .None
+    }
+}
+
+/// Validates `--format` / `--budget` / `--tui` / `--web` / `--out` and returns the effective format.
+pub fn validate_output(c: CommonOptions, allowed: Vec<str>, default_format: str) -> str fails { CmdError } {
+    let fmt = c.format.clone() ?? default_format
+    if !one_of(fmt, allowed) {
+        fail cmd_err("unsupported --format '${fmt}'; expected one of: ${std.text.join(allowed, ", ")}")
+    }
+    if c.tui && c.web {
+        fail cmd_err("--tui cannot be combined with --web")
+    }
+    if (c.tui || c.web) && c.format.is_some() {
+        fail cmd_err("--tui/--web cannot be combined with --format")
+    }
+    if (c.tui || c.web) && c.out.is_some() {
+        fail cmd_err("--tui/--web cannot be combined with --out")
+    }
+    if c.budget is .Some(b) {
+        if b < MIN_BUDGET_TOKENS {
+            fail cmd_err("budget too small: minimum is 200 tokens (760 bytes)")
+        }
+        if fmt != "json" || c.tui || c.web {
+            fail cmd_err("--budget is only supported with --format json")
+        }
+    }
+    input_cap_bytes(c.max_input_mb)?
+    fmt
+}
+
+priv fn validate_save_flags(c: CommonOptions, s: SaveOptions) fails { CmdError } {
+    let mode = mode_of(c)
+    try {
+        pgclot_core.validate_redact_with_save(mode, s.save)?
+    } catch {
+        e => fail e_core(e),
+    }
+    if !s.save && (s.tag.is_some() || s.force || s.label.is_some() || s.git_rev.is_some() || s.max_db_mb.is_some()) {
+        fail cmd_err("--tag, --force, --label, --git-rev and --max-db-mb require --save")
+    }
+}
+
+priv fn validate_save_storage(c: CommonOptions, s: SaveOptions) needs { std.sys.Env } fails { CmdError } {
+    if !s.save {
+        return
+    }
+    if s.tag is .Some(t) {
+        try {
+            pgclot.adapters.store_bsqlite.validate_tag_name(t)?
+        } catch {
+            e => fail e_store(e),
+        }
+    }
+    try {
+        let _p = pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+        let _m = pgclot.adapters.store_bsqlite.resolve_max_db_mb(s.max_db_mb)?
+    } catch {
+        e => fail e_store(e),
+    }
+}
+
+priv fn tui_opts(c: CommonOptions, mouse: bool) -> pgclot.adapters.tui.app.TuiLaunchOptions {
+    pgclot.adapters.tui.app.TuiLaunchOptions {
+        mouse,
+        redact_mode: mode_of(c),
+        db_path: c.db.clone(),
+        fp_filter: c.fp.clone(),
+        ascii: c.ascii,
+        no_color: c.no_color,
+    }
+}
+
+priv fn fmt_opts(c: CommonOptions) -> pgclot_core.format_md.FormatOptions needs { std.sys.Env, std.sys.Stdio } {
+    let no_color = c.no_color || c.out.is_some() || std.sys.Env.var_non_empty("NO_COLOR").is_some() || !std.sys.Stdio.is_tty(1i32)
+    pgclot_core.format_md.FormatOptions { ascii: c.ascii, no_color }
+}
+
+priv fn budget_of(c: CommonOptions) -> Option<u64> {
+    match c.budget {
+        .Some(b) => .Some(b.to_u64()),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering
+// ---------------------------------------------------------------------------------------------
+
+priv fn render_plan(plan: pgclot_core.model.AnalysisResult, fmt: str, c: CommonOptions) -> str needs { std.sys.Env, std.sys.Stdio } fails { CmdError } {
+    if fmt == "json" {
+        return try {
+            pgclot_core.format_analysis_json(plan, budget_of(c))?
+        } catch {
+            e => fail e_core(e),
+        }
+    }
+    if fmt == "md" {
+        return pgclot_core.format_analysis_md(plan, fmt_opts(c))
+    }
+    if fmt == "html" {
+        return try {
+            pgclot.adapters.html_export.render_plan_html(plan)?
+        } catch {
+            e => fail e_html(e),
+        }
+    }
+    pgclot_core.format_analysis_table(plan, fmt_opts(c))
+}
+
+priv fn render_diff(diff: pgclot_core.model.DiffResult, fmt: str, c: CommonOptions) -> str needs { std.sys.Env, std.sys.Stdio } fails { CmdError } {
+    if fmt == "json" {
+        return try {
+            pgclot_core.format_diff_json(diff, budget_of(c))?
+        } catch {
+            e => fail e_core(e),
+        }
+    }
+    if fmt == "md" {
+        return pgclot_core.format_diff_md(diff, fmt_opts(c))
+    }
+    if fmt == "html" {
+        return try {
+            pgclot.adapters.html_export.render_diff_html(diff)?
+        } catch {
+            e => fail e_html(e),
+        }
+    }
+    pgclot_core.format_diff_table(diff, fmt_opts(c))
+}
+
+priv fn open_web(html: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    try {
+        let path = pgclot.adapters.html_export.open_in_browser(html)?
+        std.sys.Stdio.eprintln("opened ${path}")
+        0u8
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln(pgclot.adapters.html_export.error_text(e))
+            2u8
+        },
+    }
+}
+
+/// Final presentation of one plan: `--tui` / `--web` / formatted output.
+priv fn present_plan(plan: pgclot_core.model.AnalysisResult, fmt: str, c: CommonOptions, mouse: bool) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+    fails { CmdError }
+{
+    if c.tui {
+        return CommandOutcome.LaunchTuiPlan { plan: plan.clone(), opts: tui_opts(c, mouse) }
+    }
+    if c.web {
+        let html = try {
+            pgclot.adapters.html_export.render_plan_html(plan)?
+        } catch {
+            e => fail e_html(e),
+        }
+        return exit_with(open_web(html))
+    }
+    emit(render_plan(plan, fmt, c)?, c.out, c.budget.is_none())?
+    exit_with(0u8)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Loading `<ref>` (files, stdin, history DB — single Store handle per operation)
+// ---------------------------------------------------------------------------------------------
+
+priv fn load_from_store(
+    mut store: pgclot.adapters.store_bsqlite.Store,
+    raw: str,
+    fp: Option<str>,
+) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { CmdError } {
+    let target = try {
+        pgclot.adapters.store_bsqlite_ops.resolve_ref(mut store, raw, fp)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let run_id = match target {
+        .RunId { id } => id,
+        _ => fail cmd_err("'${raw}' is not a history reference"),
+    }
+    try {
+        pgclot.adapters.store_bsqlite_ops.load_run(mut store, run_id, .None)?
+    } catch {
+        e => fail e_store(e),
+    }
+}
+
+priv fn load_db_run(db_path: str, raw: str, fp: Option<str>) -> pgclot_core.model.AnalysisResult
+    needs { std.sys.Fs, std.sys.Clock } fails { CmdError }
+{
+    let opened = try {
+        pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let .Some(store) = opened else {
+        fail cmd_err("history database '${db_path}' does not exist")
+    }
+    let res: std.Result<pgclot_core.model.AnalysisResult, CmdError> = try {
+        std.Result.Ok(load_from_store(mut store, raw, fp)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store_bsqlite.Store.close(move store)
+    match res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn load_non_db_ref(raw: str, cap: u64) -> pgclot_core.model.AnalysisResult
+    needs { std.sys.Fs, std.sys.Stdio } fails { CmdError }
+{
+    let text = if raw == "-" { read_stdin_bounded(cap)? } else { read_file_bounded(raw, cap)? }
+    try {
+        pgclot_core.analyze_input(text, pgclot_core.AnalyzeOptions {
+            sql: .None,
+            redact: .None,
+            max_input_bytes: cap,
+            meta_overrides: pgclot_core.MetaContext.default(),
+        })?
+    } catch {
+        e => fail e_core(e),
+    }
+}
+
+/// Loads `<ref>` unredacted. Files/stdin never touch the history DB.
+pub fn load_ref(raw: str, c: CommonOptions) -> pgclot_core.model.AnalysisResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CmdError }
+{
+    let cap = input_cap_bytes(c.max_input_mb)?
+    let parsed = try {
+        pgclot.adapters.store_bsqlite_ops.classify_ref(raw)?
+    } catch {
+        e => fail e_store(e),
+    }
+    if pgclot.adapters.store_bsqlite_ops.is_db_ref(parsed) {
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        return load_db_run(db_path, raw, c.fp)?
+    }
+    load_non_db_ref(raw, cap)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saving & git rev detection (loose refs, packed-refs, worktrees/submodules)
+// ---------------------------------------------------------------------------------------------
+
+priv fn read_optional_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn stat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.lstat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn resolve_git_path(base_dir: str, rel_or_abs: str) -> str {
+    if std.path.is_abs(rel_or_abs) {
+        rel_or_abs.clone()
+    } else if base_dir.is_empty() || base_dir == "." {
+        rel_or_abs.clone()
+    } else {
+        std.path.join(base_dir, rel_or_abs)
+    }
+}
+
+priv fn lookup_packed_ref(packed_path: str, target_ref: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(content) = read_optional_file(packed_path) else { return .None }
+    let n = content.len()
+    let i = 0u64
+    while i < n {
+        let line_start = i
+        while i < n && content.byte(i) != '\n' {
+            i += 1u64
+        }
+        let line = content[line_start..i].trim()
+        if i < n {
+            i += 1u64
+        }
+        if !line.is_empty() && !line.starts_with("#") && !line.starts_with("^") {
+            let sp = 0u64
+            while sp < line.len() && line.byte(sp) != ' ' && line.byte(sp) != '\t' {
+                sp += 1u64
+            }
+            if sp > 0u64 && sp < line.len() {
+                let hash = line[0u64..sp]
+                let ref_name = line[sp..line.len()].trim()
+                if ref_name == target_ref {
+                    return .Some(hash.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn detect_git_rev_from(start_dir: str) -> str needs { std.sys.Fs } {
+    let dir = start_dir.clone()
+    let depth = 0u64
+    while depth < 16u64 {
+        let git_entry = if dir.is_empty() || dir == "." { ".git" } else { std.path.join(dir, ".git") }
+        let st = stat_optional(git_entry)
+        if st is .Some(s) {
+            let git_dir: Option<str> = if s.kind is .Dir {
+                .Some(git_entry)
+            } else if s.kind is .File {
+                match read_optional_file(git_entry) {
+                    .Some(raw) => {
+                        let line = raw.trim()
+                        if line.starts_with("gitdir:") {
+                            let target = line[7u64..line.len()].trim()
+                            if !target.is_empty() {
+                                .Some(resolve_git_path(dir, target))
+                            } else {
+                                .None
+                            }
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+            if git_dir is .Some(gd) {
+                let common_dir = match read_optional_file(std.path.join(gd, "commondir")) {
+                    .Some(cd) => {
+                        let trimmed = cd.trim()
+                        if trimmed.is_empty() { gd.clone() } else { resolve_git_path(gd, trimmed) }
+                    },
+                    .None => gd.clone(),
+                }
+                let .Some(head_raw) = read_optional_file(std.path.join(gd, "HEAD")) else { return "" }
+                let line = head_raw.trim()
+                if !line.starts_with("ref: ") {
+                    return line.clone()
+                }
+                let ref_name = line[5u64..line.len()].trim()
+                if read_optional_file(std.path.join(gd, ref_name)) is .Some(rtext) {
+                    let rev = rtext.trim()
+                    if !rev.is_empty() {
+                        return rev.clone()
+                    }
+                }
+                if common_dir != gd {
+                    if read_optional_file(std.path.join(common_dir, ref_name)) is .Some(rtext) {
+                        let rev = rtext.trim()
+                        if !rev.is_empty() {
+                            return rev.clone()
+                        }
+                    }
+                }
+                if lookup_packed_ref(std.path.join(common_dir, "packed-refs"), ref_name) is .Some(h) {
+                    return h
+                }
+                if common_dir != gd {
+                    if lookup_packed_ref(std.path.join(gd, "packed-refs"), ref_name) is .Some(h) {
+                        return h
+                    }
+                }
+                return ""
+            }
+        }
+        if std.path.is_abs(dir) {
+            match std.path.parent_view(dir) {
+                .Some(parent) => {
+                    let next_dir = parent.to_owned()
+                    if next_dir == dir {
+                        return ""
+                    }
+                    dir = next_dir
+                },
+                .None => return "",
+            }
+        } else {
+            dir = if dir == "." || dir.is_empty() { ".." } else { std.path.join(dir, "..") }
+        }
+        depth += 1u64
+    }
+    ""
+}
+
+priv fn detect_git_rev() -> str needs { std.sys.Fs } {
+    detect_git_rev_from(".")
+}
+
+priv struct Saved {
+    run_id: i64,
+    fingerprint: str,
+    fp_source: pgclot_core.model.FpSource,
+    warnings: Vec<str>,
+}
+
+priv fn save_analysis(
+    plan: pgclot_core.model.AnalysisResult,
+    raw_input: str,
+    sample_sql: str,
+    source: str,
+    c: CommonOptions,
+    s: SaveOptions,
+) -> Saved needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { CmdError } {
+    let db_path = try {
+        pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let max_db_mb = try {
+        pgclot.adapters.store_bsqlite.resolve_max_db_mb(s.max_db_mb)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let git_rev = match s.git_rev {
+        .Some(g) => g.clone(),
+        .None => detect_git_rev(),
+    }
+    let req = pgclot.adapters.store_bsqlite.SaveRequest {
+        analysis: plan.clone(),
+        raw_input: raw_input.clone(),
+        sample_sql: sample_sql.clone(),
+        source: source.clone(),
+        label: s.label.clone() ?? "",
+        git_rev,
+        tag: s.tag.clone(),
+        force_tag: s.force,
+        redact_mode: mode_of(c),
+        max_runs: pgclot.adapters.store_bsqlite.DEFAULT_MAX_RUNS,
+        max_db_mb,
+    }
+    let store = try {
+        pgclot.adapters.store_bsqlite.Store.open(db_path)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let res: std.Result<pgclot.adapters.store_bsqlite.SaveResult, pgclot.adapters.store_bsqlite.StoreError> = try {
+        std.Result.Ok(pgclot.adapters.store_bsqlite.save_run(mut store, req)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store_bsqlite.Store.close(move store)
+    match res {
+        .Ok(r) => Saved { run_id: r.run_id, fingerprint: r.query_fingerprint.clone(), fp_source: r.fp_source, warnings: r.warnings.clone() },
+        .Err(e) => fail e_store(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// analyze / run
+// ---------------------------------------------------------------------------------------------
+
+priv fn analyze_formats() -> Vec<str> {
+    ["table", "json", "md", "html"]
+}
+
+/// Shared by `analyze` and `run` (also called by `run` BEFORE psql is launched).
+priv fn validate_analyze(c: CommonOptions, s: SaveOptions) -> str needs { std.sys.Env } fails { CmdError } {
+    let fmt = validate_output(c, analyze_formats(), "table")?
+    validate_save_flags(c, s)?
+    validate_save_storage(c, s)?
+    fmt
+}
+
+priv fn finish_analysis(
+    raw: str,
+    sql: Option<str>,
+    source: str,
+    c: CommonOptions,
+    s: SaveOptions,
+    fmt: str,
+    cap: u64,
+    pg_version: Option<str>,
+) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { CmdError }
+{
+    let mc = pgclot_core.MetaContext.default()
+    mc.pg_version = pg_version.clone()
+    let result = try {
+        pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions {
+            sql: sql.clone(),
+            redact: .None,
+            max_input_bytes: cap,
+            meta_overrides: mc,
+        })?
+    } catch {
+        e => fail e_core(e),
+    }
+    if s.save {
+        let saved = save_analysis(result, raw, sql.clone() ?? "", source, c, s)?
+        for w in saved.warnings {
+            std.sys.Stdio.eprintln(w)
+        }
+        result.meta.run_id = .Some(saved.run_id)
+        if s.tag is .Some(t) {
+            result.meta.tags.push(t.clone())
+        }
+        if s.label is .Some(l) {
+            result.meta.label = l.clone()
+        }
+    }
+    let mode = mode_of(c)
+    if mode != .None {
+        result = pgclot_core.redact_analysis(move result, mode)
+    }
+    present_plan(result, fmt, c, false)?
+}
+
+pub fn exec_analyze(o: AnalyzeOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    try {
+        let fmt = validate_analyze(o.common, o.save)?
+        let cap = input_cap_bytes(o.common.max_input_mb)?
+        let sql = resolve_query(o.save.query, cap)?
+        let raw = read_input(o.file, cap)?
+        let source = if o.file.is_none() || o.file == .Some("-") { "stdin" } else { "file" }
+        finish_analysis(raw, sql, source, o.common, o.save, fmt, cap, .None)?
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+priv fn validate_run(o: RunOptions) -> str needs { std.sys.Env } fails { CmdError } {
+    if o.no_analyze && (o.wal || o.serialize.is_some()) {
+        fail cmd_err("--wal and --serialize require ANALYZE (incompatible with --no-analyze)")
+    }
+    let fmt = validate_analyze(o.common, o.save)?
+    if o.timeout_ms < 1i64 || o.timeout_ms > 3_600_000i64 {
+        fail cmd_err("--timeout must be in 1..=3600000 ms")
+    }
+    if o.lock_timeout_ms < 1i64 || o.lock_timeout_ms > 300_000i64 {
+        fail cmd_err("--lock-timeout must be in 1..=300000 ms")
+    }
+    if o.connect_timeout_sec < 1i64 || o.connect_timeout_sec > 300i64 {
+        fail cmd_err("--connect-timeout must be in 1..=300 s")
+    }
+    if o.serialize is .Some(sm) {
+        if pgclot.adapters.psql_runner.SerializeMode.parse(sm) is .None {
+            fail cmd_err("--serialize must be 'text' or 'binary'")
+        }
+    }
+    if o.sql.is_some() == o.file.is_some() {
+        fail cmd_err("exactly one of --sql or --file is required")
+    }
+    fmt
+}
+
+pub fn exec_run(o: RunOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Signals }
+{
+    try {
+        // 1. Everything is validated BEFORE the DML warning and before psql is spawned.
+        let fmt = validate_run(o)?
+        let cap = input_cap_bytes(o.common.max_input_mb)?
+        let sql = match o.sql {
+            .Some(s) => s.clone(),
+            .None => read_input(o.file, cap)?,
+        }
+        let ropts = pgclot.adapters.psql_runner.PsqlRunOptions.default(sql)
+        ropts.dsn = pgclot.adapters.psql_runner.resolve_effective_dsn(o.dsn)
+        ropts.verbose = o.verbose
+        ropts.analyze = !o.no_analyze
+        ropts.allow_dml = o.allow_dml
+        ropts.settings = o.settings
+        ropts.wal = o.wal
+        ropts.memory = o.memory
+        if o.serialize is .Some(sm) {
+            ropts.serialize = pgclot.adapters.psql_runner.SerializeMode.parse(sm)
+        }
+        ropts.timeout_ms = o.timeout_ms.to_u64()
+        ropts.lock_timeout_ms = o.lock_timeout_ms.to_u64()
+        ropts.connect_timeout_sec = o.connect_timeout_sec.to_u64()
+        ropts.max_output_bytes = cap
+        // Pure preflight (no process spawn, no signal installation).
+        let _clean = try {
+            pgclot.adapters.psql_runner.preflight(ropts)?
+        } catch {
+            e => fail e_psql(e),
+        }
+        if std.sys.which(ropts.psql_bin, .AllowScripts) is .None {
+            fail cmd_err("psql executable not found in PATH; install PostgreSQL client tools")
+        }
+        // 2. Only now: warn and run.
+        if o.allow_dml {
+            std.sys.Stdio.eprintln(pgclot.adapters.psql_runner.ALLOW_DML_WARNING)
+        }
+        let out = try {
+            pgclot.adapters.psql_runner.run_explain(ropts)?
+        } catch {
+            e => fail e_psql(e),
+        }
+        // `--sql` text drives the fingerprint; pg_version comes from psql when known.
+        finish_analysis(out.stdout, .Some(sql), "psql", o.common, o.save, fmt, cap, out.pg_version)?
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------------------------
+
+priv fn gate_flags_used(g: pgclot.adapters.ci_gate.CiGateConfig) -> bool {
+    g.fail_on_spill || g.fail_on_seq_scan || g.fail_on_critical || g.fail_on_shape_change
+        || g.max_time_regression_explicit || g.max_buffer_regression_explicit || g.max_cost_regression_explicit
+}
+
+priv fn validate_diff(o: DiffCommandOptions) -> str fails { CmdError } {
+    if o.a == "-" && o.b == "-" {
+        fail cmd_err("stdin ('-') can be used for only one of <A> and <B>")
+    }
+    if o.gate.enabled && (o.common.tui || o.common.web) {
+        fail cmd_err("--ci cannot be combined with --tui or --web")
+    }
+    if !o.gate.enabled && gate_flags_used(o.gate) {
+        fail cmd_err("CI gate flags require --ci")
+    }
+    let fmt = validate_output(o.common, analyze_formats(), "table")?
+    if pgclot.adapters.ci_gate.validate_thresholds(o.gate) is .Some(msg) {
+        fail cmd_err(msg)
+    }
+    fmt
+}
+
+/// Loads both sides unredacted, builds the diff, applies the (optional) CI gate and joint redaction.
+priv struct DiffBundle {
+    diff: pgclot_core.model.DiffResult,
+    plan_a: pgclot_core.model.AnalysisResult,
+    plan_b: pgclot_core.model.AnalysisResult,
+}
+
+priv fn load_two_db_runs(
+    db_path: str,
+    raw_a: str,
+    raw_b: str,
+    fp: Option<str>,
+) -> (pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult)
+    needs { std.sys.Fs, std.sys.Clock } fails { CmdError }
+{
+    let opened = try {
+        pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let .Some(store) = opened else {
+        fail cmd_err("history database '${db_path}' does not exist")
+    }
+    // Single Store handle + shared read snapshot across both references (no TOCTOU skew).
+    let res: std.Result<(pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult), CmdError> = try {
+        let _ = try {
+            pgclot.adapters.store_bsqlite.exec_sql(mut store.db, "BEGIN")?
+        } catch {
+            e => fail e_store(e),
+        }
+        let inner: std.Result<(pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult), CmdError> = try {
+            let pa = load_from_store(mut store, raw_a, fp)?
+            let pb = load_from_store(mut store, raw_b, fp)?
+            std.Result.Ok((pa, pb))
+        } catch {
+            e => std.Result.Err(e),
+        }
+        let _ = try {
+            pgclot.adapters.store_bsqlite.exec_sql(mut store.db, "COMMIT")?
+        } catch {
+            pgclot.adapters.store_bsqlite.StoreError.Sqlite { .. }
+            | pgclot.adapters.store_bsqlite.StoreError.BusyTimeout { .. }
+            | pgclot.adapters.store_bsqlite.StoreError.Io { .. }
+            | pgclot.adapters.store_bsqlite.StoreError.Corrupt { .. } => 0i64,
+            e => fail e_store(e),
+        }
+        inner
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store_bsqlite.Store.close(move store)
+    match res {
+        .Ok(pair) => pair,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i64) -> DiffBundle
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CmdError }
+{
+    let cap = input_cap_bytes(c.max_input_mb)?
+    let pa_ref = try {
+        pgclot.adapters.store_bsqlite_ops.classify_ref(a)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let pb_ref = try {
+        pgclot.adapters.store_bsqlite_ops.classify_ref(b)?
+    } catch {
+        e => fail e_store(e),
+    }
+    let a_is_db = pgclot.adapters.store_bsqlite_ops.is_db_ref(pa_ref)
+    let b_is_db = pgclot.adapters.store_bsqlite_ops.is_db_ref(pb_ref)
+    let (plan_a, plan_b) = if a_is_db && b_is_db {
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        load_two_db_runs(db_path, a, b, c.fp)?
+    } else if a_is_db {
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        (load_db_run(db_path, a, c.fp)?, load_non_db_ref(b, cap)?)
+    } else if b_is_db {
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        (load_non_db_ref(a, cap)?, load_db_run(db_path, b, c.fp)?)
+    } else {
+        (load_non_db_ref(a, cap)?, load_non_db_ref(b, cap)?)
+    }
+    let red = pgclot_core.diff_analyses_with_plans(plan_a.clone(), plan_b.clone(), pgclot_core.DiffRequest {
+        ref_a: a.clone(),
+        ref_b: b.clone(),
+        diff_opts: pgclot_core.model.DiffOptions { min_ms, min_buf_blocks: std.num.max(min_blocks, 0i64).to_u64() },
+        redact: .None,
+    })
+    DiffBundle { diff: red.diff, plan_a, plan_b }
+}
+
+priv fn redact_bundle(bundle: DiffBundle, mode: pgclot_core.redact.RedactMode) -> DiffBundle {
+    if mode == .None {
+        return DiffBundle { diff: bundle.diff.clone(), plan_a: bundle.plan_a.clone(), plan_b: bundle.plan_b.clone() }
+    }
+    let r = pgclot_core.redact_diff_with_plans(bundle.diff.clone(), bundle.plan_a, bundle.plan_b, mode)
+    DiffBundle { diff: r.diff, plan_a: r.plan_a, plan_b: r.plan_b }
+}
+
+pub fn exec_diff(o: DiffCommandOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    try {
+        let fmt = validate_diff(o)?
+        let bundle = build_diff(o.a, o.b, o.common, o.gate.min_ms, o.gate.min_buffer_blocks)?
+        let warnings: Vec<str> = []
+        let failures: Vec<str> = []
+        let code = 0u8
+        if o.gate.enabled {
+            let ev = pgclot.adapters.ci_gate.evaluate(bundle.diff, bundle.plan_a, bundle.plan_b, o.gate)
+            if ev.exit_code == 2u8 {
+                std.sys.Stdio.eprintln(ev.error.clone() ?? "invalid CI gate configuration")
+                return exit_with(2u8)
+            }
+            code = ev.exit_code
+            warnings = ev.warnings.clone()
+            failures = ev.failures.clone()
+        }
+        let shown = redact_bundle(bundle, mode_of(o.common))
+        if o.common.tui {
+            return CommandOutcome.LaunchTuiDiff {
+                diff: shown.diff.clone(),
+                plan_a: shown.plan_a.clone(),
+                plan_b: shown.plan_b.clone(),
+                opts: tui_opts(o.common, false),
+            }
+        }
+        if o.common.web {
+            let html = try {
+                pgclot.adapters.html_export.render_diff_html(shown.diff)?
+            } catch {
+                e => fail e_html(e),
+            }
+            return exit_with(open_web(html))
+        }
+        emit(render_diff(shown.diff, fmt, o.common)?, o.common.out, o.common.budget.is_none())?
+        for w in warnings {
+            std.sys.Stdio.eprintln("warning: ${w}")
+        }
+        for f in failures {
+            std.sys.Stdio.eprintln("ci gate failed: ${f}")
+        }
+        exit_with(code)
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// open
+// ---------------------------------------------------------------------------------------------
+
+pub fn exec_open(o: OpenOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+{
+    try {
+        let cap = input_cap_bytes(o.common.max_input_mb)?
+        let mode = mode_of(o.common)
+        let topts = tui_opts(o.common, o.mouse)
+        if o.refs.len() > 2u64 {
+            fail cmd_err("open takes at most two arguments: [A] [B]")
+        }
+        if o.refs.len() == 0u64 {
+            if !std.sys.Stdio.is_tty(0i32) {
+                // Piped stdin: read to EOF before the TUI takes over the terminal.
+                let text = read_stdin_bounded(cap)?
+                let plan = try {
+                    pgclot_core.analyze_input(text, pgclot_core.AnalyzeOptions {
+                        sql: .None,
+                        redact: mode,
+                        max_input_bytes: cap,
+                        meta_overrides: pgclot_core.MetaContext.default(),
+                    })?
+                } catch {
+                    e => fail e_core(e),
+                }
+                return CommandOutcome.LaunchTuiPlan { plan, opts: topts }
+            }
+            return CommandOutcome.LaunchTuiHistory { opts: topts }
+        }
+        if o.refs.len() == 1u64 {
+            let plan = load_ref(o.refs[0u64], o.common)?
+            let shown = if mode != .None { pgclot_core.redact_analysis(move plan, mode) } else { plan }
+            return CommandOutcome.LaunchTuiPlan { plan: shown, opts: topts }
+        }
+        let a = o.refs[0u64]
+        let b = o.refs[1u64]
+        if a == "-" && b == "-" {
+            fail cmd_err("stdin ('-') can be used for only one of <A> and <B>")
+        }
+        let dflt = pgclot_core.model.DiffOptions.default()
+        let bundle = build_diff(a, b, o.common, dflt.min_ms, dflt.min_buf_blocks.to_i64())?
+        let shown = redact_bundle(bundle, mode)
+        CommandOutcome.LaunchTuiDiff { diff: shown.diff.clone(), plan_a: shown.plan_a.clone(), plan_b: shown.plan_b.clone(), opts: topts }
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// export
+// ---------------------------------------------------------------------------------------------
+
+pub fn exec_export(o: ExportOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+{
+    try {
+        let allowed: Vec<str> = ["html", "md", "json"]
+        let c = o.common
+        if c.tui || c.web {
+            fail cmd_err("export does not support --tui/--web")
+        }
+        let fmt = validate_output(c, allowed, "html")?
+        // Export output never contains ANSI color escapes (honours --no-color and NO_COLOR).
+        c.no_color = true
+        let mode = mode_of(c)
+        let text = match o.b {
+            .None => {
+                let plan = load_ref(o.a, c)?
+                let shown = if mode != .None { pgclot_core.redact_analysis(move plan, mode) } else { plan }
+                render_plan(shown, fmt, c)?
+            },
+            .Some(b) => {
+                if o.a == "-" && b == "-" {
+                    fail cmd_err("stdin ('-') can be used for only one of <A> and <B>")
+                }
+                let dflt = pgclot_core.model.DiffOptions.default()
+                let bundle = build_diff(o.a, b, c, dflt.min_ms, dflt.min_buf_blocks.to_i64())?
+                let shown = redact_bundle(bundle, mode)
+                render_diff(shown.diff, fmt, c)?
+            },
+        }
+        emit(text, c.out, c.budget.is_none())?
+        exit_with(0u8)
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// history
+// ---------------------------------------------------------------------------------------------
+
+pub fn exec_history_save(o: AnalyzeOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio }
+{
+    try {
+        let c = o.common
+        let s = o.save
+        s.save = true
+        try {
+            pgclot_core.validate_redact_with_save(mode_of(c), true)?
+        } catch {
+            e => fail e_core(e),
+        }
+        validate_save_storage(c, s)?
+        let cap = input_cap_bytes(c.max_input_mb)?
+        let sql = resolve_query(s.query, cap)?
+        let raw = read_input(o.file, cap)?
+        let source = if o.file.is_none() || o.file == .Some("-") { "stdin" } else { "file" }
+        let plan = try {
+            pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions {
+                sql: sql.clone(),
+                redact: .None,
+                max_input_bytes: cap,
+                meta_overrides: pgclot_core.MetaContext.default(),
+            })?
+        } catch {
+            e => fail e_core(e),
+        }
+        let saved = save_analysis(plan, raw, sql.clone() ?? "", source, c, s)?
+        for w in saved.warnings {
+            std.sys.Stdio.eprintln(w)
+        }
+        write_stdout("Saved run #${saved.run_id} (fp: ${saved.fingerprint}, source: ${pgclot_core.model.FpSource.as_str(saved.fp_source)})", true)?
+        exit_with(0u8)
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+priv fn json_str(s: str) -> str {
+    let out = "\""
+    for ch in s.chars() {
+        if ch == '"' {
+            out.push("\\\"")
+        } else if ch == '\\' {
+            out.push("\\\\")
+        } else if ch == '\n' {
+            out.push("\\n")
+        } else if ch == '\r' {
+            out.push("\\r")
+        } else if ch == '\t' {
+            out.push("\\t")
+        } else if ch < 32u32 {
+            out.push("\\u00")
+            out.push(hex_nibble(ch >> 4u32))
+            out.push(hex_nibble(ch & 15u32))
+        } else {
+            out.push_char(ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_nibble(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    digits[n.to_u64()..n.to_u64() + 1u64].clone()
+}
+
+priv fn json_num(f: f64) -> str {
+    if std.f64.is_finite(f) { "${f}" } else { "0" }
+}
+
+pub fn render_runs_json(rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) -> str {
+    let out = "["
+    let first = true
+    for r in rows {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"id\":${r.id},\"query_fingerprint\":${json_str(r.query_fingerprint)},")
+        out.push("\"fp_source\":${json_str(pgclot_core.model.FpSource.as_str(r.fp_source))},\"tags\":[")
+        let tfirst = true
+        for t in r.tags {
+            if !tfirst {
+                out.push(",")
+            }
+            tfirst = false
+            out.push(json_str(t))
+        }
+        out.push("],\"label\":${json_str(r.label)},\"pg_version\":${json_str(r.pg_version)},")
+        out.push("\"git_rev\":${json_str(r.git_rev)},\"source\":${json_str(r.source)},")
+        out.push("\"input_format\":${json_str(r.input_format)},\"created_at_ns\":${r.created_at_ns},")
+        out.push("\"is_analyzed\":${r.is_analyzed},\"execution_ms\":${json_num(r.execution_ms)},")
+        out.push("\"planning_ms\":${json_num(r.planning_ms)},\"total_buffers\":${r.total_buffers},")
+        out.push("\"shared_read_blocks\":${r.shared_read_blocks},\"temp_written_blocks\":${r.temp_written_blocks},")
+        out.push("\"max_row_skew\":${json_num(r.max_row_skew)},\"node_count\":${r.node_count},")
+        out.push("\"critical_advice_count\":${r.critical_advice_count}}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn is_bidi_control(ch: u32) -> bool {
+    (ch >= 0x202Au32 && ch <= 0x202Eu32)
+        || (ch >= 0x2066u32 && ch <= 0x2069u32)
+        || ch == 0x200Eu32 || ch == 0x200Fu32 || ch == 0x061Cu32
+}
+
+// Strips ANSI escape sequences (CSI/OSC/DCS/2-byte ESC), C0/C1 controls, DEL, and BiDi overrides,
+// replacing CR/LF/TAB with spaces to prevent terminal and table-row injection.
+priv fn sanitize_cell(s: str, ascii_only: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x1Bu8 {
+            i += 1u64
+            if i < n {
+                let nx = s.byte(i)
+                if nx == '[' {
+                    // CSI: ESC [ <params 0x30-0x3F>* <interm 0x20-0x2F>* <final 0x40-0x7E>
+                    i += 1u64
+                    while i < n && s.byte(i) >= 0x20u8 && s.byte(i) <= 0x3Fu8 {
+                        i += 1u64
+                    }
+                    if i < n && s.byte(i) >= 0x40u8 && s.byte(i) <= 0x7Eu8 {
+                        i += 1u64
+                    }
+                } else if nx == ']' || nx == 'P' || nx == 'X' || nx == '^' || nx == '_' {
+                    // OSC / DCS / SOS / PM / APC: terminated by BEL (0x07) or ST (ESC \)
+                    i += 1u64
+                    let ended = false
+                    while i < n && !ended {
+                        let c = s.byte(i)
+                        if c == 0x07u8 {
+                            i += 1u64
+                            ended = true
+                        } else if c == 0x1Bu8 && i + 1u64 < n && s.byte(i + 1u64) == '\\' {
+                            i += 2u64
+                            ended = true
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                } else if nx >= 0x20u8 && nx <= 0x7Eu8 {
+                    i += 1u64
+                }
+            }
+        } else if b == '\r' || b == '\n' || b == '\t' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            i += 1u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1u64
+        } else {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            let ch: u32 = dec.c
+            let is_c1 = ch >= 0x80u32 && ch <= 0x9Fu32
+            if !is_c1 && !is_bidi_control(ch) {
+                if ascii_only {
+                    out.push_byte('?')
+                } else {
+                    out.push_str_range(s, i, step)
+                }
+            }
+            i += step
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    // Never truncate: ids and numbers must stay exact; overflow just keeps one separator space.
+    let out = s.clone()
+    let len = std.text.char_count(out)
+    if len >= width {
+        out.push(" ")
+        return out
+    }
+    while len < width {
+        out.push(" ")
+        len += 1u64
+    }
+    out
+}
+
+priv fn ansi_wrap(text: str, code: str, no_color: bool) -> str {
+    if no_color {
+        return text.clone()
+    }
+    "\x1b[${code}m${text}\x1b[0m"
+}
+
+pub fn render_runs_table(
+    rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>,
+    opts: pgclot_core.format_md.FormatOptions,
+) -> str {
+    let header = "${pad("ID", 6u64)}${pad("FINGERPRINT", 18u64)}${pad("TAGS", 20u64)}${pad("EXEC(ms)", 12u64)}${pad("BUFFERS", 12u64)}${pad("CRIT", 6u64)}LABEL"
+    let out = "${ansi_wrap(header, "1", opts.no_color)}\n"
+    for r in rows {
+        let fp = sanitize_cell(r.query_fingerprint, opts.ascii)
+        let clean_tags: Vec<str> = []
+        for t in r.tags {
+            clean_tags.push(sanitize_cell(t, opts.ascii))
+        }
+        let tags_full = std.text.join(clean_tags, ",")
+        let tags = if tags_full.len() > 19u64 { "${tags_full[0u64..16u64]}..." } else { tags_full }
+        let label = sanitize_cell(r.label, opts.ascii)
+        let crit_raw = pad("${r.critical_advice_count}", 6u64)
+        let crit_cell = if r.critical_advice_count > 0i64 {
+            ansi_wrap(crit_raw, "31", opts.no_color)
+        } else {
+            crit_raw
+        }
+        out.push("${pad("#${r.id}", 6u64)}${pad(fp, 18u64)}${pad(tags, 20u64)}${pad(if r.is_analyzed { "${r.execution_ms}" } else { "n/a" }, 12u64)}${pad("${r.total_buffers}", 12u64)}${crit_cell}${label}\n")
+    }
+    out
+}
+
+pub fn exec_history_list(o: ListOptions) -> CommandOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    try {
+        let fmt = o.format.clone() ?? "table"
+        if fmt != "table" && fmt != "json" {
+            fail cmd_err("unsupported --format '${fmt}'; expected one of: table, json")
+        }
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(o.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        let filter = pgclot.adapters.store_bsqlite_ops.ListRunsFilter.default()
+        filter.fp = o.fp.clone()
+        filter.tag = o.tag.clone()
+        filter.limit = o.limit
+        let rows = try {
+            pgclot.adapters.store_bsqlite_ops.list_runs_at_path(db_path, filter)?
+        } catch {
+            e => fail e_store(e),
+        }
+        let no_color = o.no_color || std.sys.Env.var_non_empty("NO_COLOR").is_some() || !std.sys.Stdio.is_tty(1i32)
+        let fopts = pgclot_core.format_md.FormatOptions { ascii: o.ascii, no_color }
+        let text = if fmt == "json" { render_runs_json(rows) } else { render_runs_table(rows, fopts) }
+        write_stdout(text, true)?
+        exit_with(0u8)
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+pub fn exec_history_show(o: ShowOptions) -> CommandOutcome
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    try {
+        let c = o.common
+        let fmt = validate_output(c, analyze_formats(), "table")?
+        let parsed = try {
+            pgclot.adapters.store_bsqlite_ops.classify_ref(o.reference)?
+        } catch {
+            e => fail e_store(e),
+        }
+        if !pgclot.adapters.store_bsqlite_ops.is_db_ref(parsed) {
+            fail cmd_err("history show needs #<id>, @<tag>, @<fp>:<tag>, latest or prev; got '${o.reference}'")
+        }
+        let plan = load_ref(o.reference, c)?
+        let mode = mode_of(c)
+        let shown = if mode != .None { pgclot_core.redact_analysis(move plan, mode) } else { plan }
+        present_plan(shown, fmt, c, false)?
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+pub fn exec_history_tag(o: TagOptions) -> CommandOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    try {
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(o.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        let opened = try {
+            pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+        } catch {
+            e => fail e_store(e),
+        }
+        let .Some(store) = opened else {
+            fail cmd_err("history database '${db_path}' does not exist")
+        }
+        let res: std.Result<i64, pgclot.adapters.store_bsqlite.StoreError> = try {
+            std.Result.Ok(pgclot.adapters.store_bsqlite_ops.assign_tag(mut store, o.reference, o.name, o.force, o.fp)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        pgclot.adapters.store_bsqlite.Store.close(move store)
+        match res {
+            .Ok(id) => write_stdout("Tagged run #${id} as @${o.name}", true)?,
+            .Err(e) => fail e_store(e),
+        }
+        exit_with(0u8)
+    } catch {
+        e => fail_outcome(e),
+    }
+}
+
+pub fn exec_history_prune(o: PruneCommandOptions) -> CommandOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    try {
+        let db_path = try {
+            pgclot.adapters.store_bsqlite.resolve_db_path(o.db)?
+        } catch {
+            e => fail e_store(e),
+        }
+        let opened = try {
+            pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+        } catch {
+            e => fail e_store(e),
+        }
+        let .Some(store) = opened else {
+            fail cmd_err("history database '${db_path}' does not exist")
+        }
+        let popts = pgclot.adapters.store_bsqlite_ops.PruneOptions {
+            keep: o.keep,
+            older_than_days: o.older_than_days,
+            max_db_mb: o.max_db_mb,
+            include_tagged: o.include_tagged,
+        }
+        let res: std.Result<pgclot.adapters.store_bsqlite_ops.PruneResult, pgclot.adapters.store_bsqlite.StoreError> = try {
+            std.Result.Ok(pgclot.adapters.store_bsqlite_ops.prune_history(mut store, popts)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        pgclot.adapters.store_bsqlite.Store.close(move store)
+        match res {
+            .Ok(r) => {
+                for w in r.warnings {
+                    std.sys.Stdio.eprintln(w)
+                }
+                write_stdout("Pruned ${r.deleted_runs} run(s), ${r.deleted_tags} tag(s), ${r.deleted_queries} query(ies)", true)?
+            },
+            .Err(e) => fail e_store(e),
+        }
+        exit_with(0u8)
+    } catch {
+        e => fail_outcome(e),
+    }
+}

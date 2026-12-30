@@ -1,0 +1,17 @@
+Exec: 482.50 ms  Plan: 0.38 ms  Buffers: hit=4200 read=1800 ratio=70.0%  Nodes: 3  Advices: 3
+
+Plan Tree:
+#0 Limit  excl=0.30 ms (0.1%) loops=1 rows=120/120 skew=1.0x exact
+\- #1 Sort  excl=2.10 ms (0.4%) loops=1 rows=120/120 skew=1.0x exact
+   \- #2 Seq Scan on orders  excl=480.00 ms (99.5%) loops=1 rows=120/115 skew=1.0x under bufs=6000 [CRIT] [WARN]
+
+Top Bottlenecks:
+  Node                       Target                   Exclusive  % Time     Bufs
+  #2 Seq Scan                orders                   480.00 ms   99.5%     6000
+  #1 Sort                                               2.10 ms    0.4%        0
+  #0 Limit                                              0.30 ms    0.1%        0
+
+Advice:
+  [CRIT] SEQ_SCAN_LARGE (#2) -- Large sequential scan discards most rows: The scan filters out most rows. Check for a selective or partial index on the Filter columns.
+  [WARN] LOW_BUFFER_CACHE_HIT (plan) -- Low buffer cache hit ratio: A high share of blocks is read from outside shared_buffers.
+  [WARN] LOW_BUFFER_CACHE_HIT (#2) -- Low buffer cache hit ratio on node: A large share of blocks is read from outside shared_buffers. Consider a more selective access path or more shared_buffers.

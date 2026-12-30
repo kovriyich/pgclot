@@ -1,0 +1,748 @@
+namespace pgclot.adapters.tui.views
+
+// Pure state router for the four screens (SPEC §2.2-§2.5). It never performs I/O: clipboard, browser
+// and history access are returned as declarative `ViewEffect`s that `app.blood` executes.
+
+@derive(Eq, Copy)
+pub enum Screen {
+    Tree,
+    Diff,
+    Advice,
+    History,
+}
+
+pub enum ViewEffect {
+    None,
+    Quit,
+    CopyMarkdown { markdown: str },
+    OpenWebPlan { plan: pgclot_core.model.AnalysisResult },
+    OpenWebDiff { diff: pgclot_core.model.DiffResult },
+    LoadHistoryList,
+    LoadHistoryPlan { run_id: i64 },
+    LoadHistoryDiff { id_a: i64, id_b: i64 },
+}
+
+pub struct TuiAppState {
+    pub screen: Screen,
+    pub tree: pgclot.adapters.tui.view_tree.TreeViewState,
+    pub advice: pgclot.adapters.tui.view_advice.AdviceViewState,
+    pub diff: pgclot.adapters.tui.view_diff.DiffViewState,
+    pub history: pgclot.adapters.tui.view_history.HistoryViewState,
+    pub plan_a: Option<pgclot_core.model.AnalysisResult>,
+    pub plan_b: Option<pgclot_core.model.AnalysisResult>,
+    diff_tree_side: u8, // 0 = plan B (default), 1 = plan A (inspecting removed node)
+    pub help_open: bool,
+    pub help_scroll: u64,
+    pub filter_active: bool,
+    pub diff_tree_synced: bool,
+    pub ascii: bool,
+    pub status_message: str,
+    viewport_cols: u64,
+    viewport_rows: u64,
+}
+
+pub fn TuiAppState.from_plan(move plan: pgclot_core.model.AnalysisResult) -> TuiAppState {
+    let adv = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan)
+    TuiAppState {
+        screen: Screen.Tree,
+        tree: pgclot.adapters.tui.view_tree.TreeViewState.from_plan(move plan),
+        advice: adv,
+        diff: pgclot.adapters.tui.view_diff.DiffViewState.empty(),
+        history: pgclot.adapters.tui.view_history.HistoryViewState.empty(),
+        plan_a: Option.None,
+        plan_b: Option.None,
+        diff_tree_side: 0u8,
+        help_open: false,
+        help_scroll: 0u64,
+        filter_active: false,
+        diff_tree_synced: false,
+        ascii: false,
+        status_message: "",
+        viewport_cols: 80u64,
+        viewport_rows: 24u64,
+    }
+}
+
+pub fn TuiAppState.from_diff(move diff: pgclot_core.model.DiffResult, plan_a: pgclot_core.model.AnalysisResult, move plan_b: pgclot_core.model.AnalysisResult) -> TuiAppState {
+    let adv = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan_b)
+    let kept_b = plan_b.clone()
+    TuiAppState {
+        screen: Screen.Diff,
+        tree: pgclot.adapters.tui.view_tree.TreeViewState.from_plan(move plan_b),
+        advice: adv,
+        diff: pgclot.adapters.tui.view_diff.DiffViewState.from_diff(move diff),
+        history: pgclot.adapters.tui.view_history.HistoryViewState.empty(),
+        plan_a: Option.Some(plan_a.clone()),
+        plan_b: Option.Some(kept_b),
+        diff_tree_side: 0u8,
+        help_open: false,
+        help_scroll: 0u64,
+        filter_active: false,
+        diff_tree_synced: true,
+        ascii: false,
+        status_message: "",
+        viewport_cols: 80u64,
+        viewport_rows: 24u64,
+    }
+}
+
+pub fn TuiAppState.from_history(move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) -> TuiAppState {
+    TuiAppState {
+        screen: Screen.History,
+        tree: pgclot.adapters.tui.view_tree.TreeViewState.empty(),
+        advice: pgclot.adapters.tui.view_advice.AdviceViewState.empty(),
+        diff: pgclot.adapters.tui.view_diff.DiffViewState.empty(),
+        history: pgclot.adapters.tui.view_history.HistoryViewState.from_runs(move runs),
+        plan_a: Option.None,
+        plan_b: Option.None,
+        diff_tree_side: 0u8,
+        help_open: false,
+        help_scroll: 0u64,
+        filter_active: false,
+        diff_tree_synced: false,
+        ascii: false,
+        status_message: "",
+        viewport_cols: 80u64,
+        viewport_rows: 24u64,
+    }
+}
+
+/// Entry state when initial history loading fails (allows `[r]` retry).
+pub fn TuiAppState.from_history_failed(message: str) -> TuiAppState {
+    let h = pgclot.adapters.tui.view_history.HistoryViewState.empty()
+    h.fail_load(message)
+    TuiAppState {
+        screen: Screen.History,
+        tree: pgclot.adapters.tui.view_tree.TreeViewState.empty(),
+        advice: pgclot.adapters.tui.view_advice.AdviceViewState.empty(),
+        diff: pgclot.adapters.tui.view_diff.DiffViewState.empty(),
+        history: h,
+        plan_a: Option.None,
+        plan_b: Option.None,
+        diff_tree_side: 0u8,
+        help_open: false,
+        help_scroll: 0u64,
+        filter_active: false,
+        diff_tree_synced: false,
+        ascii: false,
+        status_message: pgclot.adapters.tui.text.sanitize(message),
+        viewport_cols: 80u64,
+        viewport_rows: 24u64,
+    }
+}
+
+pub fn TuiAppState.set_ascii(mut s: TuiAppState, ascii: bool) {
+    s.ascii = ascii
+}
+
+priv fn frame_body_height(rows: u64) -> (bool, bool, u64) {
+    let top_rule = rows >= 10u64
+    let bot_rule = rows >= 12u64
+    let chrome = 1u64
+        + (if rows >= 2u64 { 1u64 } else { 0u64 })
+        + (if top_rule { 1u64 } else { 0u64 })
+        + (if bot_rule { 1u64 } else { 0u64 })
+    let body = if rows > chrome { rows - chrome } else { 0u64 }
+    (top_rule, bot_rule, body)
+}
+
+/// Updates cached viewport dimensions for all screens outside `render()`.
+pub fn TuiAppState.set_viewport(mut s: TuiAppState, cols: u64, rows: u64) {
+    s.viewport_cols = cols
+    s.viewport_rows = rows
+    let (_tr, _br, body) = frame_body_height(rows)
+    s.tree.set_viewport(cols, body, s.filter_active && s.screen == Screen.Tree)
+    s.diff.set_viewport(body)
+    s.advice.set_viewport(cols, body)
+    s.history.set_viewport(body)
+    let hl = help_lines().len()
+    let max_hs = if hl > body { hl - body } else { 0u64 }
+    if s.help_scroll > max_hs {
+        s.help_scroll = max_hs
+    }
+}
+
+/// Opens one stored run on the Tree screen.
+pub fn TuiAppState.apply_plan(mut s: TuiAppState, move plan: pgclot_core.model.AnalysisResult) {
+    s.advice = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan)
+    s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(move plan)
+    s.plan_a = Option.None
+    s.plan_b = Option.None
+    s.diff_tree_side = 0u8
+    s.screen = Screen.Tree
+    s.filter_active = false
+    s.diff_tree_synced = false
+    let cols = s.viewport_cols
+    let rows = s.viewport_rows
+    s.set_viewport(cols, rows)
+}
+
+/// Shows a freshly computed diff; retains both `plan_a` (for Removed nodes) and `plan_b`.
+pub fn TuiAppState.apply_diff(mut s: TuiAppState, move rd: pgclot_core.redact.RedactedDiff) {
+    let pgclot_core.redact.RedactedDiff { diff, plan_a, plan_b } = move rd
+    let kept_b = plan_b.clone()
+    s.advice = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan_b)
+    s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(move plan_b)
+    s.diff = pgclot.adapters.tui.view_diff.DiffViewState.from_diff(move diff)
+    s.plan_a = Option.Some(plan_a)
+    s.plan_b = Option.Some(kept_b)
+    s.diff_tree_side = 0u8
+    s.screen = Screen.Diff
+    s.filter_active = false
+    s.diff_tree_synced = true
+    let cols = s.viewport_cols
+    let rows = s.viewport_rows
+    s.set_viewport(cols, rows)
+}
+
+pub fn TuiAppState.apply_history(mut s: TuiAppState, move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) {
+    s.history.load(move runs)
+    let (_tr, _br, body) = frame_body_height(s.viewport_rows)
+    s.history.set_viewport(body)
+}
+
+pub fn TuiAppState.fail_history(mut s: TuiAppState, message: str) {
+    s.history.fail_load(message)
+}
+
+priv fn md_opts(ascii: bool) -> pgclot_core.format_md.FormatOptions {
+    pgclot_core.format_md.FormatOptions { ascii, no_color: true }
+}
+
+priv fn sync_tree_viewport(mut s: TuiAppState) {
+    let (_tr, _br, body) = frame_body_height(s.viewport_rows)
+    s.tree.set_viewport(s.viewport_cols, body, s.filter_active && s.screen == Screen.Tree)
+}
+
+priv fn restore_plan_b(mut s: TuiAppState) {
+    if s.diff_tree_side != 0u8 {
+        if s.plan_b is .Some(pb) {
+            s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(pb.clone())
+            s.diff_tree_side = 0u8
+            sync_tree_viewport(mut s)
+        }
+    }
+}
+
+priv fn switch_screen(mut s: TuiAppState, to: Screen) -> ViewEffect {
+    let prev_screen = s.screen
+    let was_filtering = s.filter_active
+    s.screen = to
+    s.filter_active = false
+    if to != Screen.Tree || prev_screen != Screen.Tree {
+        restore_plan_b(mut s)
+    }
+    if was_filtering {
+        sync_tree_viewport(mut s)
+    }
+    if to == Screen.History && !(s.history.load_status is .Loaded) {
+        return ViewEffect.LoadHistoryList
+    }
+    ViewEffect.None
+}
+
+priv fn filter_text_input(mut s: TuiAppState, code: u32) {
+    if s.screen == Screen.Tree {
+        s.tree.filter_push(code)
+    } else if s.screen == Screen.History {
+        s.history.filter_push(code)
+    }
+}
+
+priv fn filter_text_backspace(mut s: TuiAppState) {
+    if s.screen == Screen.Tree {
+        s.tree.filter_backspace()
+    } else if s.screen == Screen.History {
+        s.history.filter_backspace()
+    }
+}
+
+priv fn clear_active_filter(mut s: TuiAppState) -> bool {
+    if s.screen == Screen.Tree && s.tree.filter_query.len() > 0u64 {
+        s.tree.clear_filter()
+        return true
+    }
+    if s.screen == Screen.History && s.history.filter_query.len() > 0u64 {
+        s.history.clear_filter()
+        return true
+    }
+    false
+}
+
+/// Applies one semantic action and returns the side effect (if any) the host must perform.
+pub fn TuiAppState.handle_action(mut s: TuiAppState, action: pgclot.adapters.tui.keys.TuiAction) -> ViewEffect {
+    if action == pgclot.adapters.tui.keys.TuiAction.ForceQuit {
+        return ViewEffect.Quit
+    }
+    if action == pgclot.adapters.tui.keys.TuiAction.None {
+        return ViewEffect.None
+    }
+    s.history.hint = ""
+    if s.help_open {
+        let (_tr, _br, body) = frame_body_height(s.viewport_rows)
+        let hl = help_lines().len()
+        let max_hs = if hl > body { hl - body } else { 0u64 }
+        match action {
+            .MoveDown => {
+                if s.help_scroll < max_hs { s.help_scroll += 1u64 }
+            },
+            .MoveUp => {
+                if s.help_scroll > 0u64 { s.help_scroll -= 1u64 }
+            },
+            .JumpTop => { s.help_scroll = 0u64 },
+            .JumpBottom => { s.help_scroll = max_hs },
+            .CancelOrClear | .ToggleHelp | .Quit | .Select | .ToggleExpand => {
+                s.help_open = false
+                s.help_scroll = 0u64
+            },
+            _ => (),
+        }
+        return ViewEffect.None
+    }
+    if s.filter_active {
+        match action {
+            .FilterInput(c) => filter_text_input(mut s, c),
+            .FilterBackspace => filter_text_backspace(mut s),
+            .FilterConfirm => {
+                s.filter_active = false
+                if s.screen == Screen.Tree {
+                    sync_tree_viewport(mut s)
+                }
+            },
+            .CancelOrClear => {
+                let _ = clear_active_filter(mut s)
+                s.filter_active = false
+                if s.screen == Screen.Tree {
+                    sync_tree_viewport(mut s)
+                }
+            },
+            _ => (),
+        }
+        return ViewEffect.None
+    }
+    s.status_message = ""
+    match action {
+        .Quit => return ViewEffect.Quit,
+        .ToggleHelp => {
+            s.help_open = true
+            s.help_scroll = 0u64
+        },
+        .ScreenTree => return switch_screen(mut s, Screen.Tree),
+        .ScreenDiff => return switch_screen(mut s, Screen.Diff),
+        .ScreenAdvice => return switch_screen(mut s, Screen.Advice),
+        .ScreenHistory => return switch_screen(mut s, Screen.History),
+        .StartFilter => {
+            if s.screen == Screen.Tree || s.screen == Screen.History {
+                s.filter_active = true
+                if s.screen == Screen.Tree {
+                    sync_tree_viewport(mut s)
+                }
+            } else {
+                s.status_message = "Filter is available on Tree (1) and History (4)."
+            }
+        },
+        .CancelOrClear => {
+            if clear_active_filter(mut s) && s.screen == Screen.Tree {
+                sync_tree_viewport(mut s)
+            }
+        },
+        .MoveDown => match s.screen {
+            .Tree => s.tree.move_down(),
+            .Diff => s.diff.move_down(),
+            .Advice => s.advice.move_down(),
+            .History => s.history.move_down(),
+        },
+        .MoveUp => match s.screen {
+            .Tree => s.tree.move_up(),
+            .Diff => s.diff.move_up(),
+            .Advice => s.advice.move_up(),
+            .History => s.history.move_up(),
+        },
+        .JumpTop => match s.screen {
+            .Tree => s.tree.jump_top(),
+            .Diff => s.diff.jump_top(),
+            .Advice => s.advice.jump_top(),
+            .History => s.history.jump_top(),
+        },
+        .JumpBottom => match s.screen {
+            .Tree => s.tree.jump_bottom(),
+            .Diff => s.diff.jump_bottom(),
+            .Advice => s.advice.jump_bottom(),
+            .History => s.history.jump_bottom(),
+        },
+        .Collapse => {
+            if s.screen == Screen.Tree { s.tree.collapse_selected() }
+        },
+        .Expand => {
+            if s.screen == Screen.Tree { s.tree.expand_selected() }
+        },
+        .ToggleExpand => {
+            if s.screen == Screen.Tree { s.tree.toggle_expand_selected() }
+        },
+        .InspectorScrollDown => {
+            if s.screen == Screen.Tree { s.tree.inspector_scroll_down() }
+        },
+        .InspectorScrollUp => {
+            if s.screen == Screen.Tree { s.tree.inspector_scroll_up() }
+        },
+        .CycleMetric => {
+            if s.screen == Screen.Tree {
+                s.tree.cycle_metric()
+            } else if s.screen == Screen.Advice {
+                s.advice.cycle_sort()
+                s.status_message = s.advice.hint.clone()
+            }
+        },
+        .DiffToggleFilter => {
+            if s.screen == Screen.Diff { s.diff.toggle_filter() }
+        },
+        .HistoryMarkA => {
+            if s.screen == Screen.History { s.history.mark_a() }
+        },
+        .HistoryMarkB => {
+            if s.screen == Screen.History { s.history.mark_b() }
+        },
+        .HistoryOpenDiff => {
+            if s.screen == Screen.History {
+                if s.history.marked_pair() is .Some(pair) {
+                    return ViewEffect.LoadHistoryDiff { id_a: pair.0, id_b: pair.1 }
+                }
+                s.status_message = pgclot.adapters.tui.view_history.MARK_HINT
+            }
+        },
+        .ReloadHistory => {
+            if s.screen == Screen.History {
+                return ViewEffect.LoadHistoryList
+            }
+        },
+        .Select => {
+            if s.screen == Screen.Advice {
+                if s.advice.selected_jump_node_id() is .Some(nid) {
+                    restore_plan_b(mut s)
+                    if s.tree.focus_node(nid) {
+                        s.screen = Screen.Tree
+                        sync_tree_viewport(mut s)
+                    } else {
+                        s.status_message = "Node #${nid} is not in the plan tree."
+                    }
+                } else if s.advice.selected_is_plan_level() {
+                    s.status_message = "Plan-level advice (no specific node)."
+                }
+            } else if s.screen == Screen.History {
+                if s.history.selected_run_id() is .Some(id) {
+                    return ViewEffect.LoadHistoryPlan { run_id: id }
+                }
+            } else if s.screen == Screen.Diff {
+                if s.diff.selected_node_diff() is .Some(nd) {
+                    if !s.diff_tree_synced {
+                        s.status_message = "Tree shows another run; re-open diff from History to inspect B."
+                    } else if nd.node_b_id is .Some(nid) {
+                        restore_plan_b(mut s)
+                        if s.tree.focus_node(nid) {
+                            s.screen = Screen.Tree
+                            sync_tree_viewport(mut s)
+                        } else {
+                            s.status_message = "Node #${nid} is not in the plan tree."
+                        }
+                    } else if nd.node_a_id is .Some(nid) {
+                        if s.plan_a is .Some(pa) {
+                            if s.diff_tree_side != 1u8 {
+                                s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(pa.clone())
+                                s.diff_tree_side = 1u8
+                                sync_tree_viewport(mut s)
+                            }
+                            if s.tree.focus_node(nid) {
+                                s.screen = Screen.Tree
+                                sync_tree_viewport(mut s)
+                                s.status_message = "Removed in B — inspecting Plan A node #${nid}."
+                            } else {
+                                s.status_message = "Removed in B (only existed in A)."
+                            }
+                        } else {
+                            s.status_message = "Removed in B (only existed in A)."
+                        }
+                    } else {
+                        s.status_message = "Removed in B (only existed in A)."
+                    }
+                }
+            } else if s.screen == Screen.Tree {
+                s.tree.toggle_expand_selected()
+            }
+        },
+        .CopyMarkdown => {
+            if s.screen == Screen.Diff {
+                if s.diff.diff is .Some(d) {
+                    return ViewEffect.CopyMarkdown { markdown: pgclot_core.format_diff_md(d, md_opts(s.ascii)) }
+                }
+                s.status_message = "Nothing to copy: no diff loaded."
+            } else if s.screen == Screen.Advice {
+                restore_plan_b(mut s)
+                if s.tree.plan is .Some(p) {
+                    return ViewEffect.CopyMarkdown { markdown: pgclot_core.format_analysis_md(p, md_opts(s.ascii)) }
+                }
+                s.status_message = "Nothing to copy: no plan loaded."
+            } else if s.screen == Screen.Tree {
+                if s.tree.plan is .Some(p) {
+                    return ViewEffect.CopyMarkdown { markdown: pgclot_core.format_analysis_md(p, md_opts(s.ascii)) }
+                }
+                s.status_message = "Nothing to copy: no plan loaded."
+            } else {
+                s.status_message = "Copy is available on Tree, Diff and Advice screens."
+            }
+        },
+        .OpenWeb => {
+            if s.screen == Screen.Diff {
+                if s.diff.diff is .Some(d) {
+                    return ViewEffect.OpenWebDiff { diff: d.clone() }
+                }
+                s.status_message = "Nothing to open: no diff loaded."
+            } else if s.screen == Screen.Advice {
+                restore_plan_b(mut s)
+                if s.tree.plan is .Some(p) {
+                    return ViewEffect.OpenWebPlan { plan: p.clone() }
+                }
+                s.status_message = "Nothing to open: no plan loaded."
+            } else if s.screen == Screen.Tree {
+                if s.tree.plan is .Some(p) {
+                    return ViewEffect.OpenWebPlan { plan: p.clone() }
+                }
+                s.status_message = "Nothing to open: no plan loaded."
+            } else {
+                s.status_message = "Open in browser is available on Tree, Diff and Advice screens."
+            }
+        },
+        _ => (),
+    }
+    ViewEffect.None
+}
+
+/// Feeds pasted text into the active `/` filter (printable scalars only).
+pub fn TuiAppState.filter_paste(mut s: TuiAppState, text: str) {
+    let clean = std.text.Builder.new()
+    for ch in text.chars() {
+        let c: u32 = ch
+        if pgclot.adapters.tui.keys.is_printable(c) {
+            let _ = clean.push_scalar(c)
+        }
+    }
+    let add = clean.finish()
+    if add.len() == 0u64 { return }
+    // one filter recompute per paste, not per character
+    if s.screen == Screen.Tree {
+        let q = s.tree.filter_query.clone()
+        q.push(add)
+        s.tree.set_filter(q)
+        sync_tree_viewport(mut s)
+    } else if s.screen == Screen.History {
+        let q = s.history.filter_query.clone()
+        q.push(add)
+        s.history.set_filter(q)
+    }
+}
+
+/// Decodes `ev` for the current mode and applies it.
+pub fn TuiAppState.handle_key(mut s: TuiAppState, ev: terminal.Event) -> ViewEffect {
+    let a = pgclot.adapters.tui.keys.map_key_event(ev, s.filter_active && !s.help_open)
+    s.handle_action(a)
+}
+
+// ---------------------------------------------------------------------------------------------
+// frame (pure read-borrow)
+// ---------------------------------------------------------------------------------------------
+
+priv fn tab(mut l: pgclot.adapters.tui.text.Line, label: str, active: bool) {
+    if active {
+        l.add_styled(label, pgclot.adapters.tui.text.TextStyle {
+            fg: pgclot.adapters.tui.text.C_BLOOD,
+            bg: pgclot.adapters.tui.text.BG_TAB_ACTIVE,
+            bold: true,
+            dim: false,
+            underline: true,
+        })
+    } else {
+        l.add(label, pgclot.adapters.tui.text.C_GRAY)
+    }
+    l.add("  ", pgclot.adapters.tui.text.C_DEF)
+}
+
+pub fn help_lines() -> Vec<pgclot.adapters.tui.text.Line> {
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    let t = pgclot.adapters.tui.text.Line.new()
+    t.add_bold("pgclot", pgclot.adapters.tui.text.C_DEF)
+    t.add_bold(".", pgclot.adapters.tui.text.C_BLOOD)
+    t.add(" keyboard help", pgclot.adapters.tui.text.C_DEF)
+    out.push(t)
+    let nav = pgclot.adapters.tui.text.Line.new()
+    nav.add("── Navigation", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(nav)
+    let rows1: Vec<str> = [
+        "  j / Down, k / Up      move cursor            g/Home, G/End  top / bottom",
+        "  h / Left, l / Right   collapse / expand      Space          toggle node",
+        "  J / PgDn, K / PgUp    scroll inspector       Enter          select / open / jump",
+        "  1 2 3 4               Tree / Diff / Advice / History  (Wheel scrolls)",
+    ]
+    for r in rows1 { out.push(pgclot.adapters.tui.text.Line.plain(r)) }
+    let act = pgclot.adapters.tui.text.Line.new()
+    act.add("── Views & Actions", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(act)
+    let rows2: Vec<str> = [
+        "  m                     cycle bar metric (Tree) or sort (Advice)",
+        "  /                     filter (Tree, History); Enter keeps, Esc clears",
+        "  f                     Diff: all nodes / changed & regressions only",
+        "  a / b / d / r         History: mark A, mark B, diff A vs B, reload",
+        "  c                     copy report as Markdown (OSC 52 + local tool)",
+        "  w                     open the HTML viewer in a browser",
+        "  ?                     this help (j/k scrolls; Esc, ?, q, Enter closes)",
+        "  q                     quit        Ctrl-C   quit immediately",
+    ]
+    for r in rows2 { out.push(pgclot.adapters.tui.text.Line.plain(r)) }
+    let ru = pgclot.adapters.tui.text.Line.new()
+    ru.add("── Russian Layout", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(ru)
+    out.push(pgclot.adapters.tui.text.Line.plain("  й=q о=j л=k О=J Л=K р=h д=l ь=m с=c ц=w в=d ф=a и=b а=f к=r п=g П=G .=/"))
+    out.push(pgclot.adapters.tui.text.Line.plain("  (the layout mapping is off while typing a filter)."))
+    out
+}
+
+priv fn add_hint_pair(mut l: pgclot.adapters.tui.text.Line, key: str, desc: str) {
+    l.add_bold(key, pgclot.adapters.tui.text.C_BLOOD)
+    l.add(" ", pgclot.adapters.tui.text.C_DEF)
+    l.add(desc, pgclot.adapters.tui.text.C_GRAY)
+    l.add("  ", pgclot.adapters.tui.text.C_DEF)
+}
+
+priv fn build_status_hint(s: TuiAppState, cols: u64) -> pgclot.adapters.tui.text.Line {
+    let st = pgclot.adapters.tui.text.Line.new()
+    if s.filter_active {
+        st.add_bold("FILTER", pgclot.adapters.tui.text.C_BLOOD)
+        st.add(" Enter keeps, Esc clears, Ctrl-C quits", pgclot.adapters.tui.text.C_GRAY)
+        return st
+    }
+    match s.screen {
+        .Tree => {
+            add_hint_pair(mut st, "j/k", "move")
+            add_hint_pair(mut st, "h/l", "fold")
+            add_hint_pair(mut st, "J/K", if cols >= 100u64 { "inspector" } else { "insp" })
+            add_hint_pair(mut st, "m", "metric")
+            add_hint_pair(mut st, "/", "filter")
+            add_hint_pair(mut st, "c", "copy")
+            add_hint_pair(mut st, "w", "web")
+            add_hint_pair(mut st, "?", "help")
+        },
+        .Diff => {
+            add_hint_pair(mut st, "j/k", "move")
+            add_hint_pair(mut st, "f", "filter")
+            add_hint_pair(mut st, "Enter", "inspect")
+            add_hint_pair(mut st, "c", "copy")
+            add_hint_pair(mut st, "w", "web")
+            add_hint_pair(mut st, "?", "help")
+        },
+        .Advice => {
+            add_hint_pair(mut st, "j/k", "move")
+            add_hint_pair(mut st, "Enter", "jump")
+            if s.advice.is_analyzed {
+                add_hint_pair(mut st, "m", "sort")
+            }
+            add_hint_pair(mut st, "c", "copy")
+            add_hint_pair(mut st, "w", "web")
+            add_hint_pair(mut st, "?", "help")
+        },
+        .History => {
+            add_hint_pair(mut st, "j/k", "move")
+            add_hint_pair(mut st, "a/b", "mark")
+            add_hint_pair(mut st, "d", "diff")
+            add_hint_pair(mut st, "Enter", "open")
+            add_hint_pair(mut st, "/", "filter")
+            add_hint_pair(mut st, "r", "reload")
+            add_hint_pair(mut st, "?", "help")
+        },
+    }
+    st
+}
+
+/// The whole frame as text lines: tab bar, optional hairlines, body, status bar (pure read-borrow).
+pub fn TuiAppState.frame_lines(s: TuiAppState, cols: u64, rows: u64) -> Vec<pgclot.adapters.tui.text.Line> {
+    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    if rows == 0u64 {
+        return out
+    }
+    let head = pgclot.adapters.tui.text.Line.new()
+    if cols >= 82u64 {
+        head.add_bold("◆", pgclot.adapters.tui.text.C_BLOOD)
+        head.add_bold(" pgclot", pgclot.adapters.tui.text.C_DEF)
+        head.add_bold(".", pgclot.adapters.tui.text.C_BLOOD)
+        head.add("  ", pgclot.adapters.tui.text.C_DEF)
+    }
+    tab(mut head, "[1] Tree", s.screen == Screen.Tree)
+    tab(mut head, "[2] Diff", s.screen == Screen.Diff)
+    tab(mut head, "[3] Advice", s.screen == Screen.Advice)
+    tab(mut head, "[4] History", s.screen == Screen.History)
+    let right = "[?] Help  [q] Quit"
+    let used = head.width()
+    let rlen = pgclot.adapters.tui.text.display_width(right)
+    if cols > used + rlen {
+        head.add(pgclot.adapters.tui.text.repeat(" ", cols - used - rlen), pgclot.adapters.tui.text.C_DEF)
+        head.add("[?] ", pgclot.adapters.tui.text.C_BLOOD)
+        head.add("Help  ", pgclot.adapters.tui.text.C_GRAY)
+        head.add("[q] ", pgclot.adapters.tui.text.C_BLOOD)
+        head.add("Quit", pgclot.adapters.tui.text.C_GRAY)
+    }
+    out.push(head.fit(cols))
+    let (top_rule, bot_rule, body) = frame_body_height(rows)
+    if top_rule {
+        out.push(pgclot.adapters.tui.text.hairline(cols))
+    }
+    let lines: Vec<pgclot.adapters.tui.text.Line> = if s.help_open {
+        let h = help_lines()
+        let max_hs = if h.len() > body { h.len() - body } else { 0u64 }
+        let start = if s.help_scroll > max_hs { max_hs } else { s.help_scroll }
+        let fixed: Vec<pgclot.adapters.tui.text.Line> = []
+        let i = 0u64
+        while i < body {
+            let hi = start + i
+            fixed.push(if hi < h.len() { h[hi].clone_line() } else { pgclot.adapters.tui.text.Line.new() })
+            i += 1u64
+        }
+        fixed
+    } else {
+        match s.screen {
+            .Tree => s.tree.lines(cols, body, s.filter_active),
+            .Diff => s.diff.lines(cols, body),
+            .Advice => s.advice.lines(cols, body),
+            .History => s.history.lines(cols, body, s.filter_active),
+        }
+    }
+    let i = 0u64
+    while i < body {
+        if i < lines.len() { out.push(lines[i].fit(cols)) } else { out.push(pgclot.adapters.tui.text.Line.new().fit(cols)) }
+        i += 1u64
+    }
+    if bot_rule {
+        out.push(pgclot.adapters.tui.text.hairline(cols))
+    }
+    if rows >= 2u64 {
+        let st = if s.status_message.len() > 0u64 {
+            let l = pgclot.adapters.tui.text.Line.new()
+            l.add_bold("● ", pgclot.adapters.tui.text.C_YELLOW)
+            l.add_bold(pgclot.adapters.tui.text.sanitize(s.status_message), pgclot.adapters.tui.text.C_YELLOW)
+            l
+        } else {
+            build_status_hint(s, cols)
+        }
+        out.push(st.fit(cols))
+    }
+    if s.ascii {
+        let folded: Vec<pgclot.adapters.tui.text.Line> = []
+        for l in out {
+            folded.push(l.to_ascii())
+        }
+        return folded
+    }
+    out
+}
+
+/// Declarative paint of the current frame (pure read-borrow: never mutates state).
+pub fn TuiAppState.render(s: TuiAppState, mut v: tui.View<pgclot.adapters.tui.text.UiMsg>, cols: u16, rows: u16) {
+    let lines = s.frame_lines(cols.to_u64(), rows.to_u64())
+    pgclot.adapters.tui.text.render_lines(mut v, lines)
+}

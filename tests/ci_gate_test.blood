@@ -1,0 +1,516 @@
+namespace pgclot_ci_gate_test
+
+priv fn analyze(s: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let raw = pgclot_core.parse_json.parse_explain_json(s, pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 })?
+    pgclot_core.metrics.compute_metrics(raw)
+}
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn fixture(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    analyze(read_fixture(name)?)?
+}
+
+// Single seq scan, analyzed, optional buffers.
+priv fn sp(exec: f64, hit: u64, with_buf: bool) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":"
+    s.push("${exec}")
+    if with_buf {
+        s.push(",\"Shared Hit Blocks\":")
+        s.push_u64(hit)
+    }
+    s.push("},\"Execution Time\":")
+    s.push("${exec}")
+    s.push("}]")
+    analyze(s)?
+}
+
+priv fn cost_plan(cost: f64) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let s: str = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":"
+    s.push("${cost}")
+    s.push("}}]")
+    analyze(s)?
+}
+
+priv fn dp(a: pgclot_core.model.AnalysisResult, b: pgclot_core.model.AnalysisResult) -> pgclot_core.model.DiffResult {
+    pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
+}
+
+priv fn md(a: f64, b: f64, pct: Option<f64>) -> pgclot_core.model.MetricDelta {
+    pgclot_core.model.MetricDelta { a, b, delta: b - a, delta_pct: pct }
+}
+
+priv fn cfg() -> pgclot.adapters.ci_gate.CiGateConfig {
+    let c = pgclot.adapters.ci_gate.CiGateConfig.default()
+    c.enabled = true
+    c
+}
+
+priv fn run(d: pgclot_core.model.DiffResult, a: pgclot_core.model.AnalysisResult, b: pgclot_core.model.AnalysisResult, c: pgclot.adapters.ci_gate.CiGateConfig) -> u8 {
+    pgclot.adapters.ci_gate.evaluate(d, a, b, c).exit_code
+}
+
+// Analyzed base diff with buffers; metrics are overridden per test.
+priv fn base() -> (pgclot_core.model.DiffResult, pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult) fails { pgclot_core.model.CoreError } {
+    let a = sp(100.0, 1000u64, true)?
+    let b = sp(100.0, 1000u64, true)?
+    (dp(a, b), a, b)
+}
+
+priv fn adv(code: str, sev: pgclot_core.model.Severity) -> pgclot_core.model.AdviceRef {
+    pgclot_core.model.AdviceRef { code: code.clone(), severity: sev, node_id: .None }
+}
+
+// ---------------- disabled gate (Medium #14) ----------------
+
+test "disabled gate returns exit 0 with no warnings or failures" {
+    let (d, a, b) = base()?
+    d.diff_summary.execution_ms = md(10.0, 500.0, .Some(4900.0))
+    let disabled = pgclot.adapters.ci_gate.CiGateConfig.default()
+    disabled.fail_on_spill = true
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, disabled)
+    assert ev.exit_code == 0u8
+    assert ev.warnings.is_empty()
+    assert ev.failures.is_empty()
+    assert ev.error.is_none()
+}
+
+// ---------------- --max-time-regression ----------------
+
+test "time: exactly at threshold passes" {
+    let (d, a, b) = base()?
+    d.diff_summary.execution_ms = md(100.0, 115.0, .Some(15.0))
+    assert run(d, a, b, cfg()) == 0u8
+}
+
+test "time: noise floor suppresses" {
+    let (d, a, b) = base()?
+    d.diff_summary.execution_ms = md(3.0, 3.5, .Some(15.1))
+    assert run(d, a, b, cfg()) == 0u8
+}
+
+test "time: above threshold and floor fails" {
+    let (d, a, b) = base()?
+    d.diff_summary.execution_ms = md(10.0, 11.5, .Some(15.1))
+    assert run(d, a, b, cfg()) == 1u8
+}
+
+test "time: zero baseline to 2ms fails" {
+    let (d, a, b) = base()?
+    d.diff_summary.execution_ms = md(0.0, 2.0, .None)
+    assert run(d, a, b, cfg()) == 1u8
+}
+
+test "time: 0 -> 0 with min_ms 0 passes" {
+    let (d, a, b) = base()?
+    d.diff_summary.execution_ms = md(0.0, 0.0, .Some(0.0))
+    let c = cfg()
+    c.min_ms = 0.0
+    assert run(d, a, b, c) == 0u8
+}
+
+// ---------------- --max-buffer-regression ----------------
+
+test "buffers: below min blocks passes" {
+    let (d, a, b) = base()?
+    d.diff_summary.total_buffers = md(200.0, 300.0, .Some(50.0))
+    assert run(d, a, b, cfg()) == 0u8
+}
+
+test "buffers: 200 blocks at +26% fails" {
+    let (d, a, b) = base()?
+    d.diff_summary.total_buffers = md(770.0, 970.0, .Some(26.0))
+    assert run(d, a, b, cfg()) == 1u8
+}
+
+test "buffers: zero baseline to 128 fails" {
+    let (d, a, b) = base()?
+    d.diff_summary.total_buffers = md(0.0, 128.0, .None)
+    assert run(d, a, b, cfg()) == 1u8
+}
+
+test "buffers: 0 -> 0 with min blocks 0 passes" {
+    let (d, a, b) = base()?
+    d.diff_summary.total_buffers = md(0.0, 0.0, .Some(0.0))
+    let c = cfg()
+    c.min_buffer_blocks = 0i64
+    assert run(d, a, b, c) == 0u8
+}
+
+test "buffers: explicit flag without BUFFERS is exit 2" {
+    let a = sp(100.0, 0u64, false)?
+    let b = sp(100.0, 0u64, false)?
+    let d = dp(a, b)
+    let c = cfg()
+    c.max_buffer_regression_explicit = true
+    assert run(d, a, b, c) == 2u8
+}
+
+test "buffers: implicit default skipped without BUFFERS" {
+    let a = sp(100.0, 0u64, false)?
+    let b = sp(100.0, 0u64, false)?
+    let d = dp(a, b)
+    assert run(d, a, b, cfg()) == 0u8
+}
+
+// ---------------- NaN / Inf ----------------
+
+test "non-finite thresholds are exit 2" {
+    let (d, a, b) = base()?
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let c1 = cfg()
+    c1.max_time_regression = nan
+    assert run(d, a, b, c1) == 2u8
+    let c2 = cfg()
+    c2.max_time_regression = inf
+    assert run(d, a, b, c2) == 2u8
+    let c3 = cfg()
+    c3.max_buffer_regression = nan
+    assert run(d, a, b, c3) == 2u8
+    let c4 = cfg()
+    c4.max_cost_regression = inf
+    assert run(d, a, b, c4) == 2u8
+    let c5 = cfg()
+    c5.min_ms = nan
+    assert run(d, a, b, c5) == 2u8
+    let c6 = cfg()
+    c6.min_buffer_blocks = -1i64
+    assert run(d, a, b, c6) == 2u8
+}
+
+// ---------------- --max-cost-regression (analyzed) ----------------
+
+test "cost: inactive in analyzed unless explicit" {
+    let (d, a, b) = base()?
+    d.diff_summary.root_total_cost = md(100.0, 150.0, .Some(50.0))
+    assert run(d, a, b, cfg()) == 0u8
+    let c = cfg()
+    c.max_cost_regression_explicit = true
+    assert run(d, a, b, c) == 1u8
+}
+
+// ---------------- advice flags ----------------
+
+test "fail-on-spill: only newly added" {
+    let (d, a, b) = base()?
+    let c = cfg()
+    c.fail_on_spill = true
+    assert run(d, a, b, c) == 0u8
+    d.advice_added.push(adv("TEMP_DISK_SPILL", .Warn))
+    assert run(d, a, b, c) == 1u8
+}
+
+test "fail-on-seq-scan: only SEQ_SCAN_LARGE" {
+    let (d, a, b) = base()?
+    let c = cfg()
+    c.fail_on_seq_scan = true
+    d.advice_added.push(adv("OTHER", .Warn))
+    assert run(d, a, b, c) == 0u8
+    d.advice_added.push(adv("SEQ_SCAN_LARGE", .Warn))
+    assert run(d, a, b, c) == 1u8
+}
+
+test "fail-on-critical: critical fails, warn passes" {
+    let (d, a, b) = base()?
+    let c = cfg()
+    c.fail_on_critical = true
+    d.advice_added.push(adv("X", .Warn))
+    assert run(d, a, b, c) == 0u8
+    d.advice_added.push(adv("Y", .Critical))
+    assert run(d, a, b, c) == 1u8
+}
+
+test "fail-on-critical: warn to critical escalation fixture" {
+    provide { std.sys.Host } {
+        let a = fixture("11_diff_pairs/05_warn_to_critical_a.json")?
+        let b = fixture("11_diff_pairs/05_warn_to_critical_b.json")?
+        let d = dp(a, b)
+        assert d.advice_added.any { x => x.severity == .Critical }
+        let c = cfg()
+        c.fail_on_critical = true
+        // Isolate the rule: the pair also regresses buffers, which must not mask this check.
+        c.max_buffer_regression = 100000.0
+        c.max_time_regression = 100000.0
+        let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, c)
+        assert ev.exit_code == 1u8
+        assert ev.failures.any { f => f.starts_with("fail-on-critical") }
+        let c2 = cfg()
+        c2.max_buffer_regression = 100000.0
+        c2.max_time_regression = 100000.0
+        assert run(dp(a, b), a, b, c2) == 0u8
+    }
+}
+
+test "fail-on-shape-change: counts only, no raw identifiers" {
+    let (d, a, b) = base()?
+    let c = cfg()
+    c.fail_on_shape_change = true
+    assert run(d, a, b, c) == 0u8
+    d.shape_changes.push("Seq Scan on secret_table -> Index Scan using secret_idx")
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, c)
+    assert ev.exit_code == 1u8
+    for f in ev.failures {
+        assert !f.contains("secret")
+    }
+}
+
+// ---------------- Estimate mode ----------------
+
+test "estimate: cost gate warns and thresholds at 15%" {
+    let a = cost_plan(100.0)?
+    let b = cost_plan(120.0)?
+    let d = dp(a, b)
+    assert d.diff_mode is .Estimate
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, cfg())
+    assert ev.exit_code == 1u8
+    assert ev.warnings.len() == 1u64
+    assert ev.warnings[0] == "estimate-only diff; gating on root_total_cost"
+
+    let a2 = cost_plan(100.0)?
+    let b2 = cost_plan(105.0)?
+    let d2 = dp(a2, b2)
+    assert run(d2, a2, b2, cfg()) == 0u8
+}
+
+test "estimate: shape-change supported" {
+    let a = cost_plan(100.0)?
+    let b = cost_plan(100.0)?
+    let d = dp(a, b)
+    let c = cfg()
+    c.fail_on_shape_change = true
+    assert run(d, a, b, c) == 0u8
+    d.shape_changes.push("x")
+    assert run(d, a, b, c) == 1u8
+}
+
+test "estimate: each ANALYZE-only flag is exit 2" {
+    let a = cost_plan(100.0)?
+    let b = cost_plan(100.0)?
+    let d = dp(a, b)
+    let c1 = cfg()
+    c1.max_time_regression_explicit = true
+    assert run(d, a, b, c1) == 2u8
+    let c2 = cfg()
+    c2.max_buffer_regression_explicit = true
+    assert run(d, a, b, c2) == 2u8
+    let c3 = cfg()
+    c3.fail_on_spill = true
+    assert run(d, a, b, c3) == 2u8
+    let c4 = cfg()
+    c4.fail_on_seq_scan = true
+    assert run(d, a, b, c4) == 2u8
+    let c5 = cfg()
+    c5.fail_on_critical = true
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, c5)
+    assert ev.exit_code == 2u8
+    let msg = ev.error ?? ""
+    assert msg.contains("requires EXPLAIN ANALYZE; got estimate-only plan")
+}
+
+test "estimate fixture 02 is estimate mode" {
+    provide { std.sys.Host } {
+        let a = fixture("02_estimate_only.json")?
+        let b = fixture("02_estimate_only.json")?
+        let d = dp(a, b)
+        assert d.diff_mode is .Estimate
+        assert run(d, a, b, cfg()) == 0u8
+    }
+}
+
+// ---------------- CLI command validation (exit 2 before any work) ----------------
+
+priv fn code_of(o: pgclot.adapters.cli_commands.CommandOutcome) -> u8 {
+    match o {
+        .Exit { code } => code,
+        _ => 255u8,
+    }
+}
+
+priv fn aopts(file: str) -> pgclot.adapters.cli_commands.AnalyzeOptions {
+    pgclot.adapters.cli_commands.AnalyzeOptions {
+        file: .Some(file.clone()),
+        common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        save: pgclot.adapters.cli_commands.SaveOptions.default(),
+    }
+}
+
+priv fn dopts(a: str, b: str) -> pgclot.adapters.cli_commands.DiffCommandOptions {
+    pgclot.adapters.cli_commands.DiffCommandOptions {
+        a: a.clone(),
+        b: b.clone(),
+        common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        gate: pgclot.adapters.ci_gate.CiGateConfig.default(),
+    }
+}
+
+priv fn ropts() -> pgclot.adapters.cli_commands.RunOptions {
+    pgclot.adapters.cli_commands.RunOptions {
+        dsn: .None,
+        sql: .Some("select 1"),
+        file: .None,
+        verbose: true,
+        no_analyze: false,
+        allow_dml: false,
+        settings: false,
+        wal: false,
+        memory: false,
+        serialize: .None,
+        timeout_ms: 30000i64,
+        lock_timeout_ms: 5000i64,
+        connect_timeout_sec: 10i64,
+        common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        save: pgclot.adapters.cli_commands.SaveOptions.default(),
+    }
+}
+
+test "analyze: invalid flag combinations are exit 2" {
+    provide { std.sys.Host } {
+        let fx = "tests/fixtures/01_simple_seq_vs_idx.json"
+        let o1 = aopts(fx)
+        o1.save.save = true
+        o1.common.redact_all = true
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o1)) == 2u8
+        let o2 = aopts(fx)
+        o2.save.tag = .Some("x")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o2)) == 2u8
+        let o3 = aopts(fx)
+        o3.common.budget = .Some(199i64)
+        o3.common.format = .Some("json")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o3)) == 2u8
+        let o4 = aopts(fx)
+        o4.common.budget = .Some(200i64)
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o4)) == 2u8
+        let o5 = aopts(fx)
+        o5.common.max_input_mb = 65i64
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o5)) == 2u8
+        let o6 = aopts(fx)
+        o6.save.query = .Some("@")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o6)) == 2u8
+        let o7 = aopts(fx)
+        o7.common.tui = true
+        o7.common.web = true
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o7)) == 2u8
+        let o8 = aopts(fx)
+        o8.common.tui = true
+        o8.common.out = .Some("x.txt")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o8)) == 2u8
+        let o9 = aopts(fx)
+        o9.common.format = .Some("xml")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o9)) == 2u8
+        // Medium #13: conflicting --tui/--web with --format and save-only flags without --save
+        let o10 = aopts(fx)
+        o10.common.tui = true
+        o10.common.format = .Some("json")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o10)) == 2u8
+        let o11 = aopts(fx)
+        o11.common.web = true
+        o11.common.format = .Some("md")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o11)) == 2u8
+        let o12 = aopts(fx)
+        o12.save.label = .Some("orphan")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o12)) == 2u8
+        let o13 = aopts(fx)
+        o13.save.git_rev = .Some("abc123")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o13)) == 2u8
+        let o14 = aopts(fx)
+        o14.save.max_db_mb = .Some(64i64)
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o14)) == 2u8
+    }
+}
+
+test "analyze: valid budget json passes" {
+    provide { std.sys.Host } {
+        let o = aopts("tests/fixtures/01_simple_seq_vs_idx.json")
+        o.common.budget = .Some(300i64)
+        o.common.format = .Some("json")
+        assert code_of(pgclot.adapters.cli_commands.exec_analyze(o)) == 0u8
+    }
+}
+
+test "diff: invalid flag combinations are exit 2" {
+    provide { std.sys.Host } {
+        let a = "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json"
+        let b = "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json"
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(dopts("-", "-"))) == 2u8
+        let o1 = dopts(a, b)
+        o1.gate.enabled = true
+        o1.common.tui = true
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o1)) == 2u8
+        let o2 = dopts(a, b)
+        o2.common.web = true
+        o2.gate.enabled = true
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o2)) == 2u8
+        let o3 = dopts(a, b)
+        o3.gate.fail_on_spill = true
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o3)) == 2u8
+        let o4 = dopts(a, b)
+        o4.gate.max_time_regression_explicit = true
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o4)) == 2u8
+        let o5 = dopts(a, b)
+        o5.gate.min_ms = -1.0
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o5)) == 2u8
+        let o6 = dopts(a, b)
+        o6.gate.min_buffer_blocks = -1i64
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o6)) == 2u8
+    }
+}
+
+test "diff: ci gate on improvement passes without touching the DB" {
+    provide { std.sys.Host } {
+        let o = dopts("tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json")
+        o.gate.enabled = true
+        assert code_of(pgclot.adapters.cli_commands.exec_diff(o)) == 0u8
+    }
+}
+
+test "open/export/history show: bad refs are exit 2" {
+    provide { std.sys.Host } {
+        let oo = pgclot.adapters.cli_commands.OpenOptions {
+            refs: ["-", "-"],
+            mouse: false,
+            common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        }
+        assert code_of(pgclot.adapters.cli_commands.exec_open(oo)) == 2u8
+        let eo = pgclot.adapters.cli_commands.ExportOptions {
+            a: "-",
+            b: .Some("-"),
+            common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        }
+        assert code_of(pgclot.adapters.cli_commands.exec_export(eo)) == 2u8
+        let so = pgclot.adapters.cli_commands.ShowOptions {
+            reference: "tests/fixtures/01_simple_seq_vs_idx.json",
+            common: pgclot.adapters.cli_commands.CommonOptions.default(),
+        }
+        assert code_of(pgclot.adapters.cli_commands.exec_history_show(so)) == 2u8
+    }
+}
+
+test "run: validation fails before psql is spawned" {
+    provide { std.sys.Host } {
+        let o1 = ropts()
+        o1.no_analyze = true
+        o1.wal = true
+        assert code_of(pgclot.adapters.cli_commands.exec_run(o1)) == 2u8
+        let o2 = ropts()
+        o2.no_analyze = true
+        o2.serialize = .Some("text")
+        assert code_of(pgclot.adapters.cli_commands.exec_run(o2)) == 2u8
+        let o3 = ropts()
+        o3.common.budget = .Some(100i64)
+        o3.allow_dml = true
+        assert code_of(pgclot.adapters.cli_commands.exec_run(o3)) == 2u8
+        let o4 = ropts()
+        o4.common.format = .Some("xml")
+        assert code_of(pgclot.adapters.cli_commands.exec_run(o4)) == 2u8
+        let o5 = ropts()
+        o5.save.save = true
+        o5.save.tag = .Some("bad:tag")
+        assert code_of(pgclot.adapters.cli_commands.exec_run(o5)) == 2u8
+        let o6 = ropts()
+        o6.timeout_ms = 0i64
+        assert code_of(pgclot.adapters.cli_commands.exec_run(o6)) == 2u8
+    }
+}
