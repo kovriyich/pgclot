@@ -124,6 +124,14 @@ pub fn diff_analyses_with_plans(
     plan_b: pgclot_core.model.AnalysisResult,
     req: DiffRequest,
 ) -> pgclot_core.redact.RedactedDiff {
+    diff_analyses_with_plans_owned(plan_a.clone(), plan_b.clone(), req)
+}
+
+pub fn diff_analyses_with_plans_owned(
+    move plan_a: pgclot_core.model.AnalysisResult,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    req: DiffRequest,
+) -> pgclot_core.redact.RedactedDiff {
     let d = pgclot_core.diff.diff_plans(
         plan_a,
         req.ref_a,
@@ -131,10 +139,11 @@ pub fn diff_analyses_with_plans(
         req.ref_b,
         req.diff_opts,
     )
-    let rd = pgclot_core.redact.redact_diff_with_plans(move d, plan_a, plan_b, req.redact)
-    if req.redact != .None {
-        rd.diff.redacted = true
+    if req.redact == .None {
+        return pgclot_core.redact.RedactedDiff { diff: d, plan_a, plan_b }
     }
+    let rd = pgclot_core.redact.redact_diff_with_plans_owned(move d, move plan_a, move plan_b, req.redact)
+    rd.diff.redacted = true
     rd
 }
 
@@ -143,7 +152,16 @@ pub fn diff_analyses(
     plan_b: pgclot_core.model.AnalysisResult,
     req: DiffRequest,
 ) -> pgclot_core.model.DiffResult {
-    diff_analyses_with_plans(plan_a, plan_b, req).diff
+    if req.redact == .None {
+        return pgclot_core.diff.diff_plans(
+            plan_a,
+            req.ref_a,
+            plan_b,
+            req.ref_b,
+            req.diff_opts,
+        )
+    }
+    diff_analyses_with_plans_owned(plan_a.clone(), plan_b.clone(), req).diff
 }
 
 pub fn redact_analysis(
@@ -159,7 +177,16 @@ pub fn redact_diff_with_plans(
     plan_b: pgclot_core.model.AnalysisResult,
     mode: pgclot_core.redact.RedactMode,
 ) -> pgclot_core.redact.RedactedDiff {
-    let rd = pgclot_core.redact.redact_diff_with_plans(move diff, plan_a, plan_b, mode)
+    redact_diff_with_plans_owned(move diff, plan_a.clone(), plan_b.clone(), mode)
+}
+
+pub fn redact_diff_with_plans_owned(
+    move diff: pgclot_core.model.DiffResult,
+    move plan_a: pgclot_core.model.AnalysisResult,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    mode: pgclot_core.redact.RedactMode,
+) -> pgclot_core.redact.RedactedDiff {
+    let rd = pgclot_core.redact.redact_diff_with_plans_owned(move diff, move plan_a, move plan_b, mode)
     if mode != .None {
         rd.diff.redacted = true
     }

@@ -152,63 +152,10 @@ priv fn collect_leaf_ids(
     }
 }
 
-priv fn sort_dedup(v: Vec<str>) -> Vec<str> {
-    let tmp: Vec<str> = v.clone()
-    tmp.sort_by { a, b => std.text.cmp(a, b) }
-    let out: Vec<str> = std.Vec.with_capacity(tmp.len())
-    for s in tmp {
-        let n = out.len()
-        if n == 0u64 || out[n - 1u64] != s {
-            out.push(s.clone())
-        }
-    }
-    out
-}
-
-priv fn merge_sorted_dedup(a: Vec<str>, b: Vec<str>) -> Vec<str> {
-    let na = a.len()
-    let nb = b.len()
-    let out: Vec<str> = std.Vec.with_capacity(na + nb)
-    let i = 0u64
-    let j = 0u64
-    while i < na && j < nb {
-        let ord = std.text.cmp(a[i], b[j])
-        if ord == .Less {
-            let n = out.len()
-            if n == 0u64 || out[n - 1u64] != a[i] {
-                out.push(a[i].clone())
-            }
-            i += 1u64
-        } else if ord == .Greater {
-            let n = out.len()
-            if n == 0u64 || out[n - 1u64] != b[j] {
-                out.push(b[j].clone())
-            }
-            j += 1u64
-        } else {
-            let n = out.len()
-            if n == 0u64 || out[n - 1u64] != a[i] {
-                out.push(a[i].clone())
-            }
-            i += 1u64
-            j += 1u64
-        }
-    }
-    while i < na {
-        let n = out.len()
-        if n == 0u64 || out[n - 1u64] != a[i] {
-            out.push(a[i].clone())
-        }
-        i += 1u64
-    }
-    while j < nb {
-        let n = out.len()
-        if n == 0u64 || out[n - 1u64] != b[j] {
-            out.push(b[j].clone())
-        }
-        j += 1u64
-    }
-    out
+priv fn sort_dedup(move v: Vec<str>) -> Vec<str> {
+    v.sort_by { a, b => std.text.cmp(a, b) }
+    v.dedup()
+    v
 }
 
 priv fn compute_leaves_rec(
@@ -229,23 +176,24 @@ priv fn compute_leaves_rec(
         state[i] = 2u8
         return
     }
-    let acc: Vec<str> = []
+    let total = 0u64
     for c in ctx.ch[i] {
         let ci = c.to_u64()
         if ci < nodes.len() {
             if state[ci] == 0u8 {
                 compute_leaves_rec(nodes, ctx, c, mut state, mut all_leaves)
             }
-            if all_leaves[ci].len() > 0u64 {
-                if acc.len() == 0u64 {
-                    acc = all_leaves[ci].clone()
-                } else {
-                    acc = merge_sorted_dedup(acc, all_leaves[ci])
-                }
-            }
+            total += all_leaves[ci].len()
         }
     }
-    all_leaves[i] = acc
+    let acc: Vec<str> = std.Vec.with_capacity(total)
+    for c in ctx.ch[i] {
+        let ci = c.to_u64()
+        if ci < nodes.len() && all_leaves[ci].len() > 0u64 {
+            acc.append_cloned(all_leaves[ci])
+        }
+    }
+    all_leaves[i] = sort_dedup(move acc)
     state[i] = 2u8
 }
 
@@ -380,7 +328,7 @@ priv fn build_sigs(nodes: Vec<pgclot_core.model.PlanNode>, ctx: PlanContext) -> 
             alias: (nd.alias ?? "").clone(),
             index_name: (nd.index_name ?? "").clone(),
             logical_path: nd.logical_path.clone(),
-            pred: sort_dedup(toks),
+            pred: sort_dedup(move toks),
             leaf: all_leaves[i].clone(),
             outer_leaf: outer,
             inner_leaf: inner,
@@ -1046,7 +994,7 @@ priv fn join_leaf_rels_label(nodes: Vec<pgclot_core.model.PlanNode>, ctx: PlanCo
             out_names.push(un[k].clone())
         }
     }
-    let sorted = sort_dedup(out_names)
+    let sorted = sort_dedup(move out_names)
     let out: str = ""
     for i in 0..sorted.len() {
         if i > 0u64 {
@@ -1059,8 +1007,8 @@ priv fn join_leaf_rels_label(nodes: Vec<pgclot_core.model.PlanNode>, ctx: PlanCo
 
 priv fn reason_for(
     kind: pgclot_core.model.MatchKind,
-    a: Option<pgclot_core.model.PlanNode>,
-    b: Option<pgclot_core.model.PlanNode>,
+    a: Option<view pgclot_core.model.PlanNode>,
+    b: Option<view pgclot_core.model.PlanNode>,
     label_a: str,
     label_b: str,
     join_rels: str,
@@ -1101,8 +1049,8 @@ priv fn reason_for(
 
 priv fn shape_for(
     kind: pgclot_core.model.MatchKind,
-    a: Option<pgclot_core.model.PlanNode>,
-    b: Option<pgclot_core.model.PlanNode>,
+    a: Option<view pgclot_core.model.PlanNode>,
+    b: Option<view pgclot_core.model.PlanNode>,
     label_a: str,
     label_b: str,
     join_rels: str,
@@ -1237,11 +1185,11 @@ pub struct MatchResult {
     pub shape_changes: Vec<str>,
 }
 
-priv fn opt_node(nodes: Vec<pgclot_core.model.PlanNode>, id: Option<u32>) -> Option<pgclot_core.model.PlanNode> {
+priv fn opt_node(nodes: Vec<pgclot_core.model.PlanNode>, id: Option<u32>) -> Option<view pgclot_core.model.PlanNode> {
     match id {
         .Some(i) => {
             let idx = i.to_u64()
-            if idx < nodes.len() { .Some(nodes[idx].clone()) } else { .None }
+            if idx < nodes.len() { .Some(nodes[idx]) } else { .None }
         },
         .None => .None,
     }
@@ -1269,7 +1217,7 @@ priv fn cmp_reg(x: RegKey, y: RegKey) -> Ordering {
 
 priv fn join_rels_for(
     kind: pgclot_core.model.MatchKind,
-    b: Option<pgclot_core.model.PlanNode>,
+    b: Option<view pgclot_core.model.PlanNode>,
     nodes_b: Vec<pgclot_core.model.PlanNode>,
     ctx_b: PlanContext,
 ) -> str {
@@ -1329,7 +1277,7 @@ pub fn match_plans(
                     node_b_id: .Some(b.id),
                     label_a: .Some(label_a.clone()),
                     label_b: .Some(label_b.clone()),
-                    reason: reason_for(kind, .Some(a.clone()), .Some(b.clone()), label_a, label_b, jr),
+                    reason: reason_for(kind, .Some(a), .Some(b), label_a, label_b, jr),
                     delta_exclusive_ms: b.time.exclusive_ms - a.time.exclusive_ms,
                     delta_inclusive_ms: b.time.inclusive_ms - a.time.inclusive_ms,
                     delta_exclusive_buffers: u64_diff_i64(pgclot_core.metrics.exclusive_buffers_total(b), pgclot_core.metrics.exclusive_buffers_total(a)),
@@ -1346,7 +1294,7 @@ pub fn match_plans(
                     node_b_id: .None,
                     label_a: .Some(label_a.clone()),
                     label_b: .None,
-                    reason: reason_for(.Removed, .Some(a.clone()), .None, label_a, "", ""),
+                    reason: reason_for(.Removed, .Some(a), .None, label_a, "", ""),
                     delta_exclusive_ms: 0.0 - a.time.exclusive_ms,
                     delta_inclusive_ms: 0.0 - a.time.inclusive_ms,
                     delta_exclusive_buffers: u64_diff_i64(0u64, pgclot_core.metrics.exclusive_buffers_total(a)),
@@ -1371,7 +1319,7 @@ pub fn match_plans(
             node_b_id: .Some(b.id),
             label_a: .None,
             label_b: .Some(label_b.clone()),
-            reason: reason_for(.Added, .None, .Some(b.clone()), "", label_b, ""),
+            reason: reason_for(.Added, .None, .Some(b), "", label_b, ""),
             delta_exclusive_ms: b.time.exclusive_ms,
             delta_inclusive_ms: b.time.inclusive_ms,
             delta_exclusive_buffers: u64_diff_i64(pgclot_core.metrics.exclusive_buffers_total(b), 0u64),

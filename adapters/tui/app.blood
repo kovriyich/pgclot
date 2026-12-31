@@ -192,7 +192,7 @@ priv fn run_effect(
             try {
                 let (pa, pb) = load_plans(opts, id_a, Option.Some(id_b))?
                 if pb is .Some(plan_b) {
-                    let rd = pgclot_core.diff_analyses_with_plans(pa, plan_b, pgclot_core.DiffRequest {
+                    let rd = pgclot_core.diff_analyses_with_plans_owned(move pa, move plan_b, pgclot_core.DiffRequest {
                         ref_a: "#${id_a}",
                         ref_b: "#${id_b}",
                         diff_opts: pgclot_core.model.DiffOptions.default(),

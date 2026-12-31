@@ -2003,14 +2003,18 @@ priv fn empty_quote_state() -> ExprQuoteState {
     ExprQuoteState { in_sq: false, sq_escape: false, in_dq: false, block_comment_depth: 0u32, dollar_tag: "" }
 }
 
-priv fn append_opt_expr(o: Option<str>, cont: str) -> Option<str> {
-    let s: str = match o {
-        .Some(v) => v.clone(),
-        .None => "",
+priv fn append_opt_expr(move o: Option<str>, cont: str) -> Option<str> {
+    match move o {
+        .Some(v) => {
+            v.push("\n")
+            v.push(cont)
+            .Some(v)
+        },
+        .None => {
+            let s: str = cont.clone()
+            .Some(s)
+        },
     }
-    s.push("\n")
-    s.push(cont)
-    .Some(s)
 }
 
 priv fn append_to_last_expr(
@@ -2020,23 +2024,23 @@ priv fn append_to_last_expr(
     mut last_list_raw: str,
 ) {
     if last_key == "Filter" {
-        node.details.filter = append_opt_expr(node.details.filter, cont)
+        node.details.filter = append_opt_expr(std.mem.take(mut node.details.filter), cont)
     } else if last_key == "Index Cond" {
-        node.details.index_cond = append_opt_expr(node.details.index_cond, cont)
+        node.details.index_cond = append_opt_expr(std.mem.take(mut node.details.index_cond), cont)
     } else if last_key == "Hash Cond" {
-        node.details.hash_cond = append_opt_expr(node.details.hash_cond, cont)
+        node.details.hash_cond = append_opt_expr(std.mem.take(mut node.details.hash_cond), cont)
     } else if last_key == "Merge Cond" {
-        node.details.merge_cond = append_opt_expr(node.details.merge_cond, cont)
+        node.details.merge_cond = append_opt_expr(std.mem.take(mut node.details.merge_cond), cont)
     } else if last_key == "Join Filter" {
-        node.details.join_filter = append_opt_expr(node.details.join_filter, cont)
+        node.details.join_filter = append_opt_expr(std.mem.take(mut node.details.join_filter), cont)
     } else if last_key == "Recheck Cond" {
-        node.details.recheck_cond = append_opt_expr(node.details.recheck_cond, cont)
+        node.details.recheck_cond = append_opt_expr(std.mem.take(mut node.details.recheck_cond), cont)
     } else if last_key == "One-Time Filter" {
-        node.details.one_time_filter = append_opt_expr(node.details.one_time_filter, cont)
+        node.details.one_time_filter = append_opt_expr(std.mem.take(mut node.details.one_time_filter), cont)
     } else if last_key == "Cache Key" {
-        node.details.cache_key = append_opt_expr(node.details.cache_key, cont)
+        node.details.cache_key = append_opt_expr(std.mem.take(mut node.details.cache_key), cont)
     } else if last_key == "Function Call" {
-        node.details.function_call = append_opt_expr(node.details.function_call, cont)
+        node.details.function_call = append_opt_expr(std.mem.take(mut node.details.function_call), cont)
     } else if last_key == "Sort Key" {
         last_list_raw.push("\n")
         last_list_raw.push(cont)
@@ -2276,17 +2280,20 @@ priv struct BuildFrame {
     next_child: u64,
 }
 
-priv fn build_raw_tree(ctx: ParseContext) -> pgclot_core.model.RawNode {
+priv fn build_raw_tree(mut ctx: ParseContext) -> pgclot_core.model.RawNode {
     // Iterative post-order assembly (safe up to MAX_PLAN_DEPTH = 128 and MAX_PLAN_NODES = 20_000).
-    let n = ctx.nodes.len()
-    let nodes = ctx.nodes
-    let built: Vec<Option<pgclot_core.model.RawNode>> = []
+    let nodes: Vec<ParseNodeRec> = std.mem.replace(mut ctx.nodes, [])
+    let n = nodes.len()
+    if n == 0u64 {
+        return empty_raw_node()
+    }
+    let built: Vec<Option<pgclot_core.model.RawNode>> = std.Vec.with_capacity(n)
     let i = 0u64
     while i < n {
         built.push(.None)
         i += 1u64
     }
-    let stack: Vec<BuildFrame> = []
+    let stack: Vec<BuildFrame> = std.Vec.with_capacity(64u64)
     stack.push(BuildFrame { node_idx: 0u64, next_child: 0u64 })
     while stack.len() > 0u64 {
         let top_pos = stack.len() - 1u64
@@ -2298,19 +2305,22 @@ priv fn build_raw_tree(ctx: ParseContext) -> pgclot_core.model.RawNode {
             stack.push(BuildFrame { node_idx: cid, next_child: 0u64 })
         } else {
             stack.truncate(stack.len() - 1u64)
-            let cur = nodes[nidx].node.clone()
+            let cur = std.mem.replace(mut nodes[nidx].node, empty_raw_node())
             let cpos = 0u64
             while cpos < nodes[nidx].children.len() {
                 let cid = nodes[nidx].children[cpos]
-                if built[cid].clone() is .Some(cn) {
-                    cur.plans.push(cn)
+                let child = std.mem.replace(mut built[cid], .None)
+                match move child {
+                    .Some(cn) => cur.plans.push(cn),
+                    .None => {},
                 }
                 cpos += 1u64
             }
             built[nidx] = .Some(cur)
         }
     }
-    match built[0u64].clone() {
+    let root = std.mem.replace(mut built[0u64], .None)
+    match move root {
         .Some(r) => r,
         .None => empty_raw_node(),
     }
@@ -2605,7 +2615,7 @@ pub fn parse_explain_text(
     }
 
     assign_parent_relationships(mut ctx)
-    let root_plan = build_raw_tree(ctx)
+    let root_plan =     build_raw_tree(mut ctx)
 
     pgclot_core.model.RawPlanRoot {
         input_format: "text",

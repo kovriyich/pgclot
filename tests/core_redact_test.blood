@@ -487,3 +487,26 @@ test "Blocker #1, #2, #3 & P2 #1: dot-chain comment redaction, non-ASCII dollar 
     let red_flt = pgclot_core.redact.redact_sql_literals("x = 123.e42 AND y = 123.E+99 AND z = 0.e-7")
     assert red_flt == "x = <N> AND y = <N> AND z = <N>"
 }
+
+test "borrowed diff and redact APIs keep plans reusable" {
+    let pa = analyze_str(sample_12_fields_json())?
+    let pb = analyze_str(sample_12_fields_json())?
+    let req = pgclot_core.DiffRequest {
+        ref_a: "a",
+        ref_b: "b",
+        diff_opts: pgclot_core.model.DiffOptions.default(),
+        redact: .None,
+    }
+    let d = pgclot_core.diff_analyses(pa, pb, req)
+    let red1 = pgclot_core.redact_diff_with_plans(move d, pa, pb, .LiteralsOnly)
+    assert red1.diff.redacted
+    assert pa.nodes.len() == 2u64
+    assert pb.nodes.len() == 2u64
+
+    let d2 = pgclot_core.diff_analyses(pa, pb, req)
+    let red2 = pgclot_core.redact.redact_diff_with_plans(move d2, pa, pb, .None)
+    assert red2.plan_a.nodes.len() == 2u64
+    assert red2.plan_b.nodes.len() == 2u64
+    assert pa.nodes.len() == 2u64
+    assert pb.nodes.len() == 2u64
+}

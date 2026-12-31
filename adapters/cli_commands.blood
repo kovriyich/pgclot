@@ -1074,21 +1074,24 @@ priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i6
     } else {
         (load_non_db_ref(a, cap)?, load_non_db_ref(b, cap)?)
     }
-    let red = pgclot_core.diff_analyses_with_plans(plan_a.clone(), plan_b.clone(), pgclot_core.DiffRequest {
+    let red = pgclot_core.diff_analyses_with_plans_owned(move plan_a, move plan_b, pgclot_core.DiffRequest {
         ref_a: a.clone(),
         ref_b: b.clone(),
         diff_opts: pgclot_core.model.DiffOptions { min_ms, min_buf_blocks: std.num.max(min_blocks, 0i64).to_u64() },
         redact: .None,
     })
-    DiffBundle { diff: red.diff, plan_a, plan_b }
+    let pgclot_core.redact.RedactedDiff { diff: red_diff, plan_a: red_a, plan_b: red_b } = move red
+    DiffBundle { diff: red_diff, plan_a: red_a, plan_b: red_b }
 }
 
-priv fn redact_bundle(bundle: DiffBundle, mode: pgclot_core.redact.RedactMode) -> DiffBundle {
+priv fn redact_bundle(move bundle: DiffBundle, mode: pgclot_core.redact.RedactMode) -> DiffBundle {
     if mode == .None {
-        return DiffBundle { diff: bundle.diff.clone(), plan_a: bundle.plan_a.clone(), plan_b: bundle.plan_b.clone() }
+        return bundle
     }
-    let r = pgclot_core.redact_diff_with_plans(bundle.diff.clone(), bundle.plan_a, bundle.plan_b, mode)
-    DiffBundle { diff: r.diff, plan_a: r.plan_a, plan_b: r.plan_b }
+    let DiffBundle { diff, plan_a, plan_b } = move bundle
+    let r = pgclot_core.redact_diff_with_plans_owned(move diff, move plan_a, move plan_b, mode)
+    let pgclot_core.redact.RedactedDiff { diff: red_diff, plan_a: red_a, plan_b: red_b } = move r
+    DiffBundle { diff: red_diff, plan_a: red_a, plan_b: red_b }
 }
 
 pub fn exec_diff(o: DiffCommandOptions) -> CommandOutcome
@@ -1110,12 +1113,13 @@ pub fn exec_diff(o: DiffCommandOptions) -> CommandOutcome
             warnings = ev.warnings.clone()
             failures = ev.failures.clone()
         }
-        let shown = redact_bundle(bundle, mode_of(o.common))
+        let shown = redact_bundle(move bundle, mode_of(o.common))
         if o.common.tui {
+            let DiffBundle { diff, plan_a, plan_b } = move shown
             return CommandOutcome.LaunchTuiDiff {
-                diff: shown.diff.clone(),
-                plan_a: shown.plan_a.clone(),
-                plan_b: shown.plan_b.clone(),
+                diff,
+                plan_a,
+                plan_b,
                 opts: tui_opts(o.common, false),
             }
         }
@@ -1184,8 +1188,9 @@ pub fn exec_open(o: OpenOptions) -> CommandOutcome
         }
         let dflt = pgclot_core.model.DiffOptions.default()
         let bundle = build_diff(a, b, o.common, dflt.min_ms, dflt.min_buf_blocks.to_i64())?
-        let shown = redact_bundle(bundle, mode)
-        CommandOutcome.LaunchTuiDiff { diff: shown.diff.clone(), plan_a: shown.plan_a.clone(), plan_b: shown.plan_b.clone(), opts: topts }
+        let shown = redact_bundle(move bundle, mode)
+        let DiffBundle { diff, plan_a, plan_b } = move shown
+        CommandOutcome.LaunchTuiDiff { diff, plan_a, plan_b, opts: topts }
     } catch {
         e => fail_outcome(e),
     }
@@ -1220,7 +1225,7 @@ pub fn exec_export(o: ExportOptions) -> CommandOutcome
                 }
                 let dflt = pgclot_core.model.DiffOptions.default()
                 let bundle = build_diff(o.a, b, c, dflt.min_ms, dflt.min_buf_blocks.to_i64())?
-                let shown = redact_bundle(bundle, mode)
+                let shown = redact_bundle(move bundle, mode)
                 render_diff(shown.diff, fmt, c)?
             },
         }

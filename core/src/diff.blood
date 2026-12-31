@@ -263,6 +263,11 @@ pub fn diff_plans(
     } else {
         estimate_verdict(sum)
     }
+    let pgclot_core.diff_match.MatchResult {
+        node_diffs,
+        regressions,
+        shape_changes,
+    } = move m
     pgclot_core.model.DiffResult {
         schema_version: pgclot_core.model.SCHEMA_VERSION,
         kind: "diff",
@@ -274,11 +279,11 @@ pub fn diff_plans(
         a: pgclot_core.model.DiffPlanRef { ref_name: ref_a.clone(), summary: plan_a.summary.clone() },
         b: pgclot_core.model.DiffPlanRef { ref_name: ref_b.clone(), summary: plan_b.summary.clone() },
         diff_summary: sum,
-        shape_changes: m.shape_changes.clone(),
+        shape_changes,
         advice_added: added,
         advice_resolved: resolved,
-        regressions: m.regressions.clone(),
-        node_diffs: m.node_diffs.clone(),
+        regressions,
+        node_diffs,
         plan_a_nodes: plan_a.nodes.clone(),
         plan_b_nodes: plan_b.nodes.clone(),
     }

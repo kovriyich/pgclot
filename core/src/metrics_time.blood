@@ -87,19 +87,11 @@ pub fn parse_initplan_params(subplan_name: str) -> Vec<str> {
 }
 
 pub fn expr_contains_param(expr: str, param: str) -> bool {
-    let tokens = try {
-        pgclot_core.sql_lex.tokenize(expr, .Expression)?
-    } catch {
-        pgclot_core.model.CoreError.SqlValidationError { .. }
-        | pgclot_core.model.CoreError.EmptyInput
-        | pgclot_core.model.CoreError.InvalidInput { .. }
-        | pgclot_core.model.CoreError.PlainTextUnsupported
-        | pgclot_core.model.CoreError.InvalidJson { .. }
-        | pgclot_core.model.CoreError.InputTooLarge { .. }
-        | pgclot_core.model.CoreError.DepthLimitExceeded { .. }
-        | pgclot_core.model.CoreError.NodeLimitExceeded { .. }
-        | pgclot_core.model.CoreError.InvalidBudget { .. }
-        | pgclot_core.model.CoreError.IncompatibleFlags { .. } => return false,
+    if !expr.contains(param) {
+        return false
+    }
+    let .Ok(tokens) = try pgclot_core.sql_lex.tokenize(expr, .Expression) else {
+        return false
     }
     for t in tokens {
         if t.kind == .Param && t.text == param {

@@ -1006,98 +1006,125 @@ priv fn collect_vec_expr_idents(exprs: Option<Vec<str>>, m: IdentifierMap, mut c
     }
 }
 
-priv fn build_identifier_map(plans: Vec<pgclot_core.model.AnalysisResult>) -> IdentifierMap {
-    let sch_set = std.BTreeSet.new<str>()
-    let tbl_set = std.BTreeSet.new<str>()
-    let idx_set = std.BTreeSet.new<str>()
-    let trg_set = std.BTreeSet.new<str>()
-    let cte_set = std.BTreeSet.new<str>()
+priv struct IdentSets {
+    sch: std.BTreeSet<str>,
+    tbl: std.BTreeSet<str>,
+    idx: std.BTreeSet<str>,
+    trg: std.BTreeSet<str>,
+    cte: std.BTreeSet<str>,
+}
 
-    for plan in plans {
-        for n in plan.nodes {
-            if n.schema is .Some(s) {
-                let k = normalize_struct_key(s)
-                if k.len() > 0u64 && k != "pg_catalog" {
-                    let _ = sch_set.insert(k)
-                }
-            }
-            if n.relation is .Some(r) {
-                let k = normalize_struct_key(r)
-                if k.len() > 0u64 {
-                    let _ = tbl_set.insert(k)
-                }
-            }
-            if n.alias is .Some(a) {
-                let k = normalize_struct_key(a)
-                if k.len() > 0u64 {
-                    let _ = tbl_set.insert(k)
-                }
-            }
-            if n.index_name is .Some(ix) {
-                let k = normalize_struct_key(ix)
-                if k.len() > 0u64 {
-                    let _ = idx_set.insert(k)
-                }
-            }
-            if n.cte_name is .Some(c) {
-                let k = normalize_struct_key(c)
-                if k.len() > 0u64 {
-                    let _ = cte_set.insert(k)
-                }
-            }
-            if n.subplan_name is .Some(sp) {
-                if extract_cte_from_subplan(sp) is .Some(pair) {
-                    let k = normalize_struct_key(pair.0)
-                    if k.len() > 0u64 {
-                        let _ = cte_set.insert(k)
-                    }
-                }
+priv fn collect_plan_ident_sets(plan: pgclot_core.model.AnalysisResult, mut sets: IdentSets) {
+    for n in plan.nodes {
+        if n.schema is .Some(s) {
+            let k = normalize_struct_key(s)
+            if k.len() > 0u64 && k != "pg_catalog" {
+                let _ = sets.sch.insert(k)
             }
         }
-        for tr in plan.triggers {
-            let tk = normalize_struct_key(tr.trigger_name)
-            if tk.len() > 0u64 {
-                let _ = trg_set.insert(tk)
+        if n.relation is .Some(r) {
+            let k = normalize_struct_key(r)
+            if k.len() > 0u64 {
+                let _ = sets.tbl.insert(k)
             }
-            let rk = normalize_struct_key(tr.relation)
-            if rk.len() > 0u64 {
-                let _ = tbl_set.insert(rk)
+        }
+        if n.alias is .Some(a) {
+            let k = normalize_struct_key(a)
+            if k.len() > 0u64 {
+                let _ = sets.tbl.insert(k)
             }
-            if tr.constraint_name is .Some(cn) {
-                let ck = normalize_struct_key(cn)
-                if ck.len() > 0u64 {
-                    let _ = trg_set.insert(ck)
+        }
+        if n.index_name is .Some(ix) {
+            let k = normalize_struct_key(ix)
+            if k.len() > 0u64 {
+                let _ = sets.idx.insert(k)
+            }
+        }
+        if n.cte_name is .Some(c) {
+            let k = normalize_struct_key(c)
+            if k.len() > 0u64 {
+                let _ = sets.cte.insert(k)
+            }
+        }
+        if n.subplan_name is .Some(sp) {
+            if extract_cte_from_subplan(sp) is .Some(pair) {
+                let k = normalize_struct_key(pair.0)
+                if k.len() > 0u64 {
+                    let _ = sets.cte.insert(k)
                 }
             }
         }
     }
+    for tr in plan.triggers {
+        let tk = normalize_struct_key(tr.trigger_name)
+        if tk.len() > 0u64 {
+            let _ = sets.trg.insert(tk)
+        }
+        let rk = normalize_struct_key(tr.relation)
+        if rk.len() > 0u64 {
+            let _ = sets.tbl.insert(rk)
+        }
+        if tr.constraint_name is .Some(cn) {
+            let ck = normalize_struct_key(cn)
+            if ck.len() > 0u64 {
+                let _ = sets.trg.insert(ck)
+            }
+        }
+    }
+}
+
+priv fn collect_plan_ident_cols(
+    plan: pgclot_core.model.AnalysisResult,
+    m: IdentifierMap,
+    mut col_set: std.BTreeSet<str>,
+) {
+    for n in plan.nodes {
+        let d = n.details
+        collect_opt_expr_idents(d.filter, m, mut col_set)
+        collect_opt_expr_idents(d.index_cond, m, mut col_set)
+        collect_opt_expr_idents(d.hash_cond, m, mut col_set)
+        collect_opt_expr_idents(d.merge_cond, m, mut col_set)
+        collect_opt_expr_idents(d.join_filter, m, mut col_set)
+        collect_opt_expr_idents(d.recheck_cond, m, mut col_set)
+        collect_opt_expr_idents(d.one_time_filter, m, mut col_set)
+        collect_opt_expr_idents(d.function_call, m, mut col_set)
+        collect_vec_expr_idents(d.sort_key, m, mut col_set)
+        collect_vec_expr_idents(d.group_key, m, mut col_set)
+        collect_opt_expr_idents(d.cache_key, m, mut col_set)
+        collect_vec_expr_idents(d.output, m, mut col_set)
+    }
+}
+
+priv fn build_identifier_map(
+    plan_a: pgclot_core.model.AnalysisResult,
+    plan_b: pgclot_core.model.AnalysisResult,
+    has_b: bool,
+) -> IdentifierMap {
+    let sets = IdentSets {
+        sch: std.BTreeSet.new<str>(),
+        tbl: std.BTreeSet.new<str>(),
+        idx: std.BTreeSet.new<str>(),
+        trg: std.BTreeSet.new<str>(),
+        cte: std.BTreeSet.new<str>(),
+    }
+    collect_plan_ident_sets(plan_a, mut sets)
+    if has_b {
+        collect_plan_ident_sets(plan_b, mut sets)
+    }
 
     let m = IdentifierMap {
-        sch: assign_map("sch_", sch_set),
-        tbl: assign_map("tbl_", tbl_set),
-        idx: assign_map("idx_", idx_set),
-        trg: assign_map("trg_", trg_set),
-        cte: assign_map("cte_", cte_set),
+        sch: assign_map("sch_", sets.sch),
+        tbl: assign_map("tbl_", sets.tbl),
+        idx: assign_map("idx_", sets.idx),
+        trg: assign_map("trg_", sets.trg),
+        cte: assign_map("cte_", sets.cte),
         col: std.BTreeMap.new<str, str>(),
     }
 
     let col_set = std.BTreeSet.new<str>()
-    for plan in plans {
-        for n in plan.nodes {
-            let d = n.details
-            collect_opt_expr_idents(d.filter, m, mut col_set)
-            collect_opt_expr_idents(d.index_cond, m, mut col_set)
-            collect_opt_expr_idents(d.hash_cond, m, mut col_set)
-            collect_opt_expr_idents(d.merge_cond, m, mut col_set)
-            collect_opt_expr_idents(d.join_filter, m, mut col_set)
-            collect_opt_expr_idents(d.recheck_cond, m, mut col_set)
-            collect_opt_expr_idents(d.one_time_filter, m, mut col_set)
-            collect_opt_expr_idents(d.function_call, m, mut col_set)
-            collect_vec_expr_idents(d.sort_key, m, mut col_set)
-            collect_vec_expr_idents(d.group_key, m, mut col_set)
-            collect_opt_expr_idents(d.cache_key, m, mut col_set)
-            collect_vec_expr_idents(d.output, m, mut col_set)
-        }
+    collect_plan_ident_cols(plan_a, m, mut col_set)
+    if has_b {
+        collect_plan_ident_cols(plan_b, m, mut col_set)
     }
     m.col = assign_map("col_", col_set)
     m
@@ -1423,6 +1450,32 @@ priv fn map_subplan_name(o: Option<str>, cte_map: std.BTreeMap<str, str>) -> Opt
     }
 }
 
+priv fn redact_node_in_place(
+    mut n: pgclot_core.model.PlanNode,
+    map_opt: Option<IdentifierMap>,
+) {
+    n.details.filter = redact_opt_expr(n.details.filter, map_opt)
+    n.details.index_cond = redact_opt_expr(n.details.index_cond, map_opt)
+    n.details.hash_cond = redact_opt_expr(n.details.hash_cond, map_opt)
+    n.details.merge_cond = redact_opt_expr(n.details.merge_cond, map_opt)
+    n.details.join_filter = redact_opt_expr(n.details.join_filter, map_opt)
+    n.details.recheck_cond = redact_opt_expr(n.details.recheck_cond, map_opt)
+    n.details.one_time_filter = redact_opt_expr(n.details.one_time_filter, map_opt)
+    n.details.function_call = redact_opt_expr(n.details.function_call, map_opt)
+    n.details.sort_key = redact_vec_expr(n.details.sort_key, map_opt)
+    n.details.group_key = redact_vec_expr(n.details.group_key, map_opt)
+    n.details.cache_key = redact_opt_expr(n.details.cache_key, map_opt)
+    n.details.output = redact_vec_expr(n.details.output, map_opt)
+    if map_opt is .Some(m) {
+        n.schema = map_opt_str(n.schema, m.sch, true)
+        n.relation = map_opt_str(n.relation, m.tbl, false)
+        n.alias = map_opt_str(n.alias, m.tbl, false)
+        n.index_name = map_opt_str(n.index_name, m.idx, false)
+        n.cte_name = map_opt_str(n.cte_name, m.cte, false)
+        n.subplan_name = map_subplan_name(n.subplan_name, m.cte)
+    }
+}
+
 priv fn apply_redaction_to_plan(
     move plan: pgclot_core.model.AnalysisResult,
     mode: RedactMode,
@@ -1432,68 +1485,48 @@ priv fn apply_redaction_to_plan(
         return plan
     }
     let out = plan
-    let new_nodes: Vec<pgclot_core.model.PlanNode> = []
-    for n in out.nodes {
-        let nn = n.clone()
-        let d = nn.details.clone()
-        d.filter = redact_opt_expr(d.filter, map_opt)
-        d.index_cond = redact_opt_expr(d.index_cond, map_opt)
-        d.hash_cond = redact_opt_expr(d.hash_cond, map_opt)
-        d.merge_cond = redact_opt_expr(d.merge_cond, map_opt)
-        d.join_filter = redact_opt_expr(d.join_filter, map_opt)
-        d.recheck_cond = redact_opt_expr(d.recheck_cond, map_opt)
-        d.one_time_filter = redact_opt_expr(d.one_time_filter, map_opt)
-        d.function_call = redact_opt_expr(d.function_call, map_opt)
-        d.sort_key = redact_vec_expr(d.sort_key, map_opt)
-        d.group_key = redact_vec_expr(d.group_key, map_opt)
-        d.cache_key = redact_opt_expr(d.cache_key, map_opt)
-        d.output = redact_vec_expr(d.output, map_opt)
-        nn.details = d
-        if map_opt is .Some(m) {
-            nn.schema = map_opt_str(nn.schema, m.sch, true)
-            nn.relation = map_opt_str(nn.relation, m.tbl, false)
-            nn.alias = map_opt_str(nn.alias, m.tbl, false)
-            nn.index_name = map_opt_str(nn.index_name, m.idx, false)
-            nn.cte_name = map_opt_str(nn.cte_name, m.cte, false)
-            nn.subplan_name = map_subplan_name(nn.subplan_name, m.cte)
-        }
-        new_nodes.push(nn)
+    let ni = 0u64
+    while ni < out.nodes.len() {
+        redact_node_in_place(mut out.nodes[ni], map_opt)
+        ni += 1u64
     }
-    out.nodes = new_nodes
 
-    let new_settings: Vec<(str, str)> = []
-    for kv in out.meta.settings {
-        new_settings.push((kv.0.clone(), redact_setting_value(kv.1)))
+    let si = 0u64
+    while si < out.meta.settings.len() {
+        let redacted = redact_setting_value(out.meta.settings[si].1)
+        out.meta.settings[si].1 = redacted
+        si += 1u64
     }
-    out.meta.settings = new_settings
 
     if mode == .All && map_opt is .Some(m) {
-        let new_trgs: Vec<pgclot_core.model.TriggerInfo> = []
-        for tr in out.triggers {
-            let ntr = tr.clone()
-            let tk = normalize_struct_key(ntr.trigger_name)
+        let ti = 0u64
+        while ti < out.triggers.len() {
+            let tk = normalize_struct_key(out.triggers[ti].trigger_name)
             if tk.len() > 0u64 {
-                ntr.trigger_name = m.trg.get_cloned(tk) ?? ntr.trigger_name
+                if m.trg.get_cloned(tk) is .Some(v) {
+                    out.triggers[ti].trigger_name = v
+                }
             }
-            let rk = normalize_struct_key(ntr.relation)
+            let rk = normalize_struct_key(out.triggers[ti].relation)
             if rk.len() > 0u64 {
-                ntr.relation = m.tbl.get_cloned(rk) ?? ntr.relation
+                if m.tbl.get_cloned(rk) is .Some(v) {
+                    out.triggers[ti].relation = v
+                }
             }
-            ntr.constraint_name = map_opt_str(ntr.constraint_name, m.trg, false)
-            new_trgs.push(ntr)
+            let cn = map_opt_str(out.triggers[ti].constraint_name, m.trg, false)
+            out.triggers[ti].constraint_name = cn
+            ti += 1u64
         }
-        out.triggers = new_trgs
 
-        let new_bn: Vec<pgclot_core.model.Bottleneck> = []
-        for b in out.top_bottlenecks {
-            let nb = b.clone()
-            let idx = nb.node_id.to_u64()
+        let bi = 0u64
+        while bi < out.top_bottlenecks.len() {
+            let idx = out.top_bottlenecks[bi].node_id.to_u64()
             if idx < out.nodes.len() {
-                nb.target = pgclot_core.metrics.bottleneck_target(out.nodes[idx])
+                let target = pgclot_core.metrics.bottleneck_target(out.nodes[idx])
+                out.top_bottlenecks[bi].target = target
             }
-            new_bn.push(nb)
+            bi += 1u64
         }
-        out.top_bottlenecks = new_bn
 
         out.meta.label = ""
         let empty_tags: Vec<str> = []
@@ -1512,9 +1545,7 @@ pub fn redact_analysis(
         .None => plan,
         .LiteralsOnly => apply_redaction_to_plan(move plan, .LiteralsOnly, .None),
         .All => {
-            let plans: Vec<pgclot_core.model.AnalysisResult> = []
-            plans.push(plan.clone())
-            let m = build_identifier_map(plans)
+            let m = build_identifier_map(plan, plan, false)
             apply_redaction_to_plan(move plan, .All, .Some(m))
         },
     }
@@ -1526,11 +1557,20 @@ pub fn redact_diff_with_plans(
     plan_b: pgclot_core.model.AnalysisResult,
     mode: RedactMode,
 ) -> RedactedDiff {
+    redact_diff_with_plans_owned(move diff, plan_a.clone(), plan_b.clone(), mode)
+}
+
+pub fn redact_diff_with_plans_owned(
+    move diff: pgclot_core.model.DiffResult,
+    move plan_a: pgclot_core.model.AnalysisResult,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    mode: RedactMode,
+) -> RedactedDiff {
     match mode {
-        .None => RedactedDiff { diff, plan_a: plan_a.clone(), plan_b: plan_b.clone() },
+        .None => RedactedDiff { diff, plan_a, plan_b },
         .LiteralsOnly => {
-            let red_a = redact_analysis(plan_a.clone(), .LiteralsOnly)
-            let red_b = redact_analysis(plan_b.clone(), .LiteralsOnly)
+            let red_a = redact_analysis(move plan_a, .LiteralsOnly)
+            let red_b = redact_analysis(move plan_b, .LiteralsOnly)
             let out_diff = diff
             out_diff.plan_a_nodes = red_a.nodes.clone()
             out_diff.plan_b_nodes = red_b.nodes.clone()
@@ -1538,12 +1578,9 @@ pub fn redact_diff_with_plans(
             RedactedDiff { diff: out_diff, plan_a: red_a, plan_b: red_b }
         },
         .All => {
-            let plans: Vec<pgclot_core.model.AnalysisResult> = []
-            plans.push(plan_a.clone())
-            plans.push(plan_b.clone())
-            let m = build_identifier_map(plans)
-            let red_a = apply_redaction_to_plan(plan_a.clone(), .All, .Some(m.clone()))
-            let red_b = apply_redaction_to_plan(plan_b.clone(), .All, .Some(m))
+            let m = build_identifier_map(plan_a, plan_b, true)
+            let red_a = apply_redaction_to_plan(move plan_a, .All, .Some(m.clone()))
+            let red_b = apply_redaction_to_plan(move plan_b, .All, .Some(m))
             let out_diff = diff
             out_diff.a.ref_name = "a"
             out_diff.b.ref_name = "b"
