@@ -13,7 +13,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 
 </div>
 
-`pgclot` is a single native executable (`4.31 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local SQLite database. Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
+`pgclot` is a single native executable (`2.37 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
 
 ## One binary, four ways to inspect plans
 
@@ -81,8 +81,8 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 | **PostgreSQL** | 14, 15, 16, 17, 18 (including PG 17/18 memory, serialization, and split I/O timing) |
 | **Inputs** | `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN` (file, stdin `-`, or `pgclot run` via `psql`) |
 | **Outputs** | Terminal table, interactive TUI, offline HTML graph, budgeted JSON, Markdown |
-| **Local history** | SQLite WAL database (`@tag`, `#id`, `latest`, `prev`, query fingerprints) |
-| **Binary size** | `4.31 MiB` (`--opt z --lto full`, zero runtime dependencies) |
+| **Local history** | Pure-Blood directory store (`index.json` + `blobs/`, `@tag`, `#id`, `latest`, `prev`, query fingerprints) |
+| **Binary size** | `2.37 MiB` (`--opt s --lto full`, zero runtime dependencies) |
 
 ## Work with an agent
 
@@ -128,7 +128,7 @@ Download the tarball for your platform (`macos-arm64`, `linux-x86_64`, or `linux
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt   # Linux: sha256sum -c SHA256SUMS.txt
-tar -xzf pgclot-v1.0.0-macos-arm64.tar.gz
+tar -xzf pgclot-v2.0.0-macos-arm64.tar.gz
 ```
 
 Linux pre-built binaries require glibc 2.34+ (Ubuntu 22.04+, Debian 12+, Fedora 35+, RHEL 9+); `linux-x86_64` also requires an `x86-64-v3` (AVX2) CPU. On older Linux distributions, build from source below.
@@ -166,7 +166,7 @@ pgclot diff @before @after --ci                             # regression check (
 pgclot open @before @after                                  # inspect a diff in the TUI
 pgclot export plan.json --format html --out report.html     # write a standalone HTML file
 pgclot analyze plan.json --web                              # render HTML and launch browser
-pgclot history list                                         # list saved runs in local history.db
+pgclot history list                                         # list saved runs in local history directory
 pgclot analyze plan.json --redact                           # mask SQL literals
 pgclot diff a.json b.json --redact-all --format md          # mask identifiers + literals consistently
 ```
@@ -176,25 +176,23 @@ Both `FORMAT JSON` and plain-text `EXPLAIN` are supported; `EXPLAIN (ANALYZE, BU
 ## Your plans stay with you
 
 - **Offline by design.** The `core/` package declares `caps: []`, and the root `package.blood` requests no `.Net` capability — there is no HTTP, TLS, or network client compiled into `pgclot` (FFI is limited to terminal/TUI handling). `./scripts/guardrails.sh` verifies both manifests and compiled binary symbols against `http.Client.Reactor`, `pkg/tls`, and `std.crypto`. The only database interaction is `pgclot run`, which executes your local `psql` directly without a shell and wraps queries in `BEGIN TRANSACTION READ ONLY` by default.
-- **Local storage and temp files.** Run history (`history.db`, SQLite WAL) stays on disk inside a `0700` directory with `0600` permissions on `history.db`, `-wal`, and `-shm`. `--web` writes standalone HTML through an atomic `0600` temporary file.
+- **Local storage and temp files.** Run history (`index.json` + `blobs/<id>.plan`) stays on disk inside `0700` directories with `0600` permissions on `index.json`, `.lock`, and every blob. All writes use atomic staging files with `O_NOFOLLOW` symlink checks and `flock(2)` concurrency. `--web` writes standalone HTML through an atomic `0600` temporary file.
 - **Redaction.** `--redact` masks SQL literals; `--redact-all` masks identifiers and literals with consistent placeholder mapping across `diff`. `--save --redact-all` is rejected so redacted plans never pollute history.
 - **Credentials.** Use `~/.pgpass`, `pg_service.conf`, or `DATABASE_URL` instead of putting passwords in `--dsn` — command-line arguments are visible in `ps` and shell history.
 - **`--allow-dml` warning.** Running `EXPLAIN ANALYZE` on `INSERT`, `UPDATE`, `DELETE`, or `MERGE` — even inside `BEGIN; ... ROLLBACK;` — holds exclusive row/table locks until completion, generates WAL and dead-tuple bloat, and does **not** roll back non-transactional side effects (`nextval()`/`setval()`, `dblink`/`postgres_fdw`, `pg_advisory_lock`). Never run `--allow-dml` against production.
 
 ## Performance
 
-Measured on Apple Silicon (`macOS arm64`) with `./scripts/bench_dod.sh` (`25` iterations, startup floor `1.92 ms` CPU / `11.73 ms` wall):
+Measured on Apple Silicon (`macOS arm64`) with `./scripts/bench_dod.sh` (`25` iterations, startup floor `2.29 ms` CPU / `12.40 ms` wall):
 
-| Metric | Measured | Target |
-|---|---|---|
-| Analyze 500 nodes (compute CPU p95) | `10.45 ms` (cold wall p50/p95: `19.61 / 23.05 ms`) | `<= 15 ms` |
-| Analyze 2,000 nodes (compute CPU p95) | `29.15 ms` (cold wall p50/p95: `50.36 / 52.32 ms`) | `<= 60 ms` |
-| Diff 500 nodes (compute CPU p95) | `27.60 ms` (cold wall p50/p95: `50.73 / 52.23 ms`) | `<= 30 ms` |
-| Peak RSS — CLI (`analyze 500`) | `7.94 MiB` | `<= 15 MiB` |
-| Peak RSS — TUI (`open 500`) | `6.16 MiB` | `<= 25 MiB` |
-| Release binary (`--opt z --lto full`) | `4,521,427 B` (`4.31 MiB`) | `<= 6.0 MiB` |
-
-Verified on Linux (`Debian 12`, glibc 2.36) as well: `linux-arm64` runs 500 nodes in `6.83 ms`, 2,000 nodes in `27.27 ms`, diff 500 in `27.38 ms` (binary `4.44 MiB`; `linux-x86_64` binary `5.32 MiB`; dynamic deps limited to `libc.so.6` and `libm.so.6`, max symbol `GLIBC_2.34`).
+| Metric | Measured |
+|---|---|
+| Analyze 500 nodes (compute CPU p95) | `5.44 ms` (cold wall p50/p95: `16.24 / 18.54 ms`) |
+| Analyze 2,000 nodes (compute CPU p95) | `10.93 ms` (cold wall p50/p95: `21.80 / 24.51 ms`) |
+| Diff 500 nodes (compute CPU p95) | `6.42 ms` (cold wall p50/p95: `18.55 / 21.55 ms`) |
+| Peak RSS — CLI (`analyze 500`) | `7.47 MiB` |
+| Peak RSS — TUI (`open 500`) | `5.84 MiB` |
+| Release binary (`--opt s --lto full`) | `2,488,275 B` (`2.37 MiB`) |
 
 Reproducible token compression (`--format json --budget 300`, ~4 bytes/token):
 
@@ -219,13 +217,13 @@ Build, verify, and run tests:
 
 ```bash
 blood pkg fetch
-blood build --opt z --lto full
+blood build --opt s --lto full
 blood check
 ./scripts/guardrails.sh ./pgclot
 blood test
 ```
 
-Always build with `--opt z --lto full`: it keeps the release binary compact (`~4.3 MiB`) and avoids a known codegen/size issue in Blood `v0.0.26` under `--opt 3`/`--release`.
+Always build with `--opt s --lto full`: it keeps the release binary compact (`~2.4 MiB`) and avoids a known codegen/size issue in Blood `v0.0.26` under `--opt 3`/`--release`.
 
 ## What's in the repo
 
@@ -233,7 +231,7 @@ Always build with `--opt z --lto full`: it keeps the release binary compact (`~4
 pgclot/
 ├── src/                    entry point (`pgclot.main`)
 ├── core/                   capability-free plan parser, metrics, advice, diff, redaction, budgeted JSON
-├── adapters/               CLI, psql runner, SQLite history store, CI gate, HTML export, TUI
+├── adapters/               CLI, psql runner, pure-Blood history store, CI gate, HTML export, TUI
 ├── assets/viewer.html      standalone offline Canvas2D viewer embedded in the binary
 ├── skills/pgclot/SKILL.md  agent skill and JSON contract
 ├── packaging/homebrew/     Homebrew formula for `kovriyich/homebrew-tap`

@@ -1,0 +1,239 @@
+namespace pgclot_store_ops_test
+
+// Real files in temp dirs: classify_ref, open_existing, resolve_ref, load_run (> 16 MiB),
+// load_ref_run, load_two_runs, assign_tag, list_runs, prune_history, GC of orphans/staging
+// files, missing-blob Corrupt error, and monotonic next_run_id.
+
+priv fn mode_of(path: str) -> Option<u16> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st.mode & 0o777u16),
+        .Err(_) => .None,
+    }
+}
+
+priv fn read_fx(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze(raw: str, sql: Option<str>) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let opts = pgclot_core.AnalyzeOptions.default()
+    opts.sql = sql.clone()
+    pgclot_core.analyze_input(raw, opts)?
+}
+
+priv fn save(mut s: pgclot.adapters.store.Store, a: pgclot_core.model.AnalysisResult, raw: str, tag: Option<str>, force: bool) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let req = pgclot.adapters.store.SaveRequest {
+        analysis: a.clone(),
+        raw_input: raw.clone(),
+        sample_sql: "SELECT 1",
+        source: "file",
+        label: "lbl",
+        git_rev: "rev",
+        tag: tag.clone(),
+        force_tag: force,
+        redact_mode: .None,
+        max_runs: 2000i64,
+        max_db_mb: 256i64,
+    }
+    pgclot.adapters.store.save_run(mut s, req)?.run_id
+}
+
+priv fn ref_id(mut s: pgclot.adapters.store.Store, raw: str, fp: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let res = pgclot.adapters.store_ops.load_ref_run(mut s, raw, fp, .None)?
+    let .Some(id) = res.meta.run_id else {
+        fail pgclot.adapters.store.StoreError.InvalidRef { raw: raw.clone(), message: "expected run id" }
+    }
+    id
+}
+
+priv fn write_file_mode(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, mode)?
+    let wres: std.Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(f, std.bytes.of_str(content).view_of())?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match wres {
+        .Ok(_) => std.sys.AtomicFile.commit_durable(move f, std.os.SyncMode.Ordered)?,
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        },
+    }
+}
+
+test "classify_ref and list_runs_at_path on missing directory" {
+    provide { std.sys.Host } {
+        assert (pgclot.adapters.store_ops.classify_ref("#7")?) == pgclot.adapters.store_ops.ParsedRef.RunId { id: 7i64 }
+        assert (pgclot.adapters.store_ops.classify_ref("-")?) == pgclot.adapters.store_ops.ParsedRef.Stdin
+        assert (pgclot.adapters.store_ops.classify_ref("latest")?) == pgclot.adapters.store_ops.ParsedRef.Latest
+        assert (pgclot.adapters.store_ops.classify_ref("prev")?) == pgclot.adapters.store_ops.ParsedRef.Prev
+        assert (pgclot.adapters.store_ops.classify_ref("plan.json")?) == pgclot.adapters.store_ops.ParsedRef.FilePath { path: "plan.json" }
+
+        let t = std.r#test.TempDir.with_prefix("pgclot-ops-miss-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/does-not-exist"
+        let rows = pgclot.adapters.store_ops.list_runs_at_path(dir, pgclot.adapters.store_ops.ListRunsFilter.default())?
+        assert rows.is_empty()
+        assert mode_of(dir).is_none()
+
+        // limit <= 0 fails before opening.
+        let bad_filter = pgclot.adapters.store_ops.ListRunsFilter { fp: .None, tag: .None, limit: 0i64 }
+        let bad = try pgclot.adapters.store_ops.list_runs_at_path(dir, bad_filter)
+        assert bad is .Err(.InvalidArgs { .. })
+    }
+}
+
+test "resolve_ref, assign_tag, load_ref_run, load_two_runs (incl. id_a == id_b and InvalidRef)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-ops-ref-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        let raw = read_fx("01_simple_seq_vs_idx.json")?
+        let a_sql = analyze(raw, .Some("SELECT * FROM orders WHERE id = 1"))?
+        let a_rel = analyze(raw, .None)?
+
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+
+        let id1 = save(mut s, a_sql, raw, .Some("before"), false)?
+        let id2 = save(mut s, a_rel, raw, .Some("before"), false)?
+        let id3 = save(mut s, a_sql, raw, .None, false)?
+
+        assert ref_id(mut s, "latest", .None)? == id3
+        assert ref_id(mut s, "prev", .None)? == id2
+        assert ref_id(mut s, "#1", .None)? == id1
+        assert ref_id(mut s, "@before", .Some(a_sql.meta.query_fingerprint))? == id1
+        assert ref_id(mut s, "@${a_rel.meta.query_fingerprint}:before", .None)? == id2
+
+        let amb = try pgclot.adapters.store_ops.load_ref_run(mut s, "@before", .None, .None)
+        assert amb is .Err(.AmbiguousTag { .. })
+
+        // Same run id without --force succeeds (updates timestamp).
+        let same = pgclot.adapters.store_ops.assign_tag(mut s, "#1", "before", false, .None)?
+        assert same == id1
+
+        // Different run id without --force fails; with --force succeeds.
+        let conflict = try pgclot.adapters.store_ops.assign_tag(mut s, "#3", "before", false, .None)
+        assert conflict is .Err(.TagAlreadyExists { .. })
+        let moved = pgclot.adapters.store_ops.assign_tag(mut s, "#3", "before", true, .None)?
+        assert moved == id3
+
+        // load_ref_run and load_two_runs.
+        let one = pgclot.adapters.store_ops.load_ref_run(mut s, "latest", .None, .None)?
+        assert one.meta.run_id == .Some(id3)
+        let (pa, pb) = pgclot.adapters.store_ops.load_two_runs(mut s, "latest", "latest", .None)?
+        assert pa.meta.run_id == .Some(id3)
+        assert pb.meta.run_id == .Some(id3)
+        let bad = try pgclot.adapters.store_ops.load_two_runs(mut s, "plan.json", "latest", .None)
+        assert bad is .Err(.InvalidRef { .. })
+    }
+}
+
+test "deleted blob returns Corrupt; prune GCs orphans and staging files and keeps next_run_id monotonic" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-ops-gc-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        let raw = read_fx("01_simple_seq_vs_idx.json")?
+        let a = analyze(raw, .None)?
+
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+
+        let id1 = save(mut s, a, raw, .Some("keep"), false)?
+        assert id1 == 1i64
+
+        // Drop orphan blob (canonical), leading-zero decoy (must NOT be removed), and staging files.
+        write_file_mode("${dir}/blobs/999.plan", "orphan", 0o600u32)?
+        write_file_mode("${dir}/blobs/01.plan", "leading-zero", 0o600u32)?
+        write_file_mode("${dir}/blobs/.2.plan.blood-tmp-123-1", "stale-blob-tmp", 0o600u32)?
+        write_file_mode("${dir}/.index.json.blood-tmp-123-1", "stale-idx-tmp", 0o600u32)?
+
+        // Even with deleted_runs == 0, prune_history runs GC of orphans and staging tails.
+        let pr0 = pgclot.adapters.store_ops.prune_history(mut s, pgclot.adapters.store_ops.PruneOptions {
+            keep: .Some(10i64),
+            older_than_days: .None,
+            max_db_mb: .None,
+            include_tagged: false,
+        })?
+        assert pr0.deleted_runs == 0i64
+        assert mode_of("${dir}/blobs/999.plan").is_none()
+        assert mode_of("${dir}/blobs/01.plan") == .Some(0o600u16)
+        assert mode_of("${dir}/blobs/.2.plan.blood-tmp-123-1").is_none()
+        assert mode_of("${dir}/.index.json.blood-tmp-123-1").is_none()
+        assert mode_of("${dir}/blobs/1.plan") == .Some(0o600u16)
+
+        // Manually removing a live blob yields Corrupt on load_ref_run.
+        std.sys.Fs.remove("${dir}/blobs/1.plan")?
+        let missing = try pgclot.adapters.store_ops.load_ref_run(mut s, "#1", .None, .None)
+        assert missing is .Err(.Corrupt { .. })
+
+        // Full prune keeps next_run_id monotonic (next saved run gets id 2, not 1).
+        let pr1 = pgclot.adapters.store_ops.prune_history(mut s, pgclot.adapters.store_ops.PruneOptions {
+            keep: .Some(0i64),
+            older_than_days: .None,
+            max_db_mb: .None,
+            include_tagged: true,
+        })?
+        assert pr1.deleted_runs == 1i64
+        assert pr1.deleted_tags == 1i64
+        let id2 = save(mut s, a, raw, .None, false)?
+        assert id2 == 2i64
+    }
+}
+
+test "open_existing_with_limit recovers oversized index.json in (32 MiB, 64 MiB] for prune_history" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-ops-recover-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        let raw = read_fx("01_simple_seq_vs_idx.json")?
+        let a = analyze(raw, .None)?
+
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+        let _ = save(mut s, a, raw, .None, false)?
+
+        // Pad index.json with valid trailing JSON spaces past 32 MiB (INDEX_MAX_BYTES).
+        let idx_path = "${dir}/index.json"
+        let base = std.sys.Fs.read_text(idx_path)?
+        let pad_len = 33u64 * 1024u64 * 1024u64 - base.len()
+        let buf = std.bytes.Bytes.with_capacity(base.len() + pad_len)
+        buf.push_str(base)
+        let i = 0u64
+        while i < pad_len {
+            buf.push_byte(' ')
+            i += 1u64
+        }
+        write_file_mode(idx_path, buf.to_str()?, 0o600u32)?
+
+        // Normal open_existing fails at 32 MiB cap.
+        match (try pgclot.adapters.store.Store.open_existing(dir)) {
+            .Err(.Corrupt { .. }) => (),
+            .Ok(.Some(ns)) => {
+                pgclot.adapters.store.Store.close(move ns)
+                assert false
+            },
+            .Ok(.None) => assert false,
+            .Err(_) => assert false,
+        }
+
+        // Recovery open succeeds at 64 MiB cap and prune_history compacts index.json back down.
+        let rec = pgclot.adapters.store.Store.open_existing_with_limit(dir, pgclot.adapters.store.INDEX_RECOVERY_MAX_BYTES)?
+        let .Some(rs) = rec else {
+            assert false
+            return
+        }
+        defer pgclot.adapters.store.Store.close(move rs)
+        let pr = pgclot.adapters.store_ops.prune_history(mut rs, pgclot.adapters.store_ops.PruneOptions {
+            keep: .Some(0i64),
+            older_than_days: .None,
+            max_db_mb: .None,
+            include_tagged: true,
+        })?
+        assert pr.deleted_runs == 1i64
+        assert (std.sys.Fs.lstat(idx_path)?).len < 1024u64
+    }
+}

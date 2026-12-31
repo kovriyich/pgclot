@@ -1,0 +1,492 @@
+namespace pgclot_store_save_test
+
+// Real files in temp dirs (no mocks): permissions (0700/0600), symlinks, trailing slashes,
+// read-only stores, schema_version, save_run, redact-then-truncate, auto-prune, and
+// two-OS-process concurrency.
+
+priv fn mode_of(path: str) -> Option<u16> needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) {
+        .Ok(st) => .Some(st.mode & 0o777u16),
+        .Err(_) => .None,
+    }
+}
+
+priv fn kind(e: pgclot.adapters.store.StoreError) -> str {
+    match e {
+        .InvalidArgs { .. } => "InvalidArgs",
+        .InvalidTagName { .. } => "InvalidTagName",
+        .InvalidRef { .. } => "InvalidRef",
+        .NotFound { .. } => "NotFound",
+        .AmbiguousTag { .. } => "AmbiguousTag",
+        .TagAlreadyExists { .. } => "TagAlreadyExists",
+        .SchemaNewer { .. } => "SchemaNewer",
+        .RedactAllWithSave { .. } => "RedactAllWithSave",
+        .BusyTimeout { .. } => "BusyTimeout",
+        .Corrupt { .. } => "Corrupt",
+        .Io { .. } => "Io",
+    }
+}
+
+priv fn read_fx(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/${name}")?
+}
+
+priv fn analyze(raw: str, sql: Option<str>) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
+    let opts = pgclot_core.AnalyzeOptions.default()
+    opts.sql = sql.clone()
+    pgclot_core.analyze_input(raw, opts)?
+}
+
+priv fn mk_req(
+    a: pgclot_core.model.AnalysisResult,
+    raw: str,
+    sql: str,
+    tag: Option<str>,
+    force: bool,
+    mode: pgclot_core.redact.RedactMode,
+    max_runs: i64,
+    max_mb: i64,
+) -> pgclot.adapters.store.SaveRequest {
+    pgclot.adapters.store.SaveRequest {
+        analysis: a.clone(),
+        raw_input: raw.clone(),
+        sample_sql: sql.clone(),
+        source: "file",
+        label: "lbl",
+        git_rev: "abc123",
+        tag: tag.clone(),
+        force_tag: force,
+        redact_mode: mode,
+        max_runs: max_runs,
+        max_db_mb: max_mb,
+    }
+}
+
+priv fn simple_req(a: pgclot_core.model.AnalysisResult, raw: str, tag: Option<str>, force: bool) -> pgclot.adapters.store.SaveRequest {
+    mk_req(a, raw, "SELECT 1", tag, force, .None, 2000i64, 256i64)
+}
+
+priv fn open_kind(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match (try pgclot.adapters.store.Store.open(path)) {
+        .Ok(s) => {
+            pgclot.adapters.store.Store.close(move s)
+            "ok"
+        },
+        .Err(e) => kind(e),
+    }
+}
+
+priv fn open_existing_kind(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match (try pgclot.adapters.store.Store.open_existing(path)) {
+        .Ok(o) => match o {
+            .Some(s) => {
+                pgclot.adapters.store.Store.close(move s)
+                "some"
+            },
+            .None => "none",
+        },
+        .Err(e) => kind(e),
+    }
+}
+
+priv fn payload_ascii(n: u64) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(n)
+    for _ in 0..n {
+        b.push_byte(120u8)
+    }
+    b.to_str()?
+}
+
+priv fn payload_utf8_2byte(chars: u64) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.with_capacity(chars * 2u64)
+    for _ in 0..chars {
+        b.push_str("é")
+    }
+    b.to_str()?
+}
+
+priv fn write_file_mode(path: str, content: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, mode)?
+    let wres: std.Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(f, std.bytes.of_str(content).view_of())?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match wres {
+        .Ok(_) => std.sys.AtomicFile.commit_durable(move f, std.os.SyncMode.Ordered)?,
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        },
+    }
+}
+
+priv fn set_mode_path(path: str, mode: u32, _is_dir: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadNonBlockNoFollow, mode)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, mode)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. init, paths, permissions, symlinks, trailing slashes
+// ---------------------------------------------------------------------------------------------
+
+test "init: nested dirs 0700, index.json & .lock 0600, schema v1 without normalized_json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-init-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/sub/nested/history"
+        let store = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move store)
+
+        assert mode_of(dir) == .Some(0o700u16)
+        assert mode_of("${dir}/blobs") == .Some(0o700u16)
+        assert mode_of("${dir}/index.json") == .Some(0o600u16)
+        assert mode_of("${dir}/.lock") == .Some(0o600u16)
+
+        let idx_text = std.sys.Fs.read_text("${dir}/index.json")?
+        assert std.text.contains(idx_text, "\"schema_version\":1")
+        assert std.text.contains(idx_text, "\"next_run_id\":1")
+        assert !std.text.contains(idx_text, "normalized_json")
+
+        // Re-open takes fast path cleanly.
+        assert open_kind(dir) == "ok"
+        assert open_existing_kind(dir) == "some"
+    }
+}
+
+test "init: regular file at history path -> Io (not a directory)" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-file-")?
+        defer t.close_quiet()
+        let f = "${t.path()}/history.db"
+        write_file_mode(f, "not a dir", 0o600u32)?
+        assert open_kind(f) == "Io"
+        assert open_existing_kind(f) == "Io"
+    }
+}
+
+test "init: symlinks rejected on history dir (with/without trailing slash), blobs/, index.json, .lock" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-sym-")?
+        defer t.close_quiet()
+
+        let real_dir = "${t.path()}/real"
+        std.sys.Fs.create_dir_mode(real_dir, 0o700u32)?
+        let link_dir = "${t.path()}/link"
+        std.sys.Fs.symlink(real_dir, link_dir)?
+        assert open_kind(link_dir) == "Io"
+        assert open_existing_kind(link_dir) == "Io"
+        assert open_kind("${link_dir}/") == "Io"
+        assert open_existing_kind("${link_dir}/") == "Io"
+
+        // Symlinked blobs/ rejected on both open and open_existing.
+        let d2 = "${t.path()}/d2"
+        assert open_kind(d2) == "ok"
+        let decoy_dir = "${t.path()}/decoy_dir"
+        std.sys.Fs.create_dir_mode(decoy_dir, 0o700u32)?
+        std.sys.Fs.remove("${d2}/blobs")?
+        std.sys.Fs.symlink(decoy_dir, "${d2}/blobs")?
+        assert open_kind(d2) == "Io"
+        assert open_existing_kind(d2) == "Io"
+
+        // Symlinked index.json rejected.
+        let d3 = "${t.path()}/d3"
+        assert open_kind(d3) == "ok"
+        let decoy_file = "${t.path()}/decoy_file"
+        write_file_mode(decoy_file, "{\"schema_version\":1,\"next_run_id\":1,\"queries\":[],\"runs\":[],\"tags\":[]}", 0o600u32)?
+        std.sys.Fs.remove("${d3}/index.json")?
+        std.sys.Fs.symlink(decoy_file, "${d3}/index.json")?
+        assert open_kind(d3) == "Io"
+        assert open_existing_kind(d3) == "Io"
+
+        // Symlinked .lock rejected.
+        let d4 = "${t.path()}/d4"
+        assert open_kind(d4) == "ok"
+        std.sys.Fs.remove("${d4}/.lock")?
+        std.sys.Fs.symlink(decoy_file, "${d4}/.lock")?
+        assert open_kind(d4) == "Io"
+        assert open_existing_kind(d4) == "Io"
+    }
+}
+
+test "open tightens loosened 0644 index.json/.lock and 0755 dirs; open_existing does not touch disk" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-mode-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        assert open_kind(dir) == "ok"
+
+        set_mode_path("${dir}/index.json", 0o644u32, false)?
+        set_mode_path("${dir}/.lock", 0o644u32, false)?
+        set_mode_path("${dir}/blobs", 0o755u32, true)?
+        set_mode_path(dir, 0o755u32, true)?
+
+        // open_existing must NOT chmod or create anything.
+        assert open_existing_kind(dir) == "some"
+        assert mode_of("${dir}/index.json") == .Some(0o644u16)
+        assert mode_of("${dir}/.lock") == .Some(0o644u16)
+
+        // open tightens everything back to 0700 / 0600.
+        assert open_kind(dir) == "ok"
+        assert mode_of(dir) == .Some(0o700u16)
+        assert mode_of("${dir}/blobs") == .Some(0o700u16)
+        assert mode_of("${dir}/index.json") == .Some(0o600u16)
+        assert mode_of("${dir}/.lock") == .Some(0o600u16)
+    }
+}
+
+test "read-only store without .lock: open_existing and list_runs succeed without creating .lock" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-ro-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/ro"
+        assert open_kind(dir) == "ok"
+        std.sys.Fs.remove("${dir}/.lock")?
+        set_mode_path("${dir}/index.json", 0o400u32, false)?
+        set_mode_path(dir, 0o500u32, true)?
+
+        let rows = pgclot.adapters.store_ops.list_runs_at_path(dir, pgclot.adapters.store_ops.ListRunsFilter.default())?
+        assert rows.is_empty()
+        assert mode_of("${dir}/.lock").is_none()
+
+        // Restore write permission so TempDir cleanup can remove it.
+        set_mode_path(dir, 0o700u32, true)?
+        set_mode_path("${dir}/index.json", 0o600u32, false)?
+    }
+}
+
+test "open normalizes 0400 index.json back to 0600" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-0400-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        assert open_kind(dir) == "ok"
+        set_mode_path("${dir}/index.json", 0o400u32, false)?
+        assert mode_of("${dir}/index.json") == .Some(0o400u16)
+        assert open_kind(dir) == "ok"
+        assert mode_of("${dir}/index.json") == .Some(0o600u16)
+    }
+}
+
+test "save_run rejects stored_raw larger than HARD_MAX_INPUT_BYTES before writing" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-rawcap-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        let raw = read_fx("01_simple_seq_vs_idx.json")?
+        let a = analyze(raw, .None)?
+        let too_big = payload_ascii(pgclot_core.model.HARD_MAX_INPUT_BYTES + 1u64)?
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+        let r = try pgclot.adapters.store.save_run(mut s, mk_req(a, too_big, "", .None, false, .None, 2000i64, 256i64))
+        assert r is .Err(.InvalidArgs { .. })
+        assert mode_of("${dir}/blobs/1.plan").is_none()
+        let idx = pgclot.adapters.store.read_index(dir)?
+        assert idx.runs.is_empty()
+    }
+}
+
+test "resolve_db_path / resolve_max_db_mb: precedence and validation" {
+    provide { std.sys.Host } {
+        let e1 = try pgclot.adapters.store.resolve_db_path(.Some(""))
+        assert e1 is .Err(_)
+        let e2 = try pgclot.adapters.store.resolve_db_path(.Some("   "))
+        assert e2 is .Err(_)
+        assert (pgclot.adapters.store.resolve_db_path(.Some("x/hist"))?) == "x/hist"
+        let p = std.sys.EnvPatch.new()
+        p = std.sys.EnvPatch.set(move p, "PGCLOT_DB", "/tmp/from-env")?
+        p = std.sys.EnvPatch.set(move p, "PGCLOT_MAX_DB_MB", "abc")?
+        provide { std.sys.Env.Overlay(p) } {
+            assert (pgclot.adapters.store.resolve_db_path(.None)?) == "/tmp/from-env"
+            assert (pgclot.adapters.store.resolve_db_path(.Some("cli"))?) == "cli"
+            let bad = try pgclot.adapters.store.resolve_max_db_mb(.None)
+            assert bad is .Err(.InvalidArgs { .. })
+            assert (pgclot.adapters.store.resolve_max_db_mb(.Some(7i64))?) == 7i64
+        }
+        let zero = try pgclot.adapters.store.resolve_max_db_mb(.Some(0i64))
+        assert zero is .Err(.InvalidArgs { .. })
+        let huge = try pgclot.adapters.store.resolve_max_db_mb(.Some(1_048_577i64))
+        assert huge is .Err(.InvalidArgs { .. })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. schema_version & index invariants
+// ---------------------------------------------------------------------------------------------
+
+test "schema_version > 1 -> SchemaNewer before field parsing; bad values -> Corrupt" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-schema-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        assert open_kind(dir) == "ok"
+
+        // Even with unknown/missing v2 fields, schema_version > 1 must fail as SchemaNewer.
+        write_file_mode("${dir}/index.json", "{\"schema_version\":2,\"future_field\":true}", 0o600u32)?
+        assert open_kind(dir) == "SchemaNewer"
+        assert open_existing_kind(dir) == "SchemaNewer"
+
+        write_file_mode("${dir}/index.json", "{\"schema_version\":\"abc\"}", 0o600u32)?
+        assert open_kind(dir) == "Corrupt"
+        assert open_existing_kind(dir) == "Corrupt"
+
+        write_file_mode("${dir}/index.json", "{\"schema_version\":0,\"next_run_id\":1,\"queries\":[],\"runs\":[],\"tags\":[]}", 0o600u32)?
+        assert open_kind(dir) == "Corrupt"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. save_run, redact-then-truncate, tags, auto-prune warnings
+// ---------------------------------------------------------------------------------------------
+
+test "save_run writes 0600 blob, redacts before 8 KiB UTF-8 truncation, and handles tags/--force" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-save-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/history"
+        let raw = read_fx("01_simple_seq_vs_idx.json")?
+        let a = analyze(raw, .Some("SELECT * FROM orders WHERE email = 'secret@example.com'"))?
+
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+
+        // Build SQL > 8 KiB containing a secret literal after 8 KiB.
+        let long_sql: str = "SELECT '"
+        long_sql.push(payload_utf8_2byte(4100u64)?)
+        long_sql.push("' FROM orders")
+
+        let res1 = pgclot.adapters.store.save_run(mut s, mk_req(a, raw, long_sql, .Some("base"), false, .LiteralsOnly, 2000i64, 256i64))?
+        assert res1.run_id == 1i64
+        assert mode_of("${dir}/blobs/1.plan") == .Some(0o600u16)
+
+        let idx = pgclot.adapters.store.read_index(dir)?
+        assert idx.queries.len() == 1u64
+        assert idx.queries[0u64].sample_sql.len() <= 8192u64
+        assert std.text.is_char_boundary(idx.queries[0u64].sample_sql, idx.queries[0u64].sample_sql.len())
+
+        // Duplicate tag without --force fails; with --force succeeds.
+        let dup = try pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .Some("base"), false))
+        assert dup is .Err(.TagAlreadyExists { .. })
+        let res2 = pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .Some("base"), true))?
+        assert res2.run_id == 2i64
+    }
+}
+
+test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-prune-")?
+        defer t.close_quiet()
+        let raw = read_fx("01_simple_seq_vs_idx.json")?
+        let a = analyze(raw, .None)?
+
+        // Case 1: single run alone exceeds --max-db-mb.
+        let s1 = pgclot.adapters.store.Store.open("${t.path()}/c1")?
+        defer pgclot.adapters.store.Store.close(move s1)
+        let huge = payload_ascii(1_200_000u64)?
+        let r1 = pgclot.adapters.store.save_run(mut s1, mk_req(a, huge, "", .None, false, .None, 2000i64, 1i64))?
+        assert r1.warnings.len() == 1u64
+        assert r1.warnings[0u64].contains("alone exceeds")
+
+        // Case 2: untagged run together with tagged runs exceeds --max-db-mb.
+        let s2 = pgclot.adapters.store.Store.open("${t.path()}/c2")?
+        defer pgclot.adapters.store.Store.close(move s2)
+        let big = payload_ascii(600_000u64)?
+        let _ = pgclot.adapters.store.save_run(mut s2, mk_req(a, big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
+        let r2 = pgclot.adapters.store.save_run(mut s2, mk_req(a, big, "", .None, false, .None, 2000i64, 1i64))?
+        assert r2.warnings.len() == 1u64
+        assert r2.warnings[0u64].contains("together with tagged runs")
+
+        // Case 3: all remaining runs are tagged.
+        let s3 = pgclot.adapters.store.Store.open("${t.path()}/c3")?
+        defer pgclot.adapters.store.Store.close(move s3)
+        let _ = pgclot.adapters.store.save_run(mut s3, mk_req(a, big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
+        let r3 = pgclot.adapters.store.save_run(mut s3, mk_req(a, big, "", .Some("t2"), false, .None, 2000i64, 1i64))?
+        assert r3.warnings.len() == 1u64
+        assert r3.warnings[0u64].contains("all remaining runs are tagged")
+
+        // max_runs prunes oldest untagged and deletes its blob.
+        let s4 = pgclot.adapters.store.Store.open("${t.path()}/c4")?
+        defer pgclot.adapters.store.Store.close(move s4)
+        let _ = pgclot.adapters.store.save_run(mut s4, simple_req(a, raw, .None, false))?
+        let _ = pgclot.adapters.store.save_run(mut s4, simple_req(a, raw, .None, false))?
+        let r4 = pgclot.adapters.store.save_run(mut s4, mk_req(a, raw, "", .None, false, .None, 2i64, 256i64))?
+        assert r4.pruned_runs == 1i64
+        assert mode_of("${t.path()}/c4/blobs/1.plan").is_none()
+        assert mode_of("${t.path()}/c4/blobs/3.plan") == .Some(0o600u16)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Two-OS-process concurrency (self re-exec)
+// ---------------------------------------------------------------------------------------------
+
+priv fn worker_one_save(dir: str, a: pgclot_core.model.AnalysisResult, raw: str) needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let s = pgclot.adapters.store.Store.open(dir)?
+    defer pgclot.adapters.store.Store.close(move s)
+    let _ = pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .None, false))?
+}
+
+priv fn worker_run(dir: str, iters: u64) needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError, std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
+    let raw = read_fx("01_simple_seq_vs_idx.json")?
+    let a = analyze(raw, .None)?
+    let i = 0u64
+    while i < iters {
+        worker_one_save(dir, a, raw)?
+        let _ = pgclot.adapters.store_ops.list_runs_at_path(dir, pgclot.adapters.store_ops.ListRunsFilter.default())?
+        i += 1u64
+    }
+}
+
+test "two OS processes concurrently open, save, and list without corruption" {
+    provide { std.sys.Host } {
+        let flag = std.sys.Env.var_non_empty("PGCLOT_STORE_WORKER_DIR")
+        if flag is .Some(dir) {
+            worker_run(dir, 10u64)?
+            return
+        }
+        let t = std.r#test.TempDir.with_prefix("pgclot-store-proc-")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/hist"
+        let exe = std.sys.Process.self_path()?
+        let test_args = std.os.args()
+        let cmd1 = std.sys.command(exe)
+        for a in test_args {
+            std.sys.arg(mut cmd1, a)
+        }
+        cmd1.env = .Some(["PGCLOT_STORE_WORKER_DIR=${dir}"])
+        let cmd2 = std.sys.command(exe)
+        for a in test_args {
+            std.sys.arg(mut cmd2, a)
+        }
+        cmd2.env = .Some(["PGCLOT_STORE_WORKER_DIR=${dir}"])
+
+        let c1 = std.sys.spawn_io(cmd1, std.sys.SpawnOptions.piped())?
+        let c2 = try {
+            std.sys.spawn_io(cmd2, std.sys.SpawnOptions.piped())?
+        } catch {
+            e => {
+                std.sys.IoChild.abort(move c1)
+                fail e
+            },
+        }
+        let o1 = try {
+            std.sys.IoChild.close(move c1)?
+        } catch {
+            e => {
+                std.sys.IoChild.abort(move c2)
+                fail e
+            },
+        }
+        let o2 = std.sys.IoChild.close(move c2)?
+        assert o1.status is std.sys.Exit.Code { code: 0u8 }
+        assert o2.status is std.sys.Exit.Code { code: 0u8 }
+
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+        let idx = pgclot.adapters.store.read_index(dir)?
+        assert idx.runs.len() == 20u64
+        assert idx.next_run_id == 21i64
+    }
+}

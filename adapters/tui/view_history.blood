@@ -14,7 +14,7 @@ pub enum HistoryLoadStatus {
 }
 
 pub struct HistoryViewState {
-    pub all_runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>,
+    pub all_runs: Vec<pgclot.adapters.store_ops.RunSummaryRow>,
     pub load_status: HistoryLoadStatus,
     pub filtered_indices: Vec<u64>,
     pub filter_query: str,
@@ -41,18 +41,18 @@ pub fn HistoryViewState.empty() -> HistoryViewState {
     }
 }
 
-pub fn HistoryViewState.from_runs(move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) -> HistoryViewState {
+pub fn HistoryViewState.from_runs(move runs: Vec<pgclot.adapters.store_ops.RunSummaryRow>) -> HistoryViewState {
     let s = HistoryViewState.empty()
     s.load(move runs)
     s
 }
 
-priv fn hay_of(r: pgclot.adapters.store_bsqlite_ops.RunSummaryRow) -> str {
+priv fn hay_of(r: pgclot.adapters.store_ops.RunSummaryRow) -> str {
     "#${r.id} ${r.query_fingerprint} ${r.fp_source.as_str()} ${std.text.join(r.tags, " ")} ${r.label} ${r.pg_version} ${r.git_rev}"
 }
 
 /// Replaces the run list (keeps marks, resets cursor).
-pub fn HistoryViewState.load(mut s: HistoryViewState, move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) {
+pub fn HistoryViewState.load(mut s: HistoryViewState, move runs: Vec<pgclot.adapters.store_ops.RunSummaryRow>) {
     s.all_runs = runs
     s.load_status = HistoryLoadStatus.Loaded
     s.selected_idx = 0u64
@@ -296,7 +296,7 @@ priv fn display(s: HistoryViewState) -> Vec<(bool, u64)> {
     out
 }
 
-priv fn run_row(s: HistoryViewState, r: pgclot.adapters.store_bsqlite_ops.RunSummaryRow, selected: bool, cols: u64, show_fp: bool) -> pgclot.adapters.tui.text.Line {
+priv fn run_row(s: HistoryViewState, r: pgclot.adapters.store_ops.RunSummaryRow, selected: bool, cols: u64, show_fp: bool) -> pgclot.adapters.tui.text.Line {
     let t = pgclot.adapters.tui.text.Line.new()
     if selected {
         t.add_bold("▎", pgclot.adapters.tui.text.C_BLOOD)

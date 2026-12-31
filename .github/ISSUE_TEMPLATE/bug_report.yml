@@ -31,7 +31,7 @@ body:
         - Interactive TUI (open)
         - Standalone HTML viewer (--web / export --format html)
         - psql runner (run)
-        - History database (history)
+        - History directory (history)
         - Install / Build from source / Homebrew
     validations:
       required: true
@@ -40,7 +40,7 @@ body:
     attributes:
       label: Environment
       description: OS, architecture, PostgreSQL version (14-18), and `pgclot --version`.
-      placeholder: macOS 15 arm64, PostgreSQL 17.2, pgclot 1.0.0
+      placeholder: macOS 15 arm64, PostgreSQL 17.2, pgclot 2.0.0
     validations:
       required: true
   - type: textarea

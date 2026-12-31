@@ -8,11 +8,11 @@ namespace pgclot.adapters.cli
 // "explicitly passed" state matters (`--max-*-regression`) are `Option<f64>`: `None` means the
 // user did not pass the flag, so no default can masquerade as an explicit value.
 
-pub const VERSION_TEXT: str = "pgclot 1.0.0"
+pub const VERSION_TEXT: str = "pgclot 2.0.0"
 
 pub const ROOT_HELP: str = "pgclot - PostgreSQL EXPLAIN plan analyzer\n\nUsage:\n  pgclot [FILE]\n  pgclot <command> [options]\n\nCommands:\n  analyze   Analyze an EXPLAIN plan (FORMAT JSON or plain text)\n  run       Run EXPLAIN through psql and analyze it\n  diff      Compare two plans (supports --ci gating)\n  open      Open a plan or a diff in the TUI\n  history   Manage saved runs (save/list/show/diff/tag/prune)\n  export    Export a plan or a diff as html, md or json\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes: 0 ok, 1 CI gate failed, 2 invalid input or flags."
 
-pub const HISTORY_HELP: str = "pgclot history - manage saved runs\n\nUsage: pgclot history <command> [options]\n\nCommands:\n  save   Save a plan into the history database\n  list   List saved runs\n  show   Show a saved run\n  diff   Diff two saved runs (same flags as `pgclot diff`)\n  tag    Assign a tag to a saved run\n  prune  Delete old runs\n\nUse `pgclot history <command> --help` for details."
+pub const HISTORY_HELP: str = "pgclot history - manage saved runs\n\nUsage: pgclot history <command> [options]\n\nCommands:\n  save   Save a plan into the history directory\n  list   List saved runs\n  show   Show a saved run\n  diff   Diff two saved runs (same flags as `pgclot diff`)\n  tag    Assign a tag to a saved run\n  prune  Delete old runs\n\nUse `pgclot history <command> --help` for details."
 
 // ---------------------------------------------------------------------------------------------
 // Derived command structs
@@ -33,7 +33,7 @@ pub struct AnalyzeArgs {
     redact: bool,
     @cli.Command(help: "Redact all identifiers and literals")
     redact_all: bool,
-    @cli.Command(help: "Save the run into the history database")
+    @cli.Command(help: "Save the run into the history directory")
     save: bool,
     @cli.Command(help: "Tag for the saved run (needs --save)", value_name: "NAME")
     tag: Option<str>,
@@ -49,7 +49,7 @@ pub struct AnalyzeArgs {
     tui: bool,
     @cli.Command(help: "Render HTML and open it in a browser")
     web: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "History size limit in MiB (needs --save; env: PGCLOT_MAX_DB_MB)", value_name: "MIB")
     max_db_mb: Option<i64>,
@@ -103,7 +103,7 @@ pub struct RunArgs {
     redact: bool,
     @cli.Command(help: "Redact all identifiers and literals")
     redact_all: bool,
-    @cli.Command(help: "Save the run into the history database")
+    @cli.Command(help: "Save the run into the history directory")
     save: bool,
     @cli.Command(help: "Tag for the saved run (needs --save)", value_name: "NAME")
     tag: Option<str>,
@@ -117,7 +117,7 @@ pub struct RunArgs {
     tui: bool,
     @cli.Command(help: "Render HTML and open it in a browser")
     web: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "History size limit in MiB (needs --save; env: PGCLOT_MAX_DB_MB)", value_name: "MIB")
     max_db_mb: Option<i64>,
@@ -172,7 +172,7 @@ pub struct DiffArgs {
     tui: bool,
     @cli.Command(help: "Render HTML and open it in a browser")
     web: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "Input size limit in MiB (max 64)", default: "16", value_name: "MIB")
     max_input_mb: i64,
@@ -193,7 +193,7 @@ pub struct OpenArgs {
     redact: bool,
     @cli.Command(help: "Redact all identifiers and literals")
     redact_all: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
     fp: Option<str>,
@@ -218,7 +218,7 @@ pub struct ExportArgs {
     redact_all: bool,
     @cli.Command(help: "Token budget for JSON output (min 200)", value_name: "TOKENS")
     budget: Option<i64>,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
     fp: Option<str>,
@@ -231,7 +231,7 @@ pub struct ExportArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "save", about: "Save a plan into the history database")
+@cli.Command(name: "save", about: "Save a plan into the history directory")
 pub struct HistorySaveArgs {
     @cli.Command(positional: true, help: "Plan file, or - for stdin", value_name: "FILE")
     file: Option<str>,
@@ -249,7 +249,7 @@ pub struct HistorySaveArgs {
     redact: bool,
     @cli.Command(help: "Rejected: history never stores --redact-all data")
     redact_all: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "History size limit in MiB (env: PGCLOT_MAX_DB_MB)", value_name: "MIB")
     max_db_mb: Option<i64>,
@@ -268,7 +268,7 @@ pub struct HistoryListArgs {
     limit: i64,
     @cli.Command(help: "table|json (default: table)", value_name: "FMT")
     format: Option<str>,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "Use 7-bit ASCII only")
     ascii: bool,
@@ -295,7 +295,7 @@ pub struct HistoryShowArgs {
     redact: bool,
     @cli.Command(help: "Redact all identifiers and literals")
     redact_all: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
     fp: Option<str>,
@@ -314,7 +314,7 @@ pub struct HistoryTagArgs {
     name: str,
     @cli.Command(help: "Move the tag if it already exists")
     force: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
     @cli.Command(help: "Fingerprint filter for @tag/prev/latest", value_name: "FP")
     fp: Option<str>,
@@ -331,7 +331,7 @@ pub struct HistoryPruneArgs {
     max_db_mb: Option<i64>,
     @cli.Command(help: "Also delete tagged runs")
     include_tagged: bool,
-    @cli.Command(help: "Path to history.db (env: PGCLOT_DB)", value_name: "PATH")
+    @cli.Command(help: "Path to history directory (env: PGCLOT_DB)", value_name: "PATH")
     db: Option<str>,
 }
 

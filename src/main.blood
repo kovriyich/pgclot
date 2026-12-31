@@ -1,6 +1,6 @@
 namespace pgclot
 
-// `pgclot` 1.0.0 entry point. The three `CommandOutcome.LaunchTui*` variants are handed to the TUI
+// `pgclot` 2.0.0 entry point. The three `CommandOutcome.LaunchTui*` variants are handed to the TUI
 // adapter (`adapters/tui/app.blood`) by `dispatch_tui`; everything else is a plain exit code.
 
 priv fn dispatch_tui(move outcome: pgclot.adapters.cli_commands.CommandOutcome) -> u8 needs {

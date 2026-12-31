@@ -59,7 +59,7 @@ pub struct DiffRequest {
     pub redact: pgclot_core.redact.RedactMode,
 }
 
-pub fn core_version() -> str { "1.0.0" }
+pub fn core_version() -> str { "2.0.0" }
 
 pub fn analyze_input(
     raw_input: str,

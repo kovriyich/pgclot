@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TAG="v1.0.0"
+TAG="v2.0.0"
 TARGET=""
 OUT_DIR="dist"
 SKIP_BUILD=0
@@ -110,8 +110,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
             exit 1
             ;;
     esac
-    echo "package-release: building pgclot with --opt z --lto full..." >&2
-    "$BLOOD_BIN" build --opt z --lto full
+    echo "package-release: building pgclot with --opt s --lto full..." >&2
+    "$BLOOD_BIN" build --opt s --lto full
     echo "package-release: running blood check..." >&2
     "$BLOOD_BIN" check
 else

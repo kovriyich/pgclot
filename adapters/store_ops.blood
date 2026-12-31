@@ -1,0 +1,1091 @@
+namespace pgclot.adapters.store_ops
+
+// `<ref>` resolution, on-the-fly hydration, `history list/tag/prune` on top of
+// the pure-Blood `pgclot.adapters.store`.
+
+@derive(Eq)
+pub enum ParsedRef {
+    Stdin,
+    FilePath { path: str },
+    RunId { id: i64 },
+    Tagged { fp: Option<str>, tag: str },
+    Latest,
+    Prev,
+}
+
+pub struct RunSummaryRow {
+    pub id: i64,
+    pub query_fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+    pub tags: Vec<str>,
+    pub label: str,
+    pub pg_version: str,
+    pub git_rev: str,
+    pub source: str,
+    pub input_format: str,
+    pub created_at_ns: i64,
+    pub is_analyzed: bool,
+    pub execution_ms: f64,
+    pub planning_ms: f64,
+    pub total_buffers: i64,
+    pub shared_read_blocks: i64,
+    pub temp_written_blocks: i64,
+    pub max_row_skew: f64,
+    pub node_count: i64,
+    pub critical_advice_count: i64,
+}
+
+pub struct ListRunsFilter {
+    pub fp: Option<str>,
+    pub tag: Option<str>,
+    pub limit: i64,
+}
+
+pub fn ListRunsFilter.default() -> ListRunsFilter {
+    ListRunsFilter { fp: .None, tag: .None, limit: 50i64 }
+}
+
+@derive(Copy)
+pub struct PruneOptions {
+    pub keep: Option<i64>,
+    pub older_than_days: Option<i64>,
+    pub max_db_mb: Option<i64>,
+    pub include_tagged: bool,
+}
+
+pub struct PruneResult {
+    pub deleted_runs: i64,
+    pub deleted_tags: i64,
+    pub deleted_queries: i64,
+    pub deleted_live_bytes: i64,
+    pub remaining_live_bytes: i64,
+    pub warnings: Vec<str>,
+}
+
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
+priv fn invalid_args(m: str) -> pgclot.adapters.store.StoreError {
+    pgclot.adapters.store.StoreError.InvalidArgs { message: m.clone() }
+}
+
+priv fn invalid_ref(raw: str, message: str) -> pgclot.adapters.store.StoreError {
+    pgclot.adapters.store.StoreError.InvalidRef { raw: raw.clone(), message: message.clone() }
+}
+
+priv fn not_found(message: str) -> pgclot.adapters.store.StoreError {
+    pgclot.adapters.store.StoreError.NotFound { message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure classification (no store, no Fs)
+// ---------------------------------------------------------------------------------------------
+
+pub fn classify_ref(raw: str) -> ParsedRef fails { pgclot.adapters.store.StoreError } {
+    if raw.is_empty() {
+        fail invalid_ref(raw, "empty reference")
+    }
+    if raw == "-" {
+        return .Stdin
+    }
+    if raw.byte(0u64) == '#' {
+        let n = raw.len()
+        if n < 2u64 {
+            fail invalid_ref(raw, "expected #<id> with a positive integer id")
+        }
+        let i = 1u64
+        while i < n {
+            let c = raw.byte(i)
+            if c < '0' || c > '9' {
+                fail invalid_ref(raw, "expected #<id> with a positive integer id")
+            }
+            i += 1u64
+        }
+        let digits = raw[1u64..n].clone()
+        let id = try {
+            std.num.parse_i64(digits)?
+        } catch {
+            _ => fail invalid_ref(raw, "run id is out of range"),
+        }
+        if id <= 0i64 {
+            fail invalid_ref(raw, "run id must be > 0")
+        }
+        return .RunId { id: id }
+    }
+    if raw.byte(0u64) == '@' {
+        let n = raw.len()
+        if n < 2u64 {
+            fail invalid_ref(raw, "expected @<tag> or @<fp>:<tag>")
+        }
+        let rest = raw[1u64..n].clone()
+        let colon: Option<u64> = .None
+        let i = 0u64
+        while i < rest.len() && colon.is_none() {
+            if rest.byte(i) == ':' {
+                colon = .Some(i)
+            }
+            i += 1u64
+        }
+        if colon is .Some(ci) {
+            let fp = rest[0u64..ci].clone()
+            let tag = rest[(ci + 1u64)..rest.len()].clone()
+            if fp.is_empty() {
+                fail invalid_ref(raw, "empty fingerprint in @<fp>:<tag>")
+            }
+            let j = 0u64
+            while j < fp.len() {
+                let c = fp.byte(j)
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                    fail invalid_ref(raw, "whitespace in fingerprint")
+                }
+                j += 1u64
+            }
+            try {
+                pgclot.adapters.store.validate_tag_name(tag)?
+            } catch {
+                _ => fail invalid_ref(raw, "invalid tag name in @<fp>:<tag>"),
+            }
+            return .Tagged { fp: .Some(fp), tag: tag }
+        }
+        try {
+            pgclot.adapters.store.validate_tag_name(rest)?
+        } catch {
+            _ => fail invalid_ref(raw, "invalid tag name in @<tag>"),
+        }
+        return .Tagged { fp: .None, tag: rest }
+    }
+    if raw == "latest" {
+        return .Latest
+    }
+    if raw == "prev" {
+        return .Prev
+    }
+    .FilePath { path: raw.clone() }
+}
+
+pub fn is_db_ref(parsed: ParsedRef) -> bool {
+    match parsed {
+        .Stdin => false,
+        .FilePath { .. } => false,
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// In-memory index resolution helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_hex_str(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.into_str_lossy()
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_run_desc(a: pgclot.adapters.store.RunRecord, b: pgclot.adapters.store.RunRecord) -> Ordering {
+    if a.created_at_ns > b.created_at_ns {
+        .Less
+    } else if a.created_at_ns < b.created_at_ns {
+        .Greater
+    } else if a.id > b.id {
+        .Less
+    } else if a.id < b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_run_asc(a: pgclot.adapters.store.RunRecord, b: pgclot.adapters.store.RunRecord) -> Ordering {
+    if a.created_at_ns < b.created_at_ns {
+        .Less
+    } else if a.created_at_ns > b.created_at_ns {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_ambig_desc(a: pgclot.adapters.store.AmbiguousTagCandidate, b: pgclot.adapters.store.AmbiguousTagCandidate) -> Ordering {
+    if a.created_at_ns > b.created_at_ns {
+        .Less
+    } else if a.created_at_ns < b.created_at_ns {
+        .Greater
+    } else if a.run_id > b.run_id {
+        .Less
+    } else if a.run_id < b.run_id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn find_query_fp_source(idx: pgclot.adapters.store.Index, fp: str) -> pgclot_core.model.FpSource fails { pgclot.adapters.store.StoreError } {
+    for q in idx.queries {
+        if q.fingerprint == fp {
+            return q.fp_source
+        }
+    }
+    fail pgclot.adapters.store.StoreError.Corrupt { message: "query '${fp}' missing from index" }
+}
+
+priv fn find_run_index(idx: pgclot.adapters.store.Index, run_id: i64) -> Option<u64> {
+    let i = 0u64
+    while i < idx.runs.len() {
+        if idx.runs[i].id == run_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn resolve_fp_prefix_in_index(
+    idx: pgclot.adapters.store.Index,
+    fp_input: str,
+) -> Option<str> fails { pgclot.adapters.store.StoreError } {
+    if fp_input.is_empty() {
+        return .None
+    }
+    for q in idx.queries {
+        if q.fingerprint == fp_input {
+            return .Some(q.fingerprint.clone())
+        }
+    }
+    if !is_hex_str(fp_input) || fp_input.len() > 16u64 {
+        return .None
+    }
+    let pfx = lower_ascii(fp_input)
+    let matches: Vec<str> = []
+    if pfx.len() == 16u64 {
+        for q in idx.queries {
+            if q.fingerprint == pfx {
+                matches.push(q.fingerprint.clone())
+            }
+        }
+    } else {
+        for q in idx.queries {
+            if q.fingerprint.starts_with(pfx) {
+                matches.push(q.fingerprint.clone())
+            }
+        }
+    }
+    if matches.is_empty() {
+        return .None
+    }
+    if matches.len() == 1u64 {
+        return .Some(matches[0u64].clone())
+    }
+    matches.sort_by(cmp_str_asc)
+    let preview: Vec<str> = []
+    let shown = if matches.len() < 5u64 { matches.len() } else { 5u64 }
+    let i = 0u64
+    while i < shown {
+        preview.push(matches[i].clone())
+        i += 1u64
+    }
+    let suffix = if matches.len() > shown { ", ..." } else { "" }
+    fail invalid_args("ambiguous fingerprint prefix '${fp_input}' matches ${matches.len()} queries (${std.text.join(preview, ", ")}${suffix}); specify more hex characters")
+}
+
+priv fn tag_lookup_in_index(idx: pgclot.adapters.store.Index, fp: str, tag: str) -> i64 fails { pgclot.adapters.store.StoreError } {
+    let resolved = resolve_fp_prefix_in_index(idx, fp)?
+    let .Some(full_fp) = resolved else {
+        fail not_found("no run tagged '${tag}' for query ${fp}")
+    }
+    for t in idx.tags {
+        if t.query_fingerprint == full_fp && t.tag == tag {
+            return t.run_id
+        }
+    }
+    fail not_found("no run tagged '${tag}' for query ${fp}")
+}
+
+priv fn ordered_run_in_index(idx: pgclot.adapters.store.Index, fp_filter: Option<str>, offset: u64, what: str) -> i64 fails { pgclot.adapters.store.StoreError } {
+    let filtered: Vec<pgclot.adapters.store.RunRecord> = []
+    if fp_filter is .Some(fp) {
+        let resolved = resolve_fp_prefix_in_index(idx, fp)?
+        let .Some(full_fp) = resolved else {
+            fail not_found("no '${what}' run in history")
+        }
+        for r in idx.runs {
+            if r.query_fingerprint == full_fp {
+                filtered.push(r.clone())
+            }
+        }
+    } else {
+        for r in idx.runs {
+            filtered.push(r.clone())
+        }
+    }
+    if filtered.len() <= offset {
+        fail not_found("no '${what}' run in history")
+    }
+    filtered.sort_by(cmp_run_desc)
+    filtered[offset].id
+}
+
+pub fn resolve_in_index(
+    idx: pgclot.adapters.store.Index,
+    parsed: ParsedRef,
+    fp_filter: Option<str>,
+) -> i64 fails { pgclot.adapters.store.StoreError } {
+    match parsed {
+        .RunId { id } => {
+            if find_run_index(idx, id).is_none() {
+                fail not_found("run #${id} not found")
+            }
+            id
+        },
+        .Tagged { fp, tag } => {
+            if fp is .Some(f) {
+                if fp_filter is .Some(ff) {
+                    let rf = resolve_fp_prefix_in_index(idx, f)?
+                    let rff = resolve_fp_prefix_in_index(idx, ff)?
+                    match (rf, rff) {
+                        (.Some(a), .Some(b)) => {
+                            if a != b {
+                                fail invalid_args("conflicting fingerprint in @<fp>:<tag> and --fp")
+                            }
+                            return tag_lookup_in_index(idx, a, tag)?
+                        },
+                        _ => {
+                            if lower_ascii(ff) != lower_ascii(f) {
+                                fail invalid_args("conflicting fingerprint in @<fp>:<tag> and --fp")
+                            }
+                        },
+                    }
+                }
+                tag_lookup_in_index(idx, f, tag)?
+            } else if fp_filter is .Some(ff) {
+                tag_lookup_in_index(idx, ff, tag)?
+            } else {
+                let cands: Vec<pgclot.adapters.store.AmbiguousTagCandidate> = []
+                for t in idx.tags {
+                    if t.tag == tag {
+                        if find_run_index(idx, t.run_id) is .Some(ri) {
+                            let r = idx.runs[ri]
+                            cands.push(pgclot.adapters.store.AmbiguousTagCandidate {
+                                run_id: t.run_id,
+                                query_fingerprint: t.query_fingerprint.clone(),
+                                fp_source: find_query_fp_source(idx, t.query_fingerprint)?,
+                                label: r.label.clone(),
+                                created_at_ns: r.created_at_ns,
+                            })
+                        }
+                    }
+                }
+                if cands.is_empty() {
+                    fail not_found("no run tagged '${tag}'")
+                }
+                if cands.len() == 1u64 {
+                    return cands[0u64].run_id
+                }
+                cands.sort_by(cmp_ambig_desc)
+                fail pgclot.adapters.store.StoreError.AmbiguousTag { tag: tag.clone(), candidates: cands }
+            }
+        },
+        .Latest => ordered_run_in_index(idx, fp_filter, 0u64, "latest")?,
+        .Prev => ordered_run_in_index(idx, fp_filter, 1u64, "prev")?,
+        .Stdin => fail invalid_ref("-", "stdin is not a history reference"),
+        .FilePath { path } => fail invalid_ref(path, "a file path is not a history reference"),
+    }
+}
+
+priv fn tags_of_run_in_index(idx: pgclot.adapters.store.Index, run_id: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in idx.tags {
+        if t.run_id == run_id {
+            out.push(t.tag.clone())
+        }
+    }
+    out.sort_by(cmp_str_asc)
+    out
+}
+
+priv struct RawRunPayload {
+    run_id: i64,
+    fp: str,
+    fp_source: pgclot_core.model.FpSource,
+    tags: Vec<str>,
+    label: str,
+    pg_version: str,
+    raw: str,
+}
+
+priv fn hydrate_payload(
+    p: RawRunPayload,
+    redact_mode: pgclot_core.redact.RedactMode,
+) -> pgclot_core.model.AnalysisResult fails { pgclot.adapters.store.StoreError } {
+    let pgv: Option<str> = if p.pg_version != "" { .Some(p.pg_version.clone()) } else { .None }
+    let opts = pgclot_core.AnalyzeOptions {
+        sql: .None,
+        redact: redact_mode,
+        max_input_bytes: pgclot_core.model.HARD_MAX_INPUT_BYTES,
+        meta_overrides: pgclot_core.MetaContext {
+            run_id: .Some(p.run_id),
+            query_fingerprint: .Some(p.fp.clone()),
+            fp_source: .Some(p.fp_source),
+            tags: p.tags.clone(),
+            label: .Some(p.label.clone()),
+            pg_version: pgv,
+        },
+    }
+    try {
+        pgclot_core.analyze_input(p.raw, opts)?
+    } catch {
+        e => fail pgclot.adapters.store.StoreError.Corrupt { message: "stored run #${p.run_id} cannot be analysed: ${pgclot_core.model.CoreError.display(e)}" },
+    }
+}
+
+priv fn read_payload_from_index(
+    dir: str,
+    idx: pgclot.adapters.store.Index,
+    run_id: i64,
+) -> RawRunPayload needs { std.sys.Fs } fails { pgclot.adapters.store.StoreError } {
+    let .Some(ri) = find_run_index(idx, run_id) else {
+        fail not_found("run #${run_id} not found")
+    }
+    let r = idx.runs[ri]
+    let fp_source = find_query_fp_source(idx, r.query_fingerprint)?
+    let tags = tags_of_run_in_index(idx, run_id)
+    let raw = pgclot.adapters.store.read_blob_bytes(dir, run_id)?
+    RawRunPayload {
+        run_id: r.id,
+        fp: r.query_fingerprint.clone(),
+        fp_source: fp_source,
+        tags: tags,
+        label: r.label.clone(),
+        pg_version: r.pg_version.clone(),
+        raw: raw,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Public read operations (all under a single `.Shared` lock without TOCTOU)
+// ---------------------------------------------------------------------------------------------
+
+// Atomically resolves `raw` and reads the matching blob under one `.Shared` lock.
+pub fn load_ref_run(
+    mut store: pgclot.adapters.store.Store,
+    raw: str,
+    fp_filter: Option<str>,
+    redact_mode: pgclot_core.redact.RedactMode,
+) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let parsed = classify_ref(raw)?
+    if !is_db_ref(parsed) {
+        fail invalid_ref(raw, "not a history reference")
+    }
+    let dir = store.dir.clone()
+    let g = pgclot.adapters.store.lock_shared_opt(dir)?
+    let res: std.Result<RawRunPayload, pgclot.adapters.store.StoreError> = try {
+        pgclot.adapters.store.check_blobs_dir(dir)?
+        let idx = pgclot.adapters.store.read_index(dir)?
+        let run_id = resolve_in_index(idx, parsed, fp_filter)?
+        std.Result.Ok(read_payload_from_index(dir, idx, run_id)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store.unlock_opt(move g)
+    match res {
+        .Ok(p) => hydrate_payload(p, redact_mode)?,
+        .Err(e) => fail e,
+    }
+}
+
+// Atomically resolves and reads two history references against one consistent snapshot.
+pub fn load_two_runs(
+    mut store: pgclot.adapters.store.Store,
+    raw_a: str,
+    raw_b: str,
+    fp_filter: Option<str>,
+) -> (pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult) needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let pa_ref = classify_ref(raw_a)?
+    if !is_db_ref(pa_ref) {
+        fail invalid_ref(raw_a, "not a history reference")
+    }
+    let pb_ref = classify_ref(raw_b)?
+    if !is_db_ref(pb_ref) {
+        fail invalid_ref(raw_b, "not a history reference")
+    }
+    let dir = store.dir.clone()
+    let g = pgclot.adapters.store.lock_shared_opt(dir)?
+    let res: std.Result<(RawRunPayload, RawRunPayload), pgclot.adapters.store.StoreError> = try {
+        pgclot.adapters.store.check_blobs_dir(dir)?
+        let idx = pgclot.adapters.store.read_index(dir)?
+        let id_a = resolve_in_index(idx, pa_ref, fp_filter)?
+        let id_b = resolve_in_index(idx, pb_ref, fp_filter)?
+        let pa = read_payload_from_index(dir, idx, id_a)?
+        let pb = if id_a == id_b {
+            RawRunPayload {
+                run_id: pa.run_id,
+                fp: pa.fp.clone(),
+                fp_source: pa.fp_source,
+                tags: pa.tags.clone(),
+                label: pa.label.clone(),
+                pg_version: pa.pg_version.clone(),
+                raw: pa.raw.clone(),
+            }
+        } else {
+            read_payload_from_index(dir, idx, id_b)?
+        }
+        std.Result.Ok((pa, pb))
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store.unlock_opt(move g)
+    match res {
+        .Ok((pa, pb)) => (hydrate_payload(pa, .None)?, hydrate_payload(pb, .None)?),
+        .Err(e) => fail e,
+    }
+}
+
+// Atomically loads one or two runs by id under a single `.Shared` lock (for TUI).
+pub fn load_run_pair_by_id(
+    mut store: pgclot.adapters.store.Store,
+    id_a: i64,
+    id_b: Option<i64>,
+    redact_mode: pgclot_core.redact.RedactMode,
+) -> (pgclot_core.model.AnalysisResult, Option<pgclot_core.model.AnalysisResult>) needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let dir = store.dir.clone()
+    let g = pgclot.adapters.store.lock_shared_opt(dir)?
+    let res: std.Result<(RawRunPayload, Option<RawRunPayload>), pgclot.adapters.store.StoreError> = try {
+        pgclot.adapters.store.check_blobs_dir(dir)?
+        let idx = pgclot.adapters.store.read_index(dir)?
+        let pa = read_payload_from_index(dir, idx, id_a)?
+        let pb: Option<RawRunPayload> = match id_b {
+            .None => .None,
+            .Some(bid) => {
+                if bid == id_a {
+                    .Some(RawRunPayload {
+                        run_id: pa.run_id,
+                        fp: pa.fp.clone(),
+                        fp_source: pa.fp_source,
+                        tags: pa.tags.clone(),
+                        label: pa.label.clone(),
+                        pg_version: pa.pg_version.clone(),
+                        raw: pa.raw.clone(),
+                    })
+                } else {
+                    .Some(read_payload_from_index(dir, idx, bid)?)
+                }
+            },
+        }
+        std.Result.Ok((pa, pb))
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store.unlock_opt(move g)
+    match res {
+        .Ok((pa, pb)) => {
+            let a = hydrate_payload(pa, redact_mode)?
+            let b: Option<pgclot_core.model.AnalysisResult> = match pb {
+                .None => .None,
+                .Some(p) => .Some(hydrate_payload(p, redact_mode)?),
+            }
+            (a, b)
+        },
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------------------------
+
+pub fn list_runs(
+    mut store: pgclot.adapters.store.Store,
+    filter: ListRunsFilter,
+) -> Vec<RunSummaryRow> needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    if filter.limit <= 0i64 {
+        fail invalid_args("--limit must be >= 1, got ${filter.limit}")
+    }
+    let dir = store.dir.clone()
+    let g = pgclot.adapters.store.lock_shared_opt(dir)?
+    let res: std.Result<Vec<RunSummaryRow>, pgclot.adapters.store.StoreError> = try {
+        let idx = pgclot.adapters.store.read_index(dir)?
+        let out: Vec<RunSummaryRow> = []
+        let resolved_fp: Option<str> = .None
+        let missing_fp = false
+        if filter.fp is .Some(f) {
+            let match_fp = resolve_fp_prefix_in_index(idx, f)?
+            if match_fp is .Some(full_fp) {
+                resolved_fp = .Some(full_fp)
+            } else {
+                missing_fp = true
+            }
+        }
+        if !missing_fp {
+            let tag_match_ids: Option<Set<i64>> = match filter.tag {
+                .None => .None,
+                .Some(t) => {
+                    let s: Set<i64> = Set.new()
+                    for tr in idx.tags {
+                        if tr.tag == t {
+                            s.insert(tr.run_id)
+                        }
+                    }
+                    .Some(s)
+                },
+            }
+            let matched: Vec<pgclot.adapters.store.RunRecord> = []
+            for r in idx.runs {
+                let ok = true
+                if resolved_fp is .Some(f) {
+                    if r.query_fingerprint != f {
+                        ok = false
+                    }
+                }
+                if ok {
+                    if tag_match_ids is .Some(ts) {
+                        if !ts.contains(r.id) {
+                            ok = false
+                        }
+                    }
+                }
+                if ok {
+                    matched.push(r.clone())
+                }
+            }
+            matched.sort_by(cmp_run_desc)
+            let lim = filter.limit.to_u64()
+            let i = 0u64
+            while i < matched.len() && i < lim {
+                let r = matched[i]
+                let fp_source = find_query_fp_source(idx, r.query_fingerprint)?
+                let tags = tags_of_run_in_index(idx, r.id)
+                out.push(RunSummaryRow {
+                    id: r.id,
+                    query_fingerprint: r.query_fingerprint.clone(),
+                    fp_source: fp_source,
+                    tags: tags,
+                    label: r.label.clone(),
+                    pg_version: r.pg_version.clone(),
+                    git_rev: r.git_rev.clone(),
+                    source: r.source.clone(),
+                    input_format: r.input_format.clone(),
+                    created_at_ns: r.created_at_ns,
+                    is_analyzed: r.is_analyzed,
+                    execution_ms: r.execution_ms,
+                    planning_ms: r.planning_ms,
+                    total_buffers: r.total_buffers,
+                    shared_read_blocks: r.shared_read_blocks,
+                    temp_written_blocks: r.temp_written_blocks,
+                    max_row_skew: r.max_row_skew,
+                    node_count: r.node_count,
+                    critical_advice_count: r.critical_advice_count,
+                })
+                i += 1u64
+            }
+        }
+        std.Result.Ok(out)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store.unlock_opt(move g)
+    match res {
+        .Ok(rows) => rows,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn list_runs_at_path(
+    db_path: str,
+    filter: ListRunsFilter,
+) -> Vec<RunSummaryRow> needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    if filter.limit <= 0i64 {
+        fail invalid_args("--limit must be >= 1, got ${filter.limit}")
+    }
+    let opened = pgclot.adapters.store.Store.open_existing(db_path)?
+    let .Some(store) = opened else {
+        let empty: Vec<RunSummaryRow> = []
+        return empty
+    }
+    defer pgclot.adapters.store.Store.close(move store)
+    list_runs(mut store, filter)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// tag
+// ---------------------------------------------------------------------------------------------
+
+pub fn assign_tag(
+    mut store: pgclot.adapters.store.Store,
+    ref_str: str,
+    tag_name: str,
+    force: bool,
+    fp_filter: Option<str>,
+) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    pgclot.adapters.store.validate_tag_name(tag_name)?
+    let parsed = classify_ref(ref_str)?
+    if !is_db_ref(parsed) {
+        fail invalid_ref(ref_str, "history tag needs #<id>, @<tag>, @<fp>:<tag>, latest or prev")
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let dir = store.dir.clone()
+    let guard = pgclot.adapters.store.lock_exclusive(dir)?
+    let res: std.Result<i64, pgclot.adapters.store.StoreError> = try {
+        let idx = pgclot.adapters.store.read_index(dir)?
+        let run_id = resolve_in_index(idx, parsed, fp_filter)?
+        let .Some(ri) = find_run_index(idx, run_id) else {
+            fail not_found("run #${run_id} not found")
+        }
+        let fp = idx.runs[ri].query_fingerprint.clone()
+        let found = false
+        for t in mut idx.tags {
+            if t.tag == tag_name && t.query_fingerprint == fp {
+                if t.run_id != run_id && !force {
+                    fail pgclot.adapters.store.StoreError.TagAlreadyExists {
+                        tag: tag_name.clone(),
+                        query_fingerprint: fp.clone(),
+                        existing_run_id: t.run_id,
+                    }
+                }
+                t.run_id = run_id
+                t.updated_at_ns = now_ns
+                found = true
+            }
+        }
+        if !found {
+            idx.tags.push(pgclot.adapters.store.TagRecord {
+                tag: tag_name.clone(),
+                query_fingerprint: fp,
+                run_id: run_id,
+                updated_at_ns: now_ns,
+            })
+        }
+        pgclot.adapters.store.write_index(dir, idx)?
+        std.Result.Ok(run_id)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    pgclot.adapters.store.LockGuard.unlock(move guard)
+    match res {
+        .Ok(id) => id,
+        .Err(e) => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// prune + GC
+// ---------------------------------------------------------------------------------------------
+
+// Parses canonical `<positive-int>.plan` with no leading zeros.
+priv fn parse_canonical_blob_id(name: str) -> Option<i64> {
+    if !name.ends_with(".plan") {
+        return .None
+    }
+    let stem_len = name.len() - 5u64
+    if stem_len == 0u64 {
+        return .None
+    }
+    if name.byte(0u64) == '0' {
+        return .None
+    }
+    let i = 0u64
+    while i < stem_len {
+        let c = name.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    let digits = name[0u64..stem_len].clone()
+    let id = try {
+        std.num.parse_i64(digits)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if id >= 1i64 { .Some(id) } else { .None }
+}
+
+priv fn is_blob_staging_file(name: str) -> bool {
+    if !name.starts_with(".") {
+        return false
+    }
+    let marker = ".plan.blood-tmp-"
+    let .Some(pos) = (try { .Some(name.find(marker)?) } catch { NotFound => .None }) else {
+        return false
+    }
+    if pos <= 1u64 {
+        return false
+    }
+    let stem = name[1u64..pos].clone()
+    if stem.byte(0u64) == '0' {
+        return false
+    }
+    let i = 0u64
+    while i < stem.len() {
+        let c = stem.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn gc_store_tails(dir: str, live_ids: Set<i64>) needs { std.sys.Fs } {
+    let blobs = pgclot.adapters.store.blobs_dir_of(dir)
+    let blob_entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(blobs)?) } catch { std.sys.IoError { .. } => Option.None }
+    if blob_entries is .Some(entries) {
+        for e in entries {
+            if e.kind is .File {
+                let stale = match parse_canonical_blob_id(e.name) {
+                    .Some(id) => !live_ids.contains(id),
+                    .None => is_blob_staging_file(e.name),
+                }
+                if stale {
+                    remove_best_effort(std.path.join(blobs, e.name))
+                }
+            }
+        }
+    }
+    let dir_entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option.None }
+    if dir_entries is .Some(entries) {
+        for e in entries {
+            if e.kind is .File && e.name.starts_with(".index.json.blood-tmp-") {
+                remove_best_effort(std.path.join(dir, e.name))
+            }
+        }
+    }
+}
+
+pub fn prune_history(
+    mut store: pgclot.adapters.store.Store,
+    opts: PruneOptions,
+) -> PruneResult needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    if opts.keep is .Some(k) {
+        if k < 0i64 {
+            fail invalid_args("--keep must be >= 0, got ${k}")
+        }
+    }
+    if opts.older_than_days is .Some(d) {
+        if d < 0i64 {
+            fail invalid_args("--older-than must be >= 0 days, got ${d}")
+        }
+    }
+    if opts.max_db_mb is .Some(m) {
+        if m < 1i64 || m > pgclot.adapters.store.MAX_SAFE_DB_MB {
+            fail invalid_args("--max-db-mb must be in 1..=${pgclot.adapters.store.MAX_SAFE_DB_MB}, got ${m}")
+        }
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let cutoff_ns = 0i64
+    if opts.older_than_days is .Some(days) {
+        let max_days = now_ns / NS_PER_DAY
+        if days > max_days {
+            cutoff_ns = 0i64
+        } else {
+            cutoff_ns = now_ns - days * NS_PER_DAY
+        }
+    }
+    let keep = opts.keep
+    let older = opts.older_than_days
+    let max_mb = opts.max_db_mb
+    let include_tagged = opts.include_tagged
+    let dir = store.dir.clone()
+
+    let guard = pgclot.adapters.store.lock_exclusive(dir)?
+    let out: std.Result<(PruneResult, Vec<i64>, Set<i64>), pgclot.adapters.store.StoreError> = try {
+        pgclot.adapters.store.check_blobs_dir(dir)?
+        let idx = pgclot.adapters.store.read_index_with_limit(dir, pgclot.adapters.store.INDEX_RECOVERY_MAX_BYTES)?
+
+        let tagged_ids: Set<i64> = Set.new()
+        for t in idx.tags {
+            tagged_ids.insert(t.run_id)
+        }
+
+        let sorted: Vec<pgclot.adapters.store.RunRecord> = []
+        for r in idx.runs {
+            sorted.push(r.clone())
+        }
+        sorted.sort_by(cmp_run_asc)
+
+        let n = sorted.len()
+        let marked: Vec<bool> = []
+        let eligible: Vec<bool> = []
+        let i = 0u64
+        while i < n {
+            marked.push(false)
+            eligible.push(include_tagged || !tagged_ids.contains(sorted[i].id))
+            i += 1u64
+        }
+
+        if older is .Some(_) {
+            i = 0u64
+            while i < n {
+                if eligible[i] && sorted[i].created_at_ns < cutoff_ns {
+                    marked[i] = true
+                }
+                i += 1u64
+            }
+        }
+        if keep is .Some(k) {
+            let alive = 0i64
+            i = 0u64
+            while i < n {
+                if !marked[i] {
+                    alive += 1i64
+                }
+                i += 1u64
+            }
+            i = 0u64
+            while i < n && alive > k {
+                if eligible[i] && !marked[i] {
+                    marked[i] = true
+                    alive -= 1i64
+                }
+                i += 1u64
+            }
+        }
+        if max_mb is .Some(m) {
+            let limit = m * pgclot.adapters.store.BYTES_PER_MIB
+            let live = 0i64
+            i = 0u64
+            while i < n {
+                if !marked[i] {
+                    live = pgclot.adapters.store.sat_add(live, sorted[i].raw_bytes)
+                }
+                i += 1u64
+            }
+            i = 0u64
+            while i < n && live > limit {
+                if eligible[i] && !marked[i] {
+                    marked[i] = true
+                    live -= sorted[i].raw_bytes
+                }
+                i += 1u64
+            }
+        }
+
+        let victim_ids: Vec<i64> = []
+        let victim_set: Set<i64> = Set.new()
+        let live_ids: Set<i64> = Set.new()
+        let live_fps: Set<str> = Set.new()
+        let deleted_bytes = 0i64
+        let total_live = 0i64
+        i = 0u64
+        while i < n {
+            let r = sorted[i]
+            total_live = pgclot.adapters.store.sat_add(total_live, r.raw_bytes)
+            if marked[i] {
+                victim_ids.push(r.id)
+                victim_set.insert(r.id)
+                deleted_bytes = pgclot.adapters.store.sat_add(deleted_bytes, r.raw_bytes)
+            } else {
+                live_ids.insert(r.id)
+                live_fps.insert(r.query_fingerprint.clone())
+            }
+            i += 1u64
+        }
+
+        let deleted_runs = victim_ids.len().to_i64()
+        let deleted_tags = 0i64
+        let deleted_queries = 0i64
+        if deleted_runs > 0i64 {
+            let kept_runs: Vec<pgclot.adapters.store.RunRecord> = []
+            for r in idx.runs {
+                if !victim_set.contains(r.id) {
+                    kept_runs.push(r.clone())
+                }
+            }
+            idx.runs = kept_runs
+
+            if include_tagged {
+                let kept_tags: Vec<pgclot.adapters.store.TagRecord> = []
+                for t in idx.tags {
+                    if victim_set.contains(t.run_id) {
+                        deleted_tags += 1i64
+                    } else {
+                        kept_tags.push(t.clone())
+                    }
+                }
+                idx.tags = kept_tags
+            }
+
+            let kept_queries: Vec<pgclot.adapters.store.QueryRecord> = []
+            for q in idx.queries {
+                if live_fps.contains(q.fingerprint) {
+                    kept_queries.push(q.clone())
+                } else {
+                    deleted_queries += 1i64
+                }
+            }
+            idx.queries = kept_queries
+
+            pgclot.adapters.store.write_index(dir, idx)?
+        }
+
+        let remaining = total_live - deleted_bytes
+        let warnings: Vec<str> = []
+        if max_mb is .Some(m) {
+            if !include_tagged && remaining > m * pgclot.adapters.store.BYTES_PER_MIB {
+                warnings.push("remaining live_bytes exceeds --max-db-mb because remaining runs are tagged; re-run with --include-tagged")
+            }
+        }
+        let pr = PruneResult {
+            deleted_runs: deleted_runs,
+            deleted_tags: deleted_tags,
+            deleted_queries: deleted_queries,
+            deleted_live_bytes: deleted_bytes,
+            remaining_live_bytes: remaining,
+            warnings: warnings,
+        }
+        std.Result.Ok((pr, victim_ids, live_ids))
+    } catch {
+        e => std.Result.Err(e),
+    }
+
+    if out is .Ok((_pr, victims, live_ids)) {
+        for vid in victims {
+            remove_best_effort(pgclot.adapters.store.blob_path_of(dir, vid))
+        }
+        gc_store_tails(dir, live_ids)
+    }
+    pgclot.adapters.store.LockGuard.unlock(move guard)
+    match out {
+        .Ok((pr, _victims, _live_ids)) => pr,
+        .Err(e) => fail e,
+    }
+}

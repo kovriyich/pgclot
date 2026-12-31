@@ -7,8 +7,8 @@ priv fn exit_code(o: pgclot.adapters.cli_commands.CommandOutcome) -> u8 {
     }
 }
 
-priv fn mk_row(id: i64, fp: str, label: str, tags: Vec<str>, crit: i64) -> pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
-    pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
+priv fn mk_row(id: i64, fp: str, label: str, tags: Vec<str>, crit: i64) -> pgclot.adapters.store_ops.RunSummaryRow {
+    pgclot.adapters.store_ops.RunSummaryRow {
         id,
         query_fingerprint: fp.clone(),
         fp_source: .Sql,
@@ -51,7 +51,7 @@ test "cli.run dispatches analyze, diff, export, open, and history lifecycle end-
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("pgclot-cli-unit-")?
         defer t.close_quiet()
-        let db = std.path.join(t.path(), "history.db")
+        let db = std.path.join(t.path(), "history")
         let out_md = std.path.join(t.path(), "out.md")
         let fx = "tests/fixtures/01_simple_seq_vs_idx.json"
 
@@ -92,7 +92,7 @@ test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP,
     let bidi = std.text.from_scalar(0x202Eu32)
     let evil_label = "ok\x1b[31mSPOOF\x1b]0;title\x07\n#99 fake\r${c1}${bidi}é"
     let evil_tag = "t\x1b[32m1\nbad"
-    let rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = [mk_row(1i64, fp, evil_label, [evil_tag], 2i64)]
+    let rows: Vec<pgclot.adapters.store_ops.RunSummaryRow> = [mk_row(1i64, fp, evil_label, [evil_tag], 2i64)]
 
     let plain = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
     assert plain.contains(fp)
@@ -124,7 +124,7 @@ test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP,
 
 test "render_runs_table truncates long multi-byte tags by characters, not bytes (Package A)" {
     let long_tag = "aтег-из-кириллицы-длинный"
-    let rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = [
+    let rows: Vec<pgclot.adapters.store_ops.RunSummaryRow> = [
         mk_row(1i64, "946a90069b34a80b", "label", [long_tag], 0i64),
     ]
     let out = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
@@ -132,7 +132,7 @@ test "render_runs_table truncates long multi-byte tags by characters, not bytes 
     assert !out.contains("длинный")
 
     let exact = "тег-из-кириллицы-xx"
-    let rows2: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = [
+    let rows2: Vec<pgclot.adapters.store_ops.RunSummaryRow> = [
         mk_row(2i64, "946a90069b34a80b", "label", [exact.clone()], 0i64),
     ]
     let out2 = pgclot.adapters.cli_commands.render_runs_table(rows2, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })

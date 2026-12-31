@@ -1,0 +1,1475 @@
+namespace pgclot.adapters.store
+
+// Pure-Blood local history store (`history/` directory with `index.json` + `blobs/<id>.plan`).
+// Zero external dependencies; 0700 directories, 0600 files, O_NOFOLLOW + flock(2) concurrency.
+
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 1
+pub const DEFAULT_MAX_RUNS: i64 = 2000
+pub const DEFAULT_MAX_DB_MB: i64 = 256
+pub const MAX_SAFE_DB_MB: i64 = 1_048_576
+pub const BYTES_PER_MIB: i64 = 1_048_576
+pub const INDEX_MAX_BYTES: u64 = 32 * 1024 * 1024
+pub const INDEX_RECOVERY_MAX_BYTES: u64 = 64 * 1024 * 1024
+pub const MAX_SAMPLE_SQL_BYTES: u64 = 8192
+pub const LOCK_BACKOFF_INITIAL_MS: u64 = 1
+pub const LOCK_BACKOFF_MAX_MS: u64 = 64
+pub const LOCK_DEADLINE_NS: i64 = 5_000_000_000
+
+pub struct AmbiguousTagCandidate {
+    pub run_id: i64,
+    pub query_fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+    pub label: str,
+    pub created_at_ns: i64,
+}
+
+pub enum StoreError {
+    InvalidArgs { message: str },
+    InvalidTagName { tag: str, message: str },
+    InvalidRef { raw: str, message: str },
+    NotFound { message: str },
+    AmbiguousTag { tag: str, candidates: Vec<AmbiguousTagCandidate> },
+    TagAlreadyExists { tag: str, query_fingerprint: str, existing_run_id: i64 },
+    SchemaNewer { found: i64, supported: i64 },
+    RedactAllWithSave { message: str },
+    BusyTimeout { message: str },
+    Corrupt { message: str },
+    Io { message: str },
+}
+
+pub fn error_text(err: StoreError) -> str {
+    match err {
+        .InvalidArgs { message } => "Error: ${message}",
+        .InvalidTagName { tag, message } => "Error: invalid tag name '${tag}': ${message}",
+        .InvalidRef { raw, message } => "Error: invalid <ref> '${raw}': ${message}",
+        .NotFound { message } => "Error: ${message}",
+        .AmbiguousTag { tag, candidates } => {
+            let out: str = "Error: tag '${tag}' is ambiguous (${candidates.len()} candidates); disambiguate with #<id>, @<fp>:<tag> or --fp <fp>:"
+            for c in candidates {
+                out.push("\n  #${c.run_id}  fp=${c.query_fingerprint}  fp_source=${pgclot_core.model.FpSource.as_str(c.fp_source)}  label='${c.label}'  created_at_ns=${c.created_at_ns}")
+            }
+            out
+        },
+        .TagAlreadyExists { tag, query_fingerprint, existing_run_id } => "Error: tag '${tag}' already exists for query ${query_fingerprint} (points to #${existing_run_id}); use --force to overwrite",
+        .SchemaNewer { found, supported } => "Error: history store schema version ${found} is newer than supported v${supported}; upgrade pgclot",
+        .RedactAllWithSave { message } => "Error: ${message}",
+        .BusyTimeout { message } => "Error: ${message}",
+        .Corrupt { message } => "Error: history store is corrupt or inconsistent: ${message}",
+        .Io { message } => "Error: ${message}",
+    }
+}
+
+pub fn error_exit_code(err: StoreError) -> i32 {
+    match err {
+        _ => 2i32,
+    }
+}
+
+pub linear struct Store {
+    pub dir: str,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Index data model
+// ---------------------------------------------------------------------------------------------
+
+pub struct QueryRecord {
+    pub fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+    pub label: str,
+    pub sample_sql: str,
+    pub created_at_ns: i64,
+    pub last_seen_at_ns: i64,
+}
+
+pub struct RunRecord {
+    pub id: i64,
+    pub query_fingerprint: str,
+    pub created_at_ns: i64,
+    pub source: str,
+    pub input_format: str,
+    pub is_analyzed: bool,
+    pub pg_version: str,
+    pub label: str,
+    pub git_rev: str,
+    pub execution_ms: f64,
+    pub planning_ms: f64,
+    pub total_buffers: i64,
+    pub shared_read_blocks: i64,
+    pub temp_written_blocks: i64,
+    pub max_row_skew: f64,
+    pub node_count: i64,
+    pub critical_advice_count: i64,
+    pub raw_bytes: i64,
+}
+
+pub struct TagRecord {
+    pub tag: str,
+    pub query_fingerprint: str,
+    pub run_id: i64,
+    pub updated_at_ns: i64,
+}
+
+pub struct Index {
+    pub schema_version: i64,
+    pub next_run_id: i64,
+    pub queries: Vec<QueryRecord>,
+    pub runs: Vec<RunRecord>,
+    pub tags: Vec<TagRecord>,
+}
+
+pub fn empty_index() -> Index {
+    Index {
+        schema_version: SUPPORTED_SCHEMA_VERSION,
+        next_run_id: 1i64,
+        queries: [],
+        runs: [],
+        tags: [],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers & path normalization
+// ---------------------------------------------------------------------------------------------
+
+priv fn io_err(e: std.sys.IoError) -> StoreError {
+    StoreError.Io { message: "I/O error on '${e.path}': ${e.kind}" }
+}
+
+priv fn corrupt(msg: str) -> StoreError {
+    StoreError.Corrupt { message: msg.clone() }
+}
+
+pub fn sat_i64(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() { std.i64.MAX } else { v.to_i64() }
+}
+
+pub fn sat_add(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b { std.i64.MAX } else { a + b }
+}
+
+// Strips trailing `/` characters while preserving a bare root `"/"`.
+// Must run BEFORE any `lstat` because POSIX `lstat("symlink/")` dereferences the symlink.
+pub fn strip_trailing_slashes(path: str) -> str {
+    let n = path.len()
+    while n > 1u64 && path.byte(n - 1u64) == '/' {
+        n -= 1u64
+    }
+    if n == path.len() {
+        path.clone()
+    } else {
+        path[0u64..n].clone()
+    }
+}
+
+pub fn index_path_of(dir: str) -> str {
+    std.path.join(dir, "index.json")
+}
+
+pub fn lock_path_of(dir: str) -> str {
+    std.path.join(dir, ".lock")
+}
+
+pub fn blobs_dir_of(dir: str) -> str {
+    std.path.join(dir, "blobs")
+}
+
+pub fn blob_path_of(dir: str, run_id: i64) -> str {
+    std.path.join(blobs_dir_of(dir), "${run_id}.plan")
+}
+
+priv fn parent_of(path: str) -> str {
+    match std.path.parent_view(path) {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+}
+
+pub fn resolve_db_path(cli_db: Option<str>) -> str needs { std.sys.Env } fails { StoreError } {
+    if cli_db is .Some(p) {
+        if p.trim().is_empty() {
+            fail StoreError.InvalidArgs { message: "--db must not be empty" }
+        }
+        return p.clone()
+    }
+    if std.sys.Env.var_non_empty("PGCLOT_DB") is .Some(p) {
+        if p.trim().is_empty() {
+            fail StoreError.InvalidArgs { message: "PGCLOT_DB must not be empty" }
+        }
+        return p
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let is_mac = match std.os.target() {
+        .MacOs => true,
+        _ => false,
+    }
+    if is_mac {
+        if home.is_empty() {
+            fail StoreError.InvalidArgs { message: "HOME is not set; pass --db <path> or set PGCLOT_DB" }
+        }
+        return std.path.join(home, "Library/Application Support/pgclot/history")
+    }
+    if std.sys.Env.var_non_empty("XDG_DATA_HOME") is .Some(x) {
+        if std.path.is_abs(x) {
+            return std.path.join(std.path.join(x, "pgclot"), "history")
+        }
+    }
+    if home.is_empty() {
+        fail StoreError.InvalidArgs { message: "HOME is not set; pass --db <path> or set PGCLOT_DB" }
+    }
+    std.path.join(home, ".local/share/pgclot/history")
+}
+
+pub fn resolve_max_db_mb(cli_max_db_mb: Option<i64>) -> i64 needs { std.sys.Env } fails { StoreError } {
+    let mb: i64 = DEFAULT_MAX_DB_MB
+    if cli_max_db_mb is .Some(v) {
+        mb = v
+    } else if std.sys.Env.var_non_empty("PGCLOT_MAX_DB_MB") is .Some(s) {
+        mb = try {
+            std.num.parse_i64(s.trim())?
+        } catch {
+            _ => fail StoreError.InvalidArgs { message: "PGCLOT_MAX_DB_MB must be an integer in 1..=${MAX_SAFE_DB_MB}, got '${s}'" },
+        }
+    }
+    if mb < 1i64 || mb > MAX_SAFE_DB_MB {
+        fail StoreError.InvalidArgs { message: "--max-db-mb must be in 1..=${MAX_SAFE_DB_MB}, got ${mb}" }
+    }
+    mb
+}
+
+pub fn validate_tag_name(tag: str) fails { StoreError } {
+    let n = tag.len()
+    if n < 1u64 || n > 64u64 {
+        fail StoreError.InvalidTagName { tag: tag.clone(), message: "length must be 1..=64" }
+    }
+    let i = 0u64
+    while i < n {
+        let c = tag.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'
+        if !ok {
+            fail StoreError.InvalidTagName { tag: tag.clone(), message: "only [A-Za-z0-9._-/] characters are allowed" }
+        }
+        i += 1u64
+    }
+}
+
+pub fn parse_fp_source(s: str) -> pgclot_core.model.FpSource fails { StoreError } {
+    if s == "sql" {
+        return .Sql
+    }
+    if s == "relations" {
+        return .Relations
+    }
+    fail corrupt("unknown fp_source '${s}'")
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        s.clone()
+    } else {
+        let cut = std.text.floor_char_boundary(s, max_bytes)
+        s[0u64..cut].clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Safe filesystem helpers (0700 dirs, 0600 files, O_NOFOLLOW, atomic durable writes)
+// ---------------------------------------------------------------------------------------------
+
+pub fn lstat_opt(p: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { StoreError } {
+    try {
+        Option.Some(std.sys.Fs.lstat(p)?)
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                Option.None
+            } else {
+                fail io_err(e)
+            }
+        },
+    }
+}
+
+pub fn chmod_nofollow(p: str, mode: u32) needs { std.sys.Fs } fails { StoreError } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), std.sys.OpenHow.ReadNonBlockNoFollow, mode)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let res: std.Result<std.sys.Stat, StoreError> = try {
+        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => std.Result.Err(io_err(e)),
+    }
+    let chres: std.Result<(), StoreError> = match res {
+        .Err(e) => std.Result.Err(e),
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                std.Result.Err(StoreError.Io { message: "'${p}' is not a regular file" })
+            } else {
+                try {
+                    std.sys.set_file_mode(fd, mode)?
+                    std.Result.Ok(())
+                } catch {
+                    e => std.Result.Err(io_err(e)),
+                }
+            }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match chres {
+        .Ok(_) => (),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn chmod_dir_nofollow(p: str, mode: u32) needs { std.sys.Fs } fails { StoreError } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(p), std.sys.OpenHow.ReadNonBlockNoFollow, mode)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let res: std.Result<std.sys.Stat, StoreError> = try {
+        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => std.Result.Err(io_err(e)),
+    }
+    let chres: std.Result<(), StoreError> = match res {
+        .Err(e) => std.Result.Err(e),
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                std.Result.Err(StoreError.Io { message: "'${p}' is not a directory" })
+            } else {
+                try {
+                    std.sys.set_file_mode(fd, mode)?
+                    std.Result.Ok(())
+                } catch {
+                    e => std.Result.Err(io_err(e)),
+                }
+            }
+        },
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match chres {
+        .Ok(_) => (),
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// Ensures `dir` exists as a real directory (never a symlink) with mode 0700.
+priv fn ensure_strict_dir_0700(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    let st = lstat_opt(dir)?
+    if st is .Some(s) {
+        if s.kind is .Symlink {
+            fail StoreError.Io { message: "refusing to use symlink '${dir}' as history directory" }
+        }
+        if !(s.kind is .Dir) {
+            fail StoreError.Io { message: "'${dir}' exists and is not a directory" }
+        }
+        if (s.mode & 0o777u16) != 0o700u16 {
+            chmod_dir_nofollow(dir, 0o700u32)?
+        }
+        return
+    }
+    let parent = parent_of(dir)
+    if parent != "" && parent != "." && parent != dir {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            e => fail io_err(e),
+        }
+    }
+    let created = try {
+        std.sys.Fs.create_dir_mode(dir, 0o700u32)?
+        true
+    } catch {
+        e => {
+            if e.kind is .Exists {
+                false
+            } else {
+                fail io_err(e)
+            }
+        },
+    }
+    if !created {
+        let st2 = lstat_opt(dir)?
+        if st2 is .Some(s2) {
+            if s2.kind is .Symlink {
+                fail StoreError.Io { message: "refusing to use symlink '${dir}' as history directory" }
+            }
+            if s2.kind is .Dir {
+                if (s2.mode & 0o777u16) != 0o700u16 {
+                    chmod_dir_nofollow(dir, 0o700u32)?
+                }
+                return
+            }
+        }
+        fail StoreError.Io { message: "'${dir}' exists and is not a directory" }
+    }
+}
+
+pub fn check_blobs_dir(dir: str) needs { std.sys.Fs } fails { StoreError } {
+    let blobs = blobs_dir_of(dir)
+    let st = lstat_opt(blobs)?
+    let .Some(s) = st else {
+        fail corrupt("blobs directory '${blobs}' is missing")
+    }
+    if s.kind is .Symlink {
+        fail StoreError.Io { message: "refusing to use symlink '${blobs}' as blobs directory" }
+    }
+    if !(s.kind is .Dir) {
+        fail StoreError.Io { message: "'${blobs}' exists and is not a directory" }
+    }
+}
+
+pub fn write_atomic_0600(path: str, bytes: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let f = try {
+        std.sys.AtomicFile.create(path, 0o600u32)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let wres: std.Result<(), StoreError> = try {
+        std.sys.AtomicFile.write_all(f, bytes)?
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(io_err(e)),
+    }
+    match wres {
+        .Ok(_) => {
+            try {
+                std.sys.AtomicFile.commit_durable(move f, std.os.SyncMode.Ordered)?
+            } catch {
+                e => fail io_err(e),
+            }
+        },
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move f)
+            fail e
+        },
+    }
+}
+
+pub fn read_blob_bytes(dir: str, run_id: i64) -> str needs { std.sys.Fs } fails { StoreError } {
+    let path = blob_path_of(dir, run_id)
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, pgclot_core.model.HARD_MAX_INPUT_BYTES)?
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                fail corrupt("missing blob for run #${run_id} at '${path}'")
+            }
+            if e.kind is .Invalid {
+                fail corrupt("blob for run #${run_id} is invalid or exceeds size limit: '${path}'")
+            }
+            fail io_err(e)
+        },
+    }
+    try {
+        bytes.to_str()?
+    } catch {
+        _ => fail corrupt("blob for run #${run_id} is not valid UTF-8"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// File locking (flock(2) on `.lock`, 0600, linear guard, never unlinked)
+// ---------------------------------------------------------------------------------------------
+
+pub linear struct LockGuard {
+    fd: std.os.Fd,
+}
+
+pub fn LockGuard.unlock(move g: LockGuard) needs { std.sys.Fs } {
+    let LockGuard { fd } = g
+    let _ = try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn acquire_flock_with_backoff(fd: std.os.Fd, mode: std.os.FlockMode, lock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let deadline = sat_add(std.sys.Clock.wall().ns, LOCK_DEADLINE_NS)
+    let sleep_ms = LOCK_BACKOFF_INITIAL_MS
+    while true {
+        let got = try {
+            std.sys.Fs.lock(fd, mode)?
+            true
+        } catch {
+            e => {
+                if e.kind is .WouldBlock {
+                    false
+                } else {
+                    fail io_err(e)
+                }
+            },
+        }
+        if got {
+            return true
+        }
+        let now = std.sys.Clock.wall().ns
+        if now >= deadline {
+            return false
+        }
+        std.time.sleep(std.time.millis(sleep_ms.to_i64()))
+        let next_ms = sleep_ms * 2u64
+        sleep_ms = if next_ms > LOCK_BACKOFF_MAX_MS { LOCK_BACKOFF_MAX_MS } else { next_ms }
+    }
+    let _ = lock_path
+    false
+}
+
+pub fn lock_exclusive(dir: str) -> LockGuard needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let lp = lock_path_of(dir)
+    // Pre-check lstat to avoid hanging on a FIFO (ReadWriteCreateNoFollow lacks O_NONBLOCK).
+    if lstat_opt(lp)? is .Some(s) {
+        if s.kind is .Symlink {
+            fail StoreError.Io { message: "refusing to use symlink '${lp}' as lock file" }
+        }
+        if !(s.kind is .File) {
+            fail StoreError.Io { message: "'${lp}' is not a regular file" }
+        }
+    }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lp), std.sys.OpenHow.ReadWriteCreateNoFollow, 0o600u32)?
+    } catch {
+        e => fail io_err(e),
+    }
+    let st_res: std.Result<std.sys.Stat, StoreError> = try {
+        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => std.Result.Err(io_err(e)),
+    }
+    let prep: std.Result<(), StoreError> = match st_res {
+        .Err(e) => std.Result.Err(e),
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                std.Result.Err(StoreError.Io { message: "'${lp}' is not a regular file" })
+            } else if (st.mode & 0o777u16) != 0o600u16 {
+                try {
+                    std.sys.set_file_mode(fd, 0o600u32)?
+                    std.Result.Ok(())
+                } catch {
+                    e => std.Result.Err(io_err(e)),
+                }
+            } else {
+                std.Result.Ok(())
+            }
+        },
+    }
+    if prep is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    let locked: std.Result<bool, StoreError> = try {
+        std.Result.Ok(acquire_flock_with_backoff(fd, std.os.FlockMode.ExclusiveNonBlocking, lp)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match locked {
+        .Ok(true) => LockGuard { fd: fd },
+        .Ok(false) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail StoreError.BusyTimeout { message: "history store '${dir}' is busy (lock timeout)" }
+        },
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e.clone()
+        },
+    }
+}
+
+// Acquires a shared lock without creating `.lock`. Returns `.None` if `.lock` does not exist
+// (read-only / legacy-less fallback). Symlinks and non-regular files fail with `StoreError.Io`.
+pub fn lock_shared_opt(dir: str) -> Option<LockGuard> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let lp = lock_path_of(dir)
+    let st_opt = lstat_opt(lp)?
+    let .Some(s) = st_opt else { return .None }
+    if s.kind is .Symlink {
+        fail StoreError.Io { message: "refusing to use symlink '${lp}' as lock file" }
+    }
+    if !(s.kind is .File) {
+        fail StoreError.Io { message: "'${lp}' is not a regular file" }
+    }
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lp), std.sys.OpenHow.ReadNonBlockNoFollow, 0o600u32)?
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                return .None
+            }
+            fail io_err(e)
+        },
+    }
+    let st_res: std.Result<std.sys.Stat, StoreError> = try {
+        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        e => std.Result.Err(io_err(e)),
+    }
+    let check: std.Result<(), StoreError> = match st_res {
+        .Err(e) => std.Result.Err(e),
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                std.Result.Err(StoreError.Io { message: "'${lp}' is not a regular file" })
+            } else {
+                std.Result.Ok(())
+            }
+        },
+    }
+    if check is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    }
+    let locked: std.Result<bool, StoreError> = try {
+        std.Result.Ok(acquire_flock_with_backoff(fd, std.os.FlockMode.SharedNonBlocking, lp)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match locked {
+        .Ok(true) => .Some(LockGuard { fd: fd }),
+        .Ok(false) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail StoreError.BusyTimeout { message: "history store '${dir}' is busy (shared lock timeout)" }
+        },
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e.clone()
+        },
+    }
+}
+
+pub fn unlock_opt(move g: Option<LockGuard>) needs { std.sys.Fs } {
+    match g {
+        .Some(guard) => LockGuard.unlock(move guard),
+        .None => (),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// JSON serialization & deserialization of `index.json`
+// ---------------------------------------------------------------------------------------------
+
+priv fn push_f64_clean(mut out: std.bytes.Bytes, x: f64, fallback: f64) {
+    let v = if std.f64.is_finite(x) {
+        if x == 0.0 { 0.0 } else { x }
+    } else {
+        fallback
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest(mut tmp, v)
+    out.push_str(tmp)
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+pub fn serialize_index(idx: Index) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64 + idx.runs.len() * 192u64)
+    out.push_str("{\"schema_version\":")
+    out.push_i64(idx.schema_version)
+    out.push_str(",\"next_run_id\":")
+    out.push_i64(idx.next_run_id)
+    out.push_str(",\"queries\":[")
+    let qi = 0u64
+    while qi < idx.queries.len() {
+        if qi > 0u64 { out.push_byte(',') }
+        let q = idx.queries[qi]
+        out.push_str("{\"fingerprint\":")
+        push_json_str(mut out, q.fingerprint)
+        out.push_str(",\"fp_source\":")
+        push_json_str(mut out, pgclot_core.model.FpSource.as_str(q.fp_source))
+        out.push_str(",\"label\":")
+        push_json_str(mut out, q.label)
+        out.push_str(",\"sample_sql\":")
+        push_json_str(mut out, q.sample_sql)
+        out.push_str(",\"created_at_ns\":")
+        out.push_i64(q.created_at_ns)
+        out.push_str(",\"last_seen_at_ns\":")
+        out.push_i64(q.last_seen_at_ns)
+        out.push_byte('}')
+        qi += 1u64
+    }
+    out.push_str("],\"runs\":[")
+    let ri = 0u64
+    while ri < idx.runs.len() {
+        if ri > 0u64 { out.push_byte(',') }
+        let r = idx.runs[ri]
+        out.push_str("{\"id\":")
+        out.push_i64(r.id)
+        out.push_str(",\"query_fingerprint\":")
+        push_json_str(mut out, r.query_fingerprint)
+        out.push_str(",\"created_at_ns\":")
+        out.push_i64(r.created_at_ns)
+        out.push_str(",\"source\":")
+        push_json_str(mut out, r.source)
+        out.push_str(",\"input_format\":")
+        push_json_str(mut out, r.input_format)
+        out.push_str(",\"is_analyzed\":")
+        out.push_str(if r.is_analyzed { "true" } else { "false" })
+        out.push_str(",\"pg_version\":")
+        push_json_str(mut out, r.pg_version)
+        out.push_str(",\"label\":")
+        push_json_str(mut out, r.label)
+        out.push_str(",\"git_rev\":")
+        push_json_str(mut out, r.git_rev)
+        out.push_str(",\"execution_ms\":")
+        push_f64_clean(mut out, r.execution_ms, 0.0)
+        out.push_str(",\"planning_ms\":")
+        push_f64_clean(mut out, r.planning_ms, 0.0)
+        out.push_str(",\"total_buffers\":")
+        out.push_i64(r.total_buffers)
+        out.push_str(",\"shared_read_blocks\":")
+        out.push_i64(r.shared_read_blocks)
+        out.push_str(",\"temp_written_blocks\":")
+        out.push_i64(r.temp_written_blocks)
+        out.push_str(",\"max_row_skew\":")
+        push_f64_clean(mut out, r.max_row_skew, 1.0)
+        out.push_str(",\"node_count\":")
+        out.push_i64(r.node_count)
+        out.push_str(",\"critical_advice_count\":")
+        out.push_i64(r.critical_advice_count)
+        out.push_str(",\"raw_bytes\":")
+        out.push_i64(r.raw_bytes)
+        out.push_byte('}')
+        ri += 1u64
+    }
+    out.push_str("],\"tags\":[")
+    let ti = 0u64
+    while ti < idx.tags.len() {
+        if ti > 0u64 { out.push_byte(',') }
+        let t = idx.tags[ti]
+        out.push_str("{\"tag\":")
+        push_json_str(mut out, t.tag)
+        out.push_str(",\"query_fingerprint\":")
+        push_json_str(mut out, t.query_fingerprint)
+        out.push_str(",\"run_id\":")
+        out.push_i64(t.run_id)
+        out.push_str(",\"updated_at_ns\":")
+        out.push_i64(t.updated_at_ns)
+        out.push_byte('}')
+        ti += 1u64
+    }
+    out.push_str("]}")
+    out
+}
+
+priv fn req_i64(node: std.json.DocNode, key: str) -> i64 fails { StoreError } {
+    let .Some(v) = node.get(key) else {
+        fail corrupt("missing integer field '${key}'")
+    }
+    let .Some(n) = v.as_i64() else {
+        fail corrupt("field '${key}' is not an integer")
+    }
+    n
+}
+
+priv fn req_f64(node: std.json.DocNode, key: str) -> f64 fails { StoreError } {
+    let .Some(v) = node.get(key) else {
+        fail corrupt("missing number field '${key}'")
+    }
+    if v.as_f64() is .Some(f) {
+        if !std.f64.is_finite(f) {
+            fail corrupt("field '${key}' is not finite")
+        }
+        return f
+    }
+    if v.as_i64() is .Some(n) {
+        return n.to_f64()
+    }
+    fail corrupt("field '${key}' is not a number")
+}
+
+priv fn req_str(node: std.json.DocNode, key: str) -> str fails { StoreError } {
+    let .Some(v) = node.get(key) else {
+        fail corrupt("missing string field '${key}'")
+    }
+    let .Some(s) = v.as_str() else {
+        fail corrupt("field '${key}' is not a string")
+    }
+    s
+}
+
+priv fn req_bool(node: std.json.DocNode, key: str) -> bool fails { StoreError } {
+    let .Some(v) = node.get(key) else {
+        fail corrupt("missing boolean field '${key}'")
+    }
+    let .Some(b) = v.as_bool() else {
+        fail corrupt("field '${key}' is not a boolean")
+    }
+    b
+}
+
+pub fn parse_index_bytes(bytes: [u8]) -> Index fails { StoreError } {
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes)?
+    } catch {
+        _ => fail corrupt("invalid JSON in index.json"),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail corrupt("index.json root must be a JSON object")
+    }
+
+    // Check schema_version FIRST so newer schemas never masquerade as Corrupt.
+    let .Some(sv_node) = root.get("schema_version") else {
+        fail corrupt("missing schema_version in index.json")
+    }
+    let .Some(schema_version) = sv_node.as_i64() else {
+        fail corrupt("schema_version is not an integer")
+    }
+    if schema_version > SUPPORTED_SCHEMA_VERSION {
+        fail StoreError.SchemaNewer { found: schema_version, supported: SUPPORTED_SCHEMA_VERSION }
+    }
+    if schema_version < 1i64 {
+        fail corrupt("invalid schema_version ${schema_version}")
+    }
+
+    let next_run_id = req_i64(root, "next_run_id")?
+    if next_run_id < 1i64 {
+        fail corrupt("next_run_id must be >= 1, got ${next_run_id}")
+    }
+
+    let .Some(q_arr) = root.get("queries") else {
+        fail corrupt("missing 'queries' array in index.json")
+    }
+    if !q_arr.is_array() {
+        fail corrupt("'queries' must be an array")
+    }
+    let queries: Vec<QueryRecord> = []
+    let query_fps: Set<str> = Set.new()
+    let qi = 0u64
+    while qi < q_arr.len() {
+        let .Some(qn) = q_arr.at(qi) else { break }
+        if !qn.is_object() {
+            fail corrupt("query entry must be an object")
+        }
+        let fp = req_str(qn, "fingerprint")?
+        if fp.is_empty() {
+            fail corrupt("query fingerprint must not be empty")
+        }
+        if !query_fps.insert(fp.clone()) {
+            fail corrupt("duplicate query fingerprint '${fp}'")
+        }
+        let fp_source = parse_fp_source(req_str(qn, "fp_source")?)?
+        queries.push(QueryRecord {
+            fingerprint: fp,
+            fp_source: fp_source,
+            label: req_str(qn, "label")?,
+            sample_sql: req_str(qn, "sample_sql")?,
+            created_at_ns: req_i64(qn, "created_at_ns")?,
+            last_seen_at_ns: req_i64(qn, "last_seen_at_ns")?,
+        })
+        qi += 1u64
+    }
+
+    let .Some(r_arr) = root.get("runs") else {
+        fail corrupt("missing 'runs' array in index.json")
+    }
+    if !r_arr.is_array() {
+        fail corrupt("'runs' must be an array")
+    }
+    let runs: Vec<RunRecord> = []
+    let run_fp_by_id: Map<i64, str> = Map.new()
+    let hard_max = pgclot_core.model.HARD_MAX_INPUT_BYTES.to_i64()
+    let ri = 0u64
+    while ri < r_arr.len() {
+        let .Some(rn) = r_arr.at(ri) else { break }
+        if !rn.is_object() {
+            fail corrupt("run entry must be an object")
+        }
+        let id = req_i64(rn, "id")?
+        if id < 1i64 {
+            fail corrupt("run id must be >= 1, got ${id}")
+        }
+        if id >= next_run_id {
+            fail corrupt("run id ${id} must be < next_run_id (${next_run_id})")
+        }
+        if run_fp_by_id.contains(id) {
+            fail corrupt("duplicate run id ${id}")
+        }
+        let qfp = req_str(rn, "query_fingerprint")?
+        if !query_fps.contains(qfp) {
+            fail corrupt("run #${id} references unknown query '${qfp}'")
+        }
+        let raw_bytes = req_i64(rn, "raw_bytes")?
+        if raw_bytes < 0i64 || raw_bytes > hard_max {
+            fail corrupt("run #${id} has out-of-range raw_bytes ${raw_bytes}")
+        }
+        run_fp_by_id.insert(id, qfp.clone())
+        runs.push(RunRecord {
+            id: id,
+            query_fingerprint: qfp,
+            created_at_ns: req_i64(rn, "created_at_ns")?,
+            source: req_str(rn, "source")?,
+            input_format: req_str(rn, "input_format")?,
+            is_analyzed: req_bool(rn, "is_analyzed")?,
+            pg_version: req_str(rn, "pg_version")?,
+            label: req_str(rn, "label")?,
+            git_rev: req_str(rn, "git_rev")?,
+            execution_ms: req_f64(rn, "execution_ms")?,
+            planning_ms: req_f64(rn, "planning_ms")?,
+            total_buffers: req_i64(rn, "total_buffers")?,
+            shared_read_blocks: req_i64(rn, "shared_read_blocks")?,
+            temp_written_blocks: req_i64(rn, "temp_written_blocks")?,
+            max_row_skew: req_f64(rn, "max_row_skew")?,
+            node_count: req_i64(rn, "node_count")?,
+            critical_advice_count: req_i64(rn, "critical_advice_count")?,
+            raw_bytes: raw_bytes,
+        })
+        ri += 1u64
+    }
+
+    let .Some(t_arr) = root.get("tags") else {
+        fail corrupt("missing 'tags' array in index.json")
+    }
+    if !t_arr.is_array() {
+        fail corrupt("'tags' must be an array")
+    }
+    let tags: Vec<TagRecord> = []
+    let tag_keys: Set<str> = Set.new()
+    let ti = 0u64
+    while ti < t_arr.len() {
+        let .Some(tn) = t_arr.at(ti) else { break }
+        if !tn.is_object() {
+            fail corrupt("tag entry must be an object")
+        }
+        let tag = req_str(tn, "tag")?
+        let qfp = req_str(tn, "query_fingerprint")?
+        let rid = req_i64(tn, "run_id")?
+        let key = "${tag}\0${qfp}"
+        if !tag_keys.insert(key) {
+            fail corrupt("duplicate tag '${tag}' for query '${qfp}'")
+        }
+        let .Some(run_fp) = run_fp_by_id.lookup(rid) else {
+            fail corrupt("tag '${tag}' references missing run #${rid}")
+        }
+        if run_fp != qfp {
+            fail corrupt("tag '${tag}' query_fingerprint '${qfp}' does not match run #${rid} fingerprint '${run_fp}'")
+        }
+        tags.push(TagRecord {
+            tag: tag,
+            query_fingerprint: qfp,
+            run_id: rid,
+            updated_at_ns: req_i64(tn, "updated_at_ns")?,
+        })
+        ti += 1u64
+    }
+
+    Index {
+        schema_version: schema_version,
+        next_run_id: next_run_id,
+        queries: queries,
+        runs: runs,
+        tags: tags,
+    }
+}
+
+pub fn read_index_with_limit(dir: str, max_bytes: u64) -> Index needs { std.sys.Fs } fails { StoreError } {
+    let path = index_path_of(dir)
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        e => {
+            if e.kind is .NotFound {
+                fail corrupt("index.json is missing at '${path}'")
+            }
+            if e.kind is .Invalid {
+                fail corrupt("index.json exceeds ${max_bytes} bytes limit or is not a regular file")
+            }
+            fail io_err(e)
+        },
+    }
+    parse_index_bytes(bytes.view_of())?
+}
+
+pub fn read_index(dir: str) -> Index needs { std.sys.Fs } fails { StoreError } {
+    read_index_with_limit(dir, INDEX_MAX_BYTES)?
+}
+
+pub fn write_index(dir: str, idx: Index) needs { std.sys.Fs } fails { StoreError } {
+    let bytes = serialize_index(idx)
+    if bytes.len() > INDEX_MAX_BYTES {
+        fail StoreError.InvalidArgs { message: "index.json would exceed ${INDEX_MAX_BYTES} bytes limit (${bytes.len()} bytes); prune history to continue" }
+    }
+    write_atomic_0600(index_path_of(dir), bytes.view_of())?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Store lifecycle
+// ---------------------------------------------------------------------------------------------
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let dir = strip_trailing_slashes(path)
+    ensure_strict_dir_0700(dir)?
+    ensure_strict_dir_0700(blobs_dir_of(dir))?
+
+    // Fast path: if .lock and index.json already exist as regular 0600 files, validate under .Shared.
+    let lp = lock_path_of(dir)
+    let ip = index_path_of(dir)
+    let fast_ok = false
+    if lstat_opt(lp)? is .Some(ls) {
+        if ls.kind is .File && (ls.mode & 0o777u16) == 0o600u16 {
+            if lstat_opt(ip)? is .Some(is) {
+                if is.kind is .File && (is.mode & 0o777u16) == 0o600u16 {
+                    fast_ok = true
+                }
+            }
+        }
+    }
+    if fast_ok {
+        let g = lock_shared_opt(dir)?
+        let res: std.Result<(), StoreError> = try {
+            let _ = read_index(dir)?
+            std.Result.Ok(())
+        } catch {
+            e => std.Result.Err(e),
+        }
+        unlock_opt(move g)
+        if res is .Err(e) {
+            fail e
+        }
+        return Store { dir: dir }
+    }
+
+    let guard = lock_exclusive(dir)?
+    let init_res: std.Result<(), StoreError> = try {
+        let st = lstat_opt(ip)?
+        if st is .Some(s) {
+            if s.kind is .Symlink {
+                fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
+            }
+            if !(s.kind is .File) {
+                fail StoreError.Io { message: "'${ip}' is not a regular file" }
+            }
+            if (s.mode & 0o777u16) != 0o600u16 {
+                chmod_nofollow(ip, 0o600u32)?
+            }
+            let _ = read_index(dir)?
+        } else {
+            write_index(dir, empty_index())?
+        }
+        std.Result.Ok(())
+    } catch {
+        e => std.Result.Err(e),
+    }
+    LockGuard.unlock(move guard)
+    match init_res {
+        .Ok(_) => Store { dir: dir },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// Opens an existing history directory without creating files or changing permissions,
+// validating `index.json` against `max_index_bytes`.
+pub fn Store.open_existing_with_limit(path: str, max_index_bytes: u64) -> Option<Store> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let dir = strip_trailing_slashes(path)
+    let st = lstat_opt(dir)?
+    let .Some(s) = st else { return .None }
+    if s.kind is .Symlink {
+        fail StoreError.Io { message: "refusing to use symlink '${dir}' as history directory" }
+    }
+    if !(s.kind is .Dir) {
+        fail StoreError.Io { message: "'${dir}' exists and is not a directory" }
+    }
+
+    let g = lock_shared_opt(dir)?
+    let res: std.Result<bool, StoreError> = try {
+        // Check `index.json` BEFORE `blobs/`: cold `Store.open` always creates `blobs/` before
+        // publishing `index.json`, so observing `index.json` guarantees `blobs/` already exists
+        // even when `.lock` did not exist yet (`g` is `.None`).
+        let ip = index_path_of(dir)
+        let ist = lstat_opt(ip)?
+        let blobs = blobs_dir_of(dir)
+        let blobs_st = lstat_opt(blobs)?
+        if blobs_st is .Some(bs) {
+            if bs.kind is .Symlink {
+                fail StoreError.Io { message: "refusing to use symlink '${blobs}' as blobs directory" }
+            }
+            if !(bs.kind is .Dir) {
+                fail StoreError.Io { message: "'${blobs}' exists and is not a directory" }
+            }
+        }
+        match ist {
+            .None => std.Result.Ok(false),
+            .Some(is) => {
+                if is.kind is .Symlink {
+                    fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
+                }
+                if !(is.kind is .File) {
+                    fail StoreError.Io { message: "'${ip}' is not a regular file" }
+                }
+                if blobs_st.is_none() {
+                    fail corrupt("blobs directory '${blobs}' is missing")
+                }
+                let _ = read_index_with_limit(dir, max_index_bytes)?
+                std.Result.Ok(true)
+            },
+        }
+    } catch {
+        e => std.Result.Err(e),
+    }
+    unlock_opt(move g)
+    match res {
+        .Ok(true) => .Some(Store { dir: dir }),
+        .Ok(false) => .None,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+// Opens an existing history directory without creating files or changing permissions.
+pub fn Store.open_existing(path: str) -> Option<Store> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    Store.open_existing_with_limit(path, INDEX_MAX_BYTES)?
+}
+
+pub fn Store.close(move store: Store) {
+    let Store { dir: _d } = store
+}
+
+// ---------------------------------------------------------------------------------------------
+// save_run
+// ---------------------------------------------------------------------------------------------
+
+pub struct SaveRequest {
+    pub analysis: pgclot_core.model.AnalysisResult,
+    pub raw_input: str,
+    pub sample_sql: str,
+    pub source: str,
+    pub label: str,
+    pub git_rev: str,
+    pub tag: Option<str>,
+    pub force_tag: bool,
+    pub redact_mode: pgclot_core.redact.RedactMode,
+    pub max_runs: i64,
+    pub max_db_mb: i64,
+}
+
+pub struct SaveResult {
+    pub run_id: i64,
+    pub query_fingerprint: str,
+    pub fp_source: pgclot_core.model.FpSource,
+    pub pruned_runs: i64,
+    pub deleted_live_bytes: i64,
+    pub warnings: Vec<str>,
+}
+
+priv fn total_buffers_of(b: pgclot_core.model.SummaryBuffers) -> i64 {
+    let t = 0i64
+    t = sat_add(t, sat_i64(b.shared_hit))
+    t = sat_add(t, sat_i64(b.shared_read))
+    t = sat_add(t, sat_i64(b.shared_dirtied))
+    t = sat_add(t, sat_i64(b.shared_written))
+    t = sat_add(t, sat_i64(b.local_hit))
+    t = sat_add(t, sat_i64(b.local_read))
+    t = sat_add(t, sat_i64(b.local_dirtied))
+    t = sat_add(t, sat_i64(b.local_written))
+    t = sat_add(t, sat_i64(b.temp_read))
+    t = sat_add(t, sat_i64(b.temp_written))
+    t
+}
+
+priv fn max_row_skew_of(nodes: Vec<pgclot_core.model.PlanNode>) -> f64 {
+    let max_skew = 1.0
+    for n in nodes {
+        if n.rows.skew_factor is .Some(sk) {
+            if sk > max_skew {
+                max_skew = sk
+            }
+        }
+    }
+    max_skew
+}
+
+priv fn critical_advice_count_of(advices: Vec<pgclot_core.model.Advice>) -> i64 {
+    let critical = 0i64
+    for a in advices {
+        if a.severity == .Critical {
+            critical += 1i64
+        }
+    }
+    critical
+}
+
+@derive(Copy)
+priv struct PruneCandidate {
+    idx: u64,
+    id: i64,
+    created_at_ns: i64,
+    raw_bytes: i64,
+}
+
+priv fn cmp_candidate_asc(a: PruneCandidate, b: PruneCandidate) -> Ordering {
+    if a.created_at_ns < b.created_at_ns {
+        .Less
+    } else if a.created_at_ns > b.created_at_ns {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    // 1. Fail-fast validation before acquiring the lock.
+    try {
+        pgclot_core.validate_redact_with_save(req.redact_mode, true)?
+    } catch {
+        e => fail StoreError.RedactAllWithSave { message: pgclot_core.model.CoreError.display(e) },
+    }
+    if req.max_runs < 1i64 {
+        fail StoreError.InvalidArgs { message: "max_runs must be >= 1, got ${req.max_runs}" }
+    }
+    if req.max_db_mb < 1i64 || req.max_db_mb > MAX_SAFE_DB_MB {
+        fail StoreError.InvalidArgs { message: "--max-db-mb must be in 1..=${MAX_SAFE_DB_MB}, got ${req.max_db_mb}" }
+    }
+    let max_live_bytes = req.max_db_mb * BYTES_PER_MIB
+    let max_db_mb = req.max_db_mb
+    let max_runs = req.max_runs
+    if req.tag is .Some(t) {
+        validate_tag_name(t)?
+    }
+
+    // 2. Redact FIRST, then truncate sample_sql to 8 KiB on a UTF-8 boundary.
+    let stored_raw = req.raw_input.clone()
+    let stored_sql = req.sample_sql.clone()
+    if req.redact_mode == .LiteralsOnly {
+        let input_fmt = req.analysis.input_format.clone()
+        stored_raw = try {
+            pgclot_core.redact_raw_input_for_save(req.raw_input, input_fmt, pgclot_core.model.HARD_MAX_INPUT_BYTES)?
+        } catch {
+            e => fail StoreError.InvalidArgs { message: pgclot_core.model.CoreError.display(e) },
+        }
+        stored_sql = pgclot_core.redact_sql_for_save(req.sample_sql)
+    }
+    if stored_raw.len() > pgclot_core.model.HARD_MAX_INPUT_BYTES {
+        fail StoreError.InvalidArgs { message: "stored plan exceeds ${pgclot_core.model.HARD_MAX_INPUT_BYTES} bytes limit (${stored_raw.len()} bytes)" }
+    }
+    stored_sql = truncate_utf8(stored_sql, MAX_SAMPLE_SQL_BYTES)
+
+    let fp = req.analysis.meta.query_fingerprint.clone()
+    let fp_source = req.analysis.meta.fp_source
+    let input_format = req.analysis.input_format.clone()
+    let is_analyzed = req.analysis.is_analyzed
+    let total_buffers = total_buffers_of(req.analysis.summary.buffers)
+    let shared_read = sat_i64(req.analysis.summary.buffers.shared_read)
+    let temp_written = sat_i64(req.analysis.summary.buffers.temp_written)
+    let node_count = req.analysis.summary.node_count.to_i64()
+    let max_skew = max_row_skew_of(req.analysis.nodes)
+    let critical = critical_advice_count_of(req.analysis.advices)
+    let exec_ms = req.analysis.summary.execution_ms
+    let plan_ms = req.analysis.summary.planning_ms
+    let pg_version = req.analysis.meta.pg_version.clone()
+    let new_bytes = sat_i64(stored_raw.len())
+    let tag_opt = req.tag.clone()
+    let force_tag = req.force_tag
+    let now_ns = std.sys.Clock.wall().ns
+    let dir = store.dir.clone()
+
+    let guard = lock_exclusive(dir)?
+    let out: std.Result<(SaveResult, Vec<i64>), StoreError> = try {
+        check_blobs_dir(dir)?
+        let idx = read_index(dir)?
+
+        if tag_opt is .Some(tag_name) {
+            if !force_tag {
+                for t in idx.tags {
+                    if t.tag == tag_name && t.query_fingerprint == fp {
+                        fail StoreError.TagAlreadyExists {
+                            tag: tag_name.clone(),
+                            query_fingerprint: fp.clone(),
+                            existing_run_id: t.run_id,
+                        }
+                    }
+                }
+            }
+        }
+        if idx.next_run_id >= std.i64.MAX {
+            fail StoreError.InvalidArgs { message: "run id space exhausted" }
+        }
+        let run_id = idx.next_run_id
+        idx.next_run_id = run_id + 1i64
+
+        // Upsert query.
+        let found_q = false
+        for q in mut idx.queries {
+            if q.fingerprint == fp {
+                q.last_seen_at_ns = now_ns
+                if req.label != "" {
+                    q.label = req.label.clone()
+                }
+                if stored_sql != "" {
+                    q.sample_sql = stored_sql.clone()
+                }
+                found_q = true
+            }
+        }
+        if !found_q {
+            idx.queries.push(QueryRecord {
+                fingerprint: fp.clone(),
+                fp_source: fp_source,
+                label: req.label.clone(),
+                sample_sql: stored_sql.clone(),
+                created_at_ns: now_ns,
+                last_seen_at_ns: now_ns,
+            })
+        }
+
+        // Insert run.
+        idx.runs.push(RunRecord {
+            id: run_id,
+            query_fingerprint: fp.clone(),
+            created_at_ns: now_ns,
+            source: req.source.clone(),
+            input_format: input_format,
+            is_analyzed: is_analyzed,
+            pg_version: pg_version,
+            label: req.label.clone(),
+            git_rev: req.git_rev.clone(),
+            execution_ms: exec_ms,
+            planning_ms: plan_ms,
+            total_buffers: total_buffers,
+            shared_read_blocks: shared_read,
+            temp_written_blocks: temp_written,
+            max_row_skew: max_skew,
+            node_count: node_count,
+            critical_advice_count: critical,
+            raw_bytes: new_bytes,
+        })
+
+        // Upsert tag before auto-prune so --force frees the previously tagged run.
+        if tag_opt is .Some(tag_name) {
+            let found_t = false
+            for t in mut idx.tags {
+                if t.tag == tag_name && t.query_fingerprint == fp {
+                    t.run_id = run_id
+                    t.updated_at_ns = now_ns
+                    found_t = true
+                }
+            }
+            if !found_t {
+                idx.tags.push(TagRecord {
+                    tag: tag_name.clone(),
+                    query_fingerprint: fp.clone(),
+                    run_id: run_id,
+                    updated_at_ns: now_ns,
+                })
+            }
+        }
+
+        // Double auto-prune in memory.
+        let total_runs = sat_i64(idx.runs.len())
+        let live: i64 = 0i64
+        for r in idx.runs {
+            live = sat_add(live, r.raw_bytes)
+        }
+        let victim_ids: Vec<i64> = []
+        let pruned: i64 = 0i64
+        let deleted: i64 = 0i64
+        let warnings: Vec<str> = []
+
+        if total_runs > max_runs || live > max_live_bytes {
+            let tagged_ids: Set<i64> = Set.new()
+            for t in idx.tags {
+                tagged_ids.insert(t.run_id)
+            }
+            let cands: Vec<PruneCandidate> = []
+            let ri = 0u64
+            while ri < idx.runs.len() {
+                let r = idx.runs[ri]
+                if r.id != run_id && !tagged_ids.contains(r.id) {
+                    cands.push(PruneCandidate {
+                        idx: ri,
+                        id: r.id,
+                        created_at_ns: r.created_at_ns,
+                        raw_bytes: r.raw_bytes,
+                    })
+                }
+                ri += 1u64
+            }
+            cands.sort_by(cmp_candidate_asc)
+            let victim_set: Set<i64> = Set.new()
+            let ci = 0u64
+            while ci < cands.len() && (total_runs > max_runs || live > max_live_bytes) {
+                let c = cands[ci]
+                victim_set.insert(c.id)
+                victim_ids.push(c.id)
+                total_runs -= 1i64
+                live -= c.raw_bytes
+                pruned += 1i64
+                deleted = sat_add(deleted, c.raw_bytes)
+                ci += 1u64
+            }
+            if live > max_live_bytes {
+                if tag_opt.is_none() && (total_runs == 1i64 || new_bytes > max_live_bytes) {
+                    warnings.push("saved run #${run_id} alone exceeds --max-db-mb (${max_db_mb} MiB)")
+                } else if tag_opt.is_none() && live - new_bytes <= max_live_bytes {
+                    warnings.push("saved run #${run_id} together with tagged runs exceeds --max-db-mb (${max_db_mb} MiB) and cannot be pruned; run 'pgclot history prune --include-tagged' to reclaim space")
+                } else {
+                    warnings.push("history store live_bytes exceeds --max-db-mb (${max_db_mb} MiB), but all remaining runs are tagged; run 'pgclot history prune --include-tagged' to reclaim space")
+                }
+            }
+            if victim_ids.len() > 0u64 {
+                let kept_runs: Vec<RunRecord> = []
+                let live_fps: Set<str> = Set.new()
+                for r in idx.runs {
+                    if !victim_set.contains(r.id) {
+                        live_fps.insert(r.query_fingerprint.clone())
+                        kept_runs.push(r.clone())
+                    }
+                }
+                idx.runs = kept_runs
+                let kept_queries: Vec<QueryRecord> = []
+                for q in idx.queries {
+                    if live_fps.contains(q.fingerprint) {
+                        kept_queries.push(q.clone())
+                    }
+                }
+                idx.queries = kept_queries
+            }
+        }
+
+        // Check serialized index size BEFORE writing blob or index.json.
+        let serialized = serialize_index(idx)
+        if serialized.len() > INDEX_MAX_BYTES {
+            fail StoreError.InvalidArgs { message: "index.json would exceed ${INDEX_MAX_BYTES} bytes limit (${serialized.len()} bytes); prune history to continue" }
+        }
+
+        // Write blob first, then atomically swap index.json.
+        write_atomic_0600(blob_path_of(dir, run_id), std.bytes.of_str(stored_raw).view_of())?
+        write_atomic_0600(index_path_of(dir), serialized.view_of())?
+
+        let sr = SaveResult {
+            run_id: run_id,
+            query_fingerprint: fp,
+            fp_source: fp_source,
+            pruned_runs: pruned,
+            deleted_live_bytes: deleted,
+            warnings: warnings,
+        }
+        std.Result.Ok((sr, victim_ids))
+    } catch {
+        e => std.Result.Err(e),
+    }
+
+    // Best-effort removal of pruned blobs after index.json commit (while still holding .Exclusive).
+    if out is .Ok((_sr, victims)) {
+        for vid in victims {
+            let _ = try {
+                std.sys.Fs.remove(blob_path_of(dir, vid))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+    LockGuard.unlock(move guard)
+    match out {
+        .Ok((sr, _victims)) => sr,
+        .Err(e) => fail e.clone(),
+    }
+}

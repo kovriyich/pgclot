@@ -2,7 +2,7 @@ namespace pgclot_integration_test
 
 // End-to-end integration and stress test suite against the built CLI binary.
 // Runs 100% offline with zero live PostgreSQL dependency.
-// Build first: `blood build --opt z --lto full`
+// Build first: `blood build --opt s --lto full`
 
 priv struct RunOut {
     code: i32,
@@ -45,7 +45,7 @@ priv fn resolve_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         i += 1
     }
-    std.sys.Stdio.eprintln("CLI binary not found (tried PGCLOT_BIN, ./pgclot, ./target/pgclot); run `blood build --opt z --lto full` first")
+    std.sys.Stdio.eprintln("CLI binary not found (tried PGCLOT_BIN, ./pgclot, ./target/pgclot); run `blood build --opt s --lto full` first")
     assert false
     ""
 }
@@ -204,53 +204,60 @@ priv fn extract_json_str_field(json: str, key: str) -> Option<str> {
 }
 
 // =============================================================================================
-// Group A: pkg/bsqlite end-to-end
+// Group A: pure-Blood history store end-to-end
 // =============================================================================================
 
-test "int A1: permissions 0700/0600 including active -wal and -shm sidecars" {
+priv fn store_bytes(dir: str) -> u64 needs { std.sys.Fs } {
+    let total = size_of("${dir}/index.json")
+    let blobs = "${dir}/blobs"
+    let blob_entries: Option<Vec<std.sys.DirEntry>> = try { Option.Some(std.sys.Fs.list(blobs)?) } catch { std.sys.IoError { .. } => Option.None }
+    if blob_entries is .Some(entries) {
+        for e in entries {
+            if e.kind is .File {
+                total += size_of("${blobs}/${e.name}")
+            }
+        }
+    }
+    total
+}
+
+test "int A1: permissions 0700/0600 on history/, blobs/, index.json, .lock, blobs/*.plan" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("pgclot-int-a1-")?
         defer t.close_quiet()
-        let sub = "${t.path()}/sub"
-        let db = "${sub}/history.db"
+        let db = "${t.path()}/history"
 
         let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
         assert r1.code == 0i32
-        assert mode_of(sub) == .Some(0o700u16)
-        assert mode_of(db) == .Some(0o600u16)
-
-        // Hold an open WAL connection so -wal and -shm remain on disk during and after the 2nd save.
-        let held = bsqlite.Database.open_rw(db)?
-        defer bsqlite.Database.close(move held)
-        let _ = held.exec("PRAGMA journal_mode=WAL")?
-        let _ = held.query("SELECT 1")?
+        assert mode_of(db) == .Some(0o700u16)
+        assert mode_of("${db}/blobs") == .Some(0o700u16)
+        assert mode_of("${db}/index.json") == .Some(0o600u16)
+        assert mode_of("${db}/.lock") == .Some(0o600u16)
+        assert mode_of("${db}/blobs/1.plan") == .Some(0o600u16)
 
         let r2 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
         assert r2.code == 0i32
-        assert mode_of(db) == .Some(0o600u16)
-        assert mode_of("${db}-wal") == .Some(0o600u16)
-        assert mode_of("${db}-shm") == .Some(0o600u16)
+        assert mode_of(db) == .Some(0o700u16)
+        assert mode_of("${db}/blobs") == .Some(0o700u16)
+        assert mode_of("${db}/index.json") == .Some(0o600u16)
+        assert mode_of("${db}/.lock") == .Some(0o600u16)
+        assert mode_of("${db}/blobs/2.plan") == .Some(0o600u16)
     }
 }
 
-test "int A2: no normalized_json column and on-the-fly hydration" {
+test "int A2: no normalized_json in index.json and on-the-fly hydration" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("pgclot-int-a2-")?
         defer t.close_quiet()
-        let db = "${t.path()}/history.db"
+        let db = "${t.path()}/history"
 
         let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
         assert r1.code == 0i32
 
-        let conn = bsqlite.Database.open_rw(db)?
-        defer bsqlite.Database.close(move conn)
-        let rs = pgclot.adapters.store_bsqlite.query_sql(mut conn, "PRAGMA table_info(runs)")?
-        let i = 0u64
-        while i < rs.len() {
-            let col_name = pgclot.adapters.store_bsqlite.cell_str(rs, i, 1u64)
-            assert col_name != "normalized_json"
-            i += 1
-        }
+        let idx_text = std.sys.Fs.read_text("${db}/index.json")?
+        assert !std.text.contains(idx_text, "normalized_json")
+        assert std.text.contains(idx_text, "\"schema_version\":1")
+        assert std.text.contains(idx_text, "\"raw_bytes\":")
 
         let rtag = run_bin(["history", "tag", "#1", "after-idx", "--db", db.clone()])?
         assert rtag.code == 0i32
@@ -322,14 +329,16 @@ test "int A4: fail-fast on schema_version > 1" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("pgclot-int-a4-")?
         defer t.close_quiet()
-        let db = "${t.path()}/history.db"
+        let db = "${t.path()}/history"
 
         let r1 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--db", db.clone(), "--format", "json"])?
         assert r1.code == 0i32
 
-        let conn = bsqlite.Database.open_rw(db)?
-        defer bsqlite.Database.close(move conn)
-        let _ = conn.exec("UPDATE schema_meta SET value = '99' WHERE key = 'schema_version'")?
+        let idx_path = "${db}/index.json"
+        let idx_text = std.sys.Fs.read_text(idx_path)?
+        let bumped = std.text.replace(idx_text, "\"schema_version\":1", "\"schema_version\":99")
+        std.sys.Fs.remove(idx_path)?
+        write_file_mode(idx_path, bumped, 0o600u32)?
 
         let rl = run_bin(["history", "list", "--db", db.clone()])?
         assert rl.code == 2i32
@@ -411,14 +420,15 @@ test "int A6: --max-db-mb live_bytes, >16 MiB save reclaim, prune --include-tagg
             assert rk.code == 0i32
             k += 1
         }
-        let before_reclaim = size_of(db2) + size_of("${db2}-wal")
+        let before_reclaim = store_bytes(db2)
         assert before_reclaim > 16_777_216u64
 
         let rdrop = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--save", "--max-db-mb", "1", "--db", db2.clone(), "--format", "json"])?
         assert rdrop.code == 0i32
-        let after_reclaim = size_of(db2) + size_of("${db2}-wal")
+        let after_reclaim = store_bytes(db2)
         assert after_reclaim < before_reclaim
-        assert mode_of(db2) == .Some(0o600u16)
+        assert mode_of(db2) == .Some(0o700u16)
+        assert mode_of("${db2}/index.json") == .Some(0o600u16)
 
         // Part 3: prune --keep 0 --include-tagged clears runs and shrinks db1.
         let rtag2 = run_bin(["analyze", p450.clone(), "--save", "--tag", "t2", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
@@ -427,12 +437,13 @@ test "int A6: --max-db-mb live_bytes, >16 MiB save reclaim, prune --include-tagg
         assert rtag3.code == 0i32
         assert std.text.contains(rtag3.stderr, "prune --include-tagged")
 
-        let before_prune = size_of(db1) + size_of("${db1}-wal")
+        let before_prune = store_bytes(db1)
         let rprune = run_bin(["history", "prune", "--keep", "0", "--include-tagged", "--db", db1.clone()])?
         assert rprune.code == 0i32
-        let after_prune = size_of(db1) + size_of("${db1}-wal")
+        let after_prune = store_bytes(db1)
         assert after_prune < before_prune
-        assert mode_of(db1) == .Some(0o600u16)
+        assert mode_of(db1) == .Some(0o700u16)
+        assert mode_of("${db1}/index.json") == .Some(0o600u16)
 
         let rl_empty = run_bin(["history", "list", "--format", "json", "--db", db1.clone()])?
         assert rl_empty.code == 0i32
@@ -1037,10 +1048,10 @@ test "int F1: shorthand [FILE], --help/--version, history save/diff, export, --o
         assert std.text.contains(rhelp.stdout, "analyze")
         let rver = run_bin(["--version"])?
         assert rver.code == 0i32
-        assert std.text.contains(rver.stdout, "pgclot 1.0.0")
+        assert std.text.contains(rver.stdout, "pgclot 2.0.0")
         let rhver = run_bin(["history", "--version"])?
         assert rhver.code == 0i32
-        assert std.text.contains(rhver.stdout, "pgclot 1.0.0")
+        assert std.text.contains(rhver.stdout, "pgclot 2.0.0")
 
         // history save + history diff
         let rs1 = run_bin(["history", "save", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "--tag", "before", "--db", db.clone()])?
@@ -1153,18 +1164,17 @@ test "int F3: E2E regressions for CRIT-1/2/3/4/5/6 against ./pgclot" {
         let rc6 = run_bin(["analyze", f_c6, "--save", "--redact", "--db", db.clone(), "--format", "json"])?
         assert rc6.code == 0i32
 
-        // Verify none of the CRIT-3/4/6 secrets were written into runs.raw_input in history.db
-        let conn = bsqlite.Database.open_rw(db)?
-        defer bsqlite.Database.close(move conn)
-        let rs = pgclot.adapters.store_bsqlite.query_sql(mut conn, "SELECT raw_input FROM runs")?
-        let i = 0u64
-        while i < rs.len() {
-            let raw = pgclot.adapters.store_bsqlite.cell_str(rs, i, 0u64)
-            assert !std.text.contains(raw, "sk-live-secret")
-            assert !std.text.contains(raw, "sk-live-999")
-            assert !std.text.contains(raw, "secret_token_field")
-            assert !std.text.contains(raw, "sk-live-secret-12345")
-            i += 1
+        // Verify none of the CRIT-3/4/6 secrets were written into blobs/*.plan
+        let blobs_f3 = "${db}/blobs"
+        let entries_f3 = std.sys.Fs.list(blobs_f3)?
+        for e in entries_f3 {
+            if e.kind is .File && e.name.ends_with(".plan") {
+                let raw = std.sys.Fs.read_text("${blobs_f3}/${e.name}")?
+                assert !std.text.contains(raw, "sk-live-secret")
+                assert !std.text.contains(raw, "sk-live-999")
+                assert !std.text.contains(raw, "secret_token_field")
+                assert !std.text.contains(raw, "sk-live-secret-12345")
+            }
         }
 
         // CRIT-5: PG JSON Aggregate Strategy Sorted -> Hashed is detected as shape change (not Exact)
@@ -1290,11 +1300,7 @@ Execution Time: 1.500 ms
         assert exec_b2 != 999.0
         assert exec_b2 > 1.4 && exec_b2 < 1.6
 
-        let conn = bsqlite.Database.open_rw(db)?
-        defer bsqlite.Database.close(move conn)
-        let rs = pgclot.adapters.store_bsqlite.query_sql(mut conn, "SELECT raw_input FROM runs")?
-        assert rs.len() == 1u64
-        let raw_b2 = pgclot.adapters.store_bsqlite.cell_str(rs, 0u64, 0u64)
+        let raw_b2 = std.sys.Fs.read_text("${db}/blobs/1.plan")?
         assert !std.text.contains(raw_b2, "secret_password_12345")
 
         // Blocker #3: Filter with $-identifier price$usd$ preserves child -> Seq Scan and Execution Time

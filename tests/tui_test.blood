@@ -99,8 +99,8 @@ priv fn pair_state(a: str, b: str) -> pgclot.adapters.tui.views.TuiAppState need
     pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, move pb)
 }
 
-priv fn run_row(id: i64, fp: str, ts: i64, label: str, tags: Vec<str>) -> pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
-    pgclot.adapters.store_bsqlite_ops.RunSummaryRow {
+priv fn run_row(id: i64, fp: str, ts: i64, label: str, tags: Vec<str>) -> pgclot.adapters.store_ops.RunSummaryRow {
+    pgclot.adapters.store_ops.RunSummaryRow {
         id,
         query_fingerprint: fp.clone(),
         fp_source: pgclot_core.model.FpSource.Sql,
@@ -123,8 +123,8 @@ priv fn run_row(id: i64, fp: str, ts: i64, label: str, tags: Vec<str>) -> pgclot
     }
 }
 
-priv fn runs() -> Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> {
-    let out: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+priv fn runs() -> Vec<pgclot.adapters.store_ops.RunSummaryRow> {
+    let out: Vec<pgclot.adapters.store_ops.RunSummaryRow> = []
     let t1: Vec<str> = ["baseline"]
     let t2: Vec<str> = []
     out.push(run_row(1i64, "aaaaaaaa", 100i64, "orders before", t1))
@@ -480,7 +480,7 @@ test "history: d without both marks only shows a hint; empty history is safe" {
         let e = press(mut st, 100u32)
         assert is_none(e)
         assert st.status_message == "Mark both [a] and [b] first, then press [d]"
-        let empty: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+        let empty: Vec<pgclot.adapters.store_ops.RunSummaryRow> = []
         let es = pgclot.adapters.tui.views.TuiAppState.from_history(empty)
         let codes: Vec<u32> = [106u32, 107u32, 97u32, 98u32, 100u32, terminal.KEY_ENTER, 71u32, 103u32, 47u32, terminal.KEY_ESCAPE]
         press_all(mut es, codes)
@@ -492,7 +492,7 @@ test "history: d without both marks only shows a hint; empty history is safe" {
 
 test "history: scrolling keeps the selection on screen at 80x24 with group headers" {
     provide { std.sys.Host } {
-        let many: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+        let many: Vec<pgclot.adapters.store_ops.RunSummaryRow> = []
         let i = 0i64
         while i < 60i64 {
             let tags: Vec<str> = []
@@ -1170,7 +1170,7 @@ test "history: tri-state load error retryable with r, filtered FP column, and G-
         assert ff.contains("aaaaaaaa")
         // Clear filter and verify G -> g shows disp[0] group header
         let _ = press(mut st, terminal.KEY_ESCAPE)
-        let many: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = []
+        let many: Vec<pgclot.adapters.store_ops.RunSummaryRow> = []
         let i = 0i64
         while i < 30i64 {
             let tags: Vec<str> = []

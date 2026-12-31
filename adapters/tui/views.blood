@@ -86,7 +86,7 @@ pub fn TuiAppState.from_diff(move diff: pgclot_core.model.DiffResult, plan_a: pg
     }
 }
 
-pub fn TuiAppState.from_history(move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) -> TuiAppState {
+pub fn TuiAppState.from_history(move runs: Vec<pgclot.adapters.store_ops.RunSummaryRow>) -> TuiAppState {
     TuiAppState {
         screen: Screen.History,
         tree: pgclot.adapters.tui.view_tree.TreeViewState.empty(),
@@ -195,7 +195,7 @@ pub fn TuiAppState.apply_diff(mut s: TuiAppState, move rd: pgclot_core.redact.Re
     s.set_viewport(cols, rows)
 }
 
-pub fn TuiAppState.apply_history(mut s: TuiAppState, move runs: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) {
+pub fn TuiAppState.apply_history(mut s: TuiAppState, move runs: Vec<pgclot.adapters.store_ops.RunSummaryRow>) {
     s.history.load(move runs)
     let (_tr, _br, body) = frame_body_height(s.viewport_rows)
     s.history.set_viewport(body)

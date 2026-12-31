@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MAX_BYTES=6291456
+MAX_BYTES=4194304
 MANIFEST_DIR="."
 BIN=""
 COMPANION=""
@@ -98,6 +98,7 @@ check_symbols() {
             -e 'http.Client.Reactor' \
             -e 'pkg/tls' \
             -e 'std.crypto' \
+            -e 'bsqlite' \
             | head -n 10 || true
     )
     if [ -n "$matches" ]; then
@@ -129,7 +130,7 @@ check_binary_manifest() {
         printf '%s\n' "$bad" >&2
         exit 1
     fi
-    bad=$(printf '%s\n' "$body" | grep -E 'name:[[:space:]]*"(http|tls|pg|ui|ui\.web|batatui)"' || true)
+    bad=$(printf '%s\n' "$body" | grep -E 'name:[[:space:]]*"(http|tls|pg|ui|ui\.web|batatui|bsqlite)"' || true)
     if [ -n "$bad" ]; then
         echo "guardrails: forbidden bare dependency name in $file:" >&2
         printf '%s\n' "$bad" >&2
@@ -156,6 +157,11 @@ fi
 check_symbols "$BIN"
 
 check_binary_manifest "$ROOT_MANIFEST"
+
+if [ -f "$MANIFEST_DIR/package.lock" ] && grep -Fi 'bsqlite' "$MANIFEST_DIR/package.lock" >/dev/null 2>&1; then
+    echo "guardrails: forbidden bsqlite reference found in $MANIFEST_DIR/package.lock" >&2
+    exit 1
+fi
 
 if [ -f "$TUI_MANIFEST" ]; then
     ROOT_BODY=$(strip_comments "$ROOT_MANIFEST")

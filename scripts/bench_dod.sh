@@ -81,8 +81,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
             exit 1
             ;;
     esac
-    echo "bench_dod: building release binary with --opt z --lto full..." >&2
-    "$BLOOD_BIN" build --opt z --lto full >&2
+    echo "bench_dod: building release binary with --opt s --lto full..." >&2
+    "$BLOOD_BIN" build --opt s --lto full >&2
 fi
 
 BIN=""
@@ -317,15 +317,15 @@ d500_compute = max(0.0, d500["cpu_p95"] - startup_cpu_p50)
 bin_bytes = os.path.getsize(bin_path)
 bin_mib = bin_bytes / (1024.0 * 1024.0)
 
-MAX_BIN_BYTES = 6_291_456
+MAX_BIN_BYTES = 4_194_304
 size_ok = bin_bytes <= MAX_BIN_BYTES
 checks = [
-    ("Analyze 500 nodes (compute CPU p95)", f"{a500_compute:.2f} ms (cold wall p50/p95: {a500['wall_p50']:.2f}/{a500['wall_p95']:.2f} ms)", "<= 15 ms", a500_compute <= 15.0),
-    ("Analyze 2 000 nodes (compute CPU p95)", f"{a2000_compute:.2f} ms (cold wall p50/p95: {a2000['wall_p50']:.2f}/{a2000['wall_p95']:.2f} ms)", "<= 60 ms", a2000_compute <= 60.0),
-    ("Diff 500 nodes (compute CPU p95)", f"{d500_compute:.2f} ms (cold wall p50/p95: {d500['wall_p50']:.2f}/{d500['wall_p95']:.2f} ms)", "<= 30 ms", d500_compute <= 30.0),
-    ("Peak RSS CLI (`analyze 500`)", f"{a500['max_rss_mib']:.2f} MiB", "<= 15 MiB", a500["max_rss_mib"] <= 15.0),
-    ("Peak RSS TUI (`open 500`)", f"{tui['rss_mib']:.2f} MiB (rc={tui['rc']}, bytes={tui['rendered_bytes']}, mouse={len(tui['mouse_found'])})", "<= 25 MiB", tui["rc"] == 0 and len(tui["mouse_found"]) == 0 and tui["rss_mib"] <= 25.0),
-    ("Release binary size (`--opt z --lto full`)", f"{bin_bytes:,} B ({bin_mib:.2f} MiB)", "guardrails.sh (<= 6.0 MiB)", size_ok),
+    ("Analyze 500 nodes (compute CPU p95)", f"{a500_compute:.2f} ms (cold wall p50/p95: {a500['wall_p50']:.2f}/{a500['wall_p95']:.2f} ms)", "<= 10 ms", a500_compute <= 10.0),
+    ("Analyze 2 000 nodes (compute CPU p95)", f"{a2000_compute:.2f} ms (cold wall p50/p95: {a2000['wall_p50']:.2f}/{a2000['wall_p95']:.2f} ms)", "<= 25 ms", a2000_compute <= 25.0),
+    ("Diff 500 nodes (compute CPU p95)", f"{d500_compute:.2f} ms (cold wall p50/p95: {d500['wall_p50']:.2f}/{d500['wall_p95']:.2f} ms)", "<= 15 ms", d500_compute <= 15.0),
+    ("Peak RSS CLI (`analyze 500`)", f"{a500['max_rss_mib']:.2f} MiB", "<= 12 MiB", a500["max_rss_mib"] <= 12.0),
+    ("Peak RSS TUI (`open 500`)", f"{tui['rss_mib']:.2f} MiB (rc={tui['rc']}, bytes={tui['rendered_bytes']}, mouse={len(tui['mouse_found'])})", "<= 15 MiB", tui["rc"] == 0 and len(tui["mouse_found"]) == 0 and tui["rss_mib"] <= 15.0),
+    ("Release binary size (`--opt s --lto full`)", f"{bin_bytes:,} B ({bin_mib:.2f} MiB)", "guardrails.sh (<= 4.0 MiB)", size_ok),
     ("Guardrail #2 (guardrails.sh)", "PASS" if guardrails_rc == 0 else f"FAILED (rc={guardrails_rc})", "guardrails.sh exit 0", guardrails_rc == 0),
 ]
 

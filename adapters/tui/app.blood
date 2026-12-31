@@ -59,34 +59,29 @@ priv fn web_error_text(e: pgclot.adapters.html_export.HtmlExportError) -> str {
     }
 }
 
-priv fn load_list(opts: TuiLaunchOptions) -> Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store_bsqlite.StoreError } {
-    let path = pgclot.adapters.store_bsqlite.resolve_db_path(opts.db_path)?
-    let filter = pgclot.adapters.store_bsqlite_ops.ListRunsFilter {
+priv fn load_list(opts: TuiLaunchOptions) -> Vec<pgclot.adapters.store_ops.RunSummaryRow> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let path = pgclot.adapters.store.resolve_db_path(opts.db_path)?
+    let filter = pgclot.adapters.store_ops.ListRunsFilter {
         fp: opts.fp_filter.clone(),
         tag: Option.None,
-        limit: pgclot.adapters.store_bsqlite.DEFAULT_MAX_RUNS,
+        limit: pgclot.adapters.store.DEFAULT_MAX_RUNS,
     }
-    pgclot.adapters.store_bsqlite_ops.list_runs_at_path(path, filter)?
+    pgclot.adapters.store_ops.list_runs_at_path(path, filter)?
 }
 
-priv fn load_plans(opts: TuiLaunchOptions, id_a: i64, id_b: Option<i64>) -> (pgclot_core.model.AnalysisResult, Option<pgclot_core.model.AnalysisResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store_bsqlite.StoreError } {
-    let path = pgclot.adapters.store_bsqlite.resolve_db_path(opts.db_path)?
-    let opened = pgclot.adapters.store_bsqlite.Store.open_existing(path)?
+priv fn load_plans(opts: TuiLaunchOptions, id_a: i64, id_b: Option<i64>) -> (pgclot_core.model.AnalysisResult, Option<pgclot_core.model.AnalysisResult>) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
+    let path = pgclot.adapters.store.resolve_db_path(opts.db_path)?
+    let opened = pgclot.adapters.store.Store.open_existing(path)?
     let .Some(store) = opened else {
-        fail pgclot.adapters.store_bsqlite.StoreError.NotFound { message: "no history database at ${path}" }
+        fail pgclot.adapters.store.StoreError.NotFound { message: "no history directory at ${path}" }
     }
-    defer pgclot.adapters.store_bsqlite.Store.close(move store)
+    defer pgclot.adapters.store.Store.close(move store)
     // single run: honour the session redact mode; diff: both sides raw, redaction is applied by the diff facade
     let mode = match id_b {
         .Some(_) => pgclot_core.redact.RedactMode.None,
         .None => opts.redact_mode,
     }
-    let plan_a = pgclot.adapters.store_bsqlite_ops.load_run(mut store, id_a, mode)?
-    let out_b: Option<pgclot_core.model.AnalysisResult> = match id_b {
-        .Some(bid) => Option.Some(pgclot.adapters.store_bsqlite_ops.load_run(mut store, bid, mode)?),
-        .None => Option.None,
-    }
-    (plan_a, out_b)
+    pgclot.adapters.store_ops.load_run_pair_by_id(mut store, id_a, id_b, mode)?
 }
 
 priv fn set_status(mut state: pgclot.adapters.tui.views.TuiAppState, msg: str) {
@@ -157,7 +152,7 @@ priv fn run_effect(
                 state.apply_history(move runs)
             } catch {
                 e => {
-                    let msg = pgclot.adapters.store_bsqlite.error_text(e)
+                    let msg = pgclot.adapters.store.error_text(e)
                     state.fail_history(msg)
                     set_status(mut state, msg)
                 },
@@ -169,7 +164,7 @@ priv fn run_effect(
                 let (plan, _unused) = load_plans(opts, run_id, Option.None)?
                 state.apply_plan(move plan)
             } catch {
-                e => set_status(mut state, pgclot.adapters.store_bsqlite.error_text(e)),
+                e => set_status(mut state, pgclot.adapters.store.error_text(e)),
             }
             false
         },
@@ -186,7 +181,7 @@ priv fn run_effect(
                     state.apply_diff(move rd)
                 }
             } catch {
-                e => set_status(mut state, pgclot.adapters.store_bsqlite.error_text(e)),
+                e => set_status(mut state, pgclot.adapters.store.error_text(e)),
             }
             false
         },
@@ -353,7 +348,7 @@ pub fn run_tui_history(opts: TuiLaunchOptions) -> u8 needs { std.sys.Stdio, std.
         let runs = load_list(opts)?
         pgclot.adapters.tui.views.TuiAppState.from_history(move runs)
     } catch {
-        e => pgclot.adapters.tui.views.TuiAppState.from_history_failed(pgclot.adapters.store_bsqlite.error_text(e)),
+        e => pgclot.adapters.tui.views.TuiAppState.from_history_failed(pgclot.adapters.store.error_text(e)),
     }
     run_state(move state, opts)
 }

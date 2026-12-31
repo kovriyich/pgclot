@@ -161,9 +161,9 @@ pub fn cmd_err(message: str) -> CmdError {
     CmdError { message: message.clone(), code: 2u8 }
 }
 
-priv fn e_store(e: pgclot.adapters.store_bsqlite.StoreError) -> CmdError {
-    let code = pgclot.adapters.store_bsqlite.error_exit_code(e).to_u8()
-    CmdError { message: pgclot.adapters.store_bsqlite.error_text(e), code }
+priv fn e_store(e: pgclot.adapters.store.StoreError) -> CmdError {
+    let code = pgclot.adapters.store.error_exit_code(e).to_u8()
+    CmdError { message: pgclot.adapters.store.error_text(e), code }
 }
 
 priv fn e_psql(e: pgclot.adapters.psql_runner.PsqlError) -> CmdError {
@@ -388,14 +388,14 @@ priv fn validate_save_storage(c: CommonOptions, s: SaveOptions) needs { std.sys.
     }
     if s.tag is .Some(t) {
         try {
-            pgclot.adapters.store_bsqlite.validate_tag_name(t)?
+            pgclot.adapters.store.validate_tag_name(t)?
         } catch {
             e => fail e_store(e),
         }
     }
     try {
-        let _p = pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
-        let _m = pgclot.adapters.store_bsqlite.resolve_max_db_mb(s.max_db_mb)?
+        let _p = pgclot.adapters.store.resolve_db_path(c.db)?
+        let _m = pgclot.adapters.store.resolve_max_db_mb(s.max_db_mb)?
     } catch {
         e => fail e_store(e),
     }
@@ -508,21 +508,12 @@ priv fn present_plan(plan: pgclot_core.model.AnalysisResult, fmt: str, c: Common
 // ---------------------------------------------------------------------------------------------
 
 priv fn load_from_store(
-    mut store: pgclot.adapters.store_bsqlite.Store,
+    mut store: pgclot.adapters.store.Store,
     raw: str,
     fp: Option<str>,
-) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs } fails { CmdError } {
-    let target = try {
-        pgclot.adapters.store_bsqlite_ops.resolve_ref(mut store, raw, fp)?
-    } catch {
-        e => fail e_store(e),
-    }
-    let run_id = match target {
-        .RunId { id } => id,
-        _ => fail cmd_err("'${raw}' is not a history reference"),
-    }
+) -> pgclot_core.model.AnalysisResult needs { std.sys.Fs, std.sys.Clock } fails { CmdError } {
     try {
-        pgclot.adapters.store_bsqlite_ops.load_run(mut store, run_id, .None)?
+        pgclot.adapters.store_ops.load_ref_run(mut store, raw, fp, .None)?
     } catch {
         e => fail e_store(e),
     }
@@ -532,14 +523,14 @@ priv fn load_db_run(db_path: str, raw: str, fp: Option<str>) -> pgclot_core.mode
     needs { std.sys.Fs, std.sys.Clock } fails { CmdError }
 {
     let opened = try {
-        pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+        pgclot.adapters.store.Store.open_existing(db_path)?
     } catch {
         e => fail e_store(e),
     }
     let .Some(store) = opened else {
-        fail cmd_err("history database '${db_path}' does not exist")
+        fail cmd_err("history directory '${db_path}' does not exist")
     }
-    defer pgclot.adapters.store_bsqlite.Store.close(move store)
+    defer pgclot.adapters.store.Store.close(move store)
     load_from_store(mut store, raw, fp)?
 }
 
@@ -565,13 +556,13 @@ pub fn load_ref(raw: str, c: CommonOptions) -> pgclot_core.model.AnalysisResult
 {
     let cap = input_cap_bytes(c.max_input_mb)?
     let parsed = try {
-        pgclot.adapters.store_bsqlite_ops.classify_ref(raw)?
+        pgclot.adapters.store_ops.classify_ref(raw)?
     } catch {
         e => fail e_store(e),
     }
-    if pgclot.adapters.store_bsqlite_ops.is_db_ref(parsed) {
+    if pgclot.adapters.store_ops.is_db_ref(parsed) {
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+            pgclot.adapters.store.resolve_db_path(c.db)?
         } catch {
             e => fail e_store(e),
         }
@@ -748,12 +739,12 @@ priv fn save_analysis(
     s: SaveOptions,
 ) -> Saved needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { CmdError } {
     let db_path = try {
-        pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+        pgclot.adapters.store.resolve_db_path(c.db)?
     } catch {
         e => fail e_store(e),
     }
     let max_db_mb = try {
-        pgclot.adapters.store_bsqlite.resolve_max_db_mb(s.max_db_mb)?
+        pgclot.adapters.store.resolve_max_db_mb(s.max_db_mb)?
     } catch {
         e => fail e_store(e),
     }
@@ -761,7 +752,7 @@ priv fn save_analysis(
         .Some(g) => g.clone(),
         .None => detect_git_rev(),
     }
-    let req = pgclot.adapters.store_bsqlite.SaveRequest {
+    let req = pgclot.adapters.store.SaveRequest {
         analysis: plan.clone(),
         raw_input: raw_input.clone(),
         sample_sql: sample_sql.clone(),
@@ -771,17 +762,17 @@ priv fn save_analysis(
         tag: s.tag.clone(),
         force_tag: s.force,
         redact_mode: mode_of(c),
-        max_runs: pgclot.adapters.store_bsqlite.DEFAULT_MAX_RUNS,
+        max_runs: pgclot.adapters.store.DEFAULT_MAX_RUNS,
         max_db_mb,
     }
     let store = try {
-        pgclot.adapters.store_bsqlite.Store.open(db_path)?
+        pgclot.adapters.store.Store.open(db_path)?
     } catch {
         e => fail e_store(e),
     }
-    defer pgclot.adapters.store_bsqlite.Store.close(move store)
+    defer pgclot.adapters.store.Store.close(move store)
     let r = try {
-        pgclot.adapters.store_bsqlite.save_run(mut store, req)?
+        pgclot.adapters.store.save_run(mut store, req)?
     } catch {
         e => fail e_store(e),
     }
@@ -982,40 +973,18 @@ priv fn load_two_db_runs(
     needs { std.sys.Fs, std.sys.Clock } fails { CmdError }
 {
     let opened = try {
-        pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+        pgclot.adapters.store.Store.open_existing(db_path)?
     } catch {
         e => fail e_store(e),
     }
     let .Some(store) = opened else {
-        fail cmd_err("history database '${db_path}' does not exist")
+        fail cmd_err("history directory '${db_path}' does not exist")
     }
-    defer pgclot.adapters.store_bsqlite.Store.close(move store)
-    // Single Store handle + shared read snapshot across both references (no TOCTOU skew).
-    let _ = try {
-        pgclot.adapters.store_bsqlite.exec_sql(mut store.db, "BEGIN")?
+    defer pgclot.adapters.store.Store.close(move store)
+    try {
+        pgclot.adapters.store_ops.load_two_runs(mut store, raw_a, raw_b, fp)?
     } catch {
         e => fail e_store(e),
-    }
-    let inner: std.Result<(pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult), CmdError> = try {
-        let pa = load_from_store(mut store, raw_a, fp)?
-        let pb = load_from_store(mut store, raw_b, fp)?
-        std.Result.Ok((pa, pb))
-    } catch {
-        e => std.Result.Err(e),
-    }
-    let end_stmt = if inner.is_ok() { "COMMIT" } else { "ROLLBACK" }
-    let _ = try {
-        pgclot.adapters.store_bsqlite.exec_sql(mut store.db, end_stmt)?
-    } catch {
-        pgclot.adapters.store_bsqlite.StoreError.Sqlite { .. }
-        | pgclot.adapters.store_bsqlite.StoreError.BusyTimeout { .. }
-        | pgclot.adapters.store_bsqlite.StoreError.Io { .. }
-        | pgclot.adapters.store_bsqlite.StoreError.Corrupt { .. } => 0i64,
-        e => fail e_store(e),
-    }
-    match inner {
-        .Ok(pair) => pair,
-        .Err(e) => fail e,
     }
 }
 
@@ -1024,34 +993,34 @@ priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i6
 {
     let cap = input_cap_bytes(c.max_input_mb)?
     let pa_ref = try {
-        pgclot.adapters.store_bsqlite_ops.classify_ref(a)?
+        pgclot.adapters.store_ops.classify_ref(a)?
     } catch {
         e => fail e_store(e),
     }
     let pb_ref = try {
-        pgclot.adapters.store_bsqlite_ops.classify_ref(b)?
+        pgclot.adapters.store_ops.classify_ref(b)?
     } catch {
         e => fail e_store(e),
     }
-    let a_is_db = pgclot.adapters.store_bsqlite_ops.is_db_ref(pa_ref)
-    let b_is_db = pgclot.adapters.store_bsqlite_ops.is_db_ref(pb_ref)
+    let a_is_db = pgclot.adapters.store_ops.is_db_ref(pa_ref)
+    let b_is_db = pgclot.adapters.store_ops.is_db_ref(pb_ref)
     let (plan_a, plan_b) = if a_is_db && b_is_db {
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+            pgclot.adapters.store.resolve_db_path(c.db)?
         } catch {
             e => fail e_store(e),
         }
         load_two_db_runs(db_path, a, b, c.fp)?
     } else if a_is_db {
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+            pgclot.adapters.store.resolve_db_path(c.db)?
         } catch {
             e => fail e_store(e),
         }
         (load_db_run(db_path, a, c.fp)?, load_non_db_ref(b, cap)?)
     } else if b_is_db {
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(c.db)?
+            pgclot.adapters.store.resolve_db_path(c.db)?
         } catch {
             e => fail e_store(e),
         }
@@ -1297,7 +1266,7 @@ priv fn json_num(f: f64) -> str {
     if std.f64.is_finite(f) { "${f}" } else { "0" }
 }
 
-pub fn render_runs_json(rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>) -> str {
+pub fn render_runs_json(rows: Vec<pgclot.adapters.store_ops.RunSummaryRow>) -> str {
     let out = "["
     let first = true
     for r in rows {
@@ -1424,7 +1393,7 @@ priv fn ansi_wrap(text: str, code: str, no_color: bool) -> str {
 }
 
 pub fn render_runs_table(
-    rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow>,
+    rows: Vec<pgclot.adapters.store_ops.RunSummaryRow>,
     opts: pgclot_core.format_md.FormatOptions,
 ) -> str {
     let header = "${pad("ID", 6u64)}${pad("FINGERPRINT", 18u64)}${pad("TAGS", 20u64)}${pad("EXEC(ms)", 12u64)}${pad("BUFFERS", 12u64)}${pad("CRIT", 6u64)}LABEL"
@@ -1468,16 +1437,16 @@ pub fn exec_history_list(o: ListOptions) -> CommandOutcome needs { std.sys.Fs, s
             fail cmd_err("unsupported --format '${fmt}'; expected one of: table, json")
         }
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(o.db)?
+            pgclot.adapters.store.resolve_db_path(o.db)?
         } catch {
             e => fail e_store(e),
         }
-        let filter = pgclot.adapters.store_bsqlite_ops.ListRunsFilter.default()
+        let filter = pgclot.adapters.store_ops.ListRunsFilter.default()
         filter.fp = o.fp.clone()
         filter.tag = o.tag.clone()
         filter.limit = o.limit
         let rows = try {
-            pgclot.adapters.store_bsqlite_ops.list_runs_at_path(db_path, filter)?
+            pgclot.adapters.store_ops.list_runs_at_path(db_path, filter)?
         } catch {
             e => fail e_store(e),
         }
@@ -1498,11 +1467,11 @@ pub fn exec_history_show(o: ShowOptions) -> CommandOutcome
         let c = o.common
         let fmt = validate_output(c, analyze_formats(), "table")?
         let parsed = try {
-            pgclot.adapters.store_bsqlite_ops.classify_ref(o.reference)?
+            pgclot.adapters.store_ops.classify_ref(o.reference)?
         } catch {
             e => fail e_store(e),
         }
-        if !pgclot.adapters.store_bsqlite_ops.is_db_ref(parsed) {
+        if !pgclot.adapters.store_ops.is_db_ref(parsed) {
             fail cmd_err("history show needs #<id>, @<tag>, @<fp>:<tag>, latest or prev; got '${o.reference}'")
         }
         let plan = load_ref(o.reference, c)?
@@ -1517,21 +1486,21 @@ pub fn exec_history_show(o: ShowOptions) -> CommandOutcome
 pub fn exec_history_tag(o: TagOptions) -> CommandOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     try {
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(o.db)?
+            pgclot.adapters.store.resolve_db_path(o.db)?
         } catch {
             e => fail e_store(e),
         }
         let opened = try {
-            pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+            pgclot.adapters.store.Store.open_existing(db_path)?
         } catch {
             e => fail e_store(e),
         }
         let .Some(store) = opened else {
-            fail cmd_err("history database '${db_path}' does not exist")
+            fail cmd_err("history directory '${db_path}' does not exist")
         }
-        defer pgclot.adapters.store_bsqlite.Store.close(move store)
+        defer pgclot.adapters.store.Store.close(move store)
         let id = try {
-            pgclot.adapters.store_bsqlite_ops.assign_tag(mut store, o.reference, o.name, o.force, o.fp)?
+            pgclot.adapters.store_ops.assign_tag(mut store, o.reference, o.name, o.force, o.fp)?
         } catch {
             e => fail e_store(e),
         }
@@ -1545,27 +1514,27 @@ pub fn exec_history_tag(o: TagOptions) -> CommandOutcome needs { std.sys.Fs, std
 pub fn exec_history_prune(o: PruneCommandOptions) -> CommandOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
     try {
         let db_path = try {
-            pgclot.adapters.store_bsqlite.resolve_db_path(o.db)?
+            pgclot.adapters.store.resolve_db_path(o.db)?
         } catch {
             e => fail e_store(e),
         }
         let opened = try {
-            pgclot.adapters.store_bsqlite.Store.open_existing(db_path)?
+            pgclot.adapters.store.Store.open_existing_with_limit(db_path, pgclot.adapters.store.INDEX_RECOVERY_MAX_BYTES)?
         } catch {
             e => fail e_store(e),
         }
         let .Some(store) = opened else {
-            fail cmd_err("history database '${db_path}' does not exist")
+            fail cmd_err("history directory '${db_path}' does not exist")
         }
-        let popts = pgclot.adapters.store_bsqlite_ops.PruneOptions {
+        let popts = pgclot.adapters.store_ops.PruneOptions {
             keep: o.keep,
             older_than_days: o.older_than_days,
             max_db_mb: o.max_db_mb,
             include_tagged: o.include_tagged,
         }
-        defer pgclot.adapters.store_bsqlite.Store.close(move store)
+        defer pgclot.adapters.store.Store.close(move store)
         let r = try {
-            pgclot.adapters.store_bsqlite_ops.prune_history(mut store, popts)?
+            pgclot.adapters.store_ops.prune_history(mut store, popts)?
         } catch {
             e => fail e_store(e),
         }
