@@ -15,28 +15,23 @@ pub fn budget_byte_limit(budget: u64) -> u64 {
 // RFC 8259 string escaping & UTF-8-safe / JSON-aware truncation
 // ---------------------------------------------------------------------------
 
-priv fn json_escaped_char_len(cp: u32) -> u64 {
-    if cp == '"' || cp == '\\' || cp == 8u32 || cp == 12u32
-        || cp == '\n' || cp == '\r' || cp == '\t'
-    {
-        2u64
-    } else if cp < 32u32 {
-        6u64
-    } else if cp < 0x80u32 {
-        1u64
-    } else if cp < 0x800u32 {
-        2u64
-    } else if cp < 0x10000u32 {
-        3u64
-    } else {
-        4u64
-    }
-}
-
 priv fn json_escaped_len(s: str) -> u64 {
-    let total = 0u64
-    for cp in s.chars() {
-        total += json_escaped_char_len(cp)
+    let bs: [u8] = s
+    let n = bs.len
+    let total = n
+    let i = 0u64
+    while i < n {
+        let b = bs[i]
+        if b < 0x20u8 {
+            if b == 8u8 || b == 12u8 || b == '\n' || b == '\r' || b == '\t' {
+                total += 1u64
+            } else {
+                total += 5u64
+            }
+        } else if b == '"' || b == '\\' {
+            total += 1u64
+        }
+        i += 1u64
     }
     total
 }
@@ -59,6 +54,49 @@ pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
     out
 }
 
+priv fn json_trunc_cut(s: str, target_json_bytes: u64) -> u64 {
+    let bs: [u8] = s
+    let n = bs.len
+    let i = 0u64
+    let used = 0u64
+    while i < n {
+        let b = bs[i]
+        if b < 0x80u8 {
+            let w = if b < 0x20u8 {
+                if b == 8u8 || b == 12u8 || b == '\n' || b == '\r' || b == '\t' {
+                    2u64
+                } else {
+                    6u64
+                }
+            } else if b == '"' || b == '\\' {
+                2u64
+            } else {
+                1u64
+            }
+            if used + w > target_json_bytes {
+                break
+            }
+            used += w
+            i += 1u64
+        } else {
+            let clen = if b < 0xE0u8 {
+                2u64
+            } else if b < 0xF0u8 {
+                3u64
+            } else {
+                4u64
+            }
+            let step = if i + clen <= n { clen } else { n - i }
+            if used + step > target_json_bytes {
+                break
+            }
+            used += step
+            i += step
+        }
+    }
+    i
+}
+
 pub fn truncate_json_utf8(s: str, max_json_bytes: u64) -> str {
     if max_json_bytes == 0u64 {
         return ""
@@ -67,44 +105,29 @@ pub fn truncate_json_utf8(s: str, max_json_bytes: u64) -> str {
         return s.clone()
     }
     if max_json_bytes < 3u64 {
-        let out = std.text.Builder.new()
-        let used = 0u64
-        for cp in s.chars() {
-            let w = json_escaped_char_len(cp)
-            if used + w > max_json_bytes {
-                break
-            }
-            let _ = out.push_scalar(cp)
-            used += w
-        }
-        return out.finish()
+        let cut = json_trunc_cut(s, max_json_bytes)
+        let out: str = s[0u64..cut].clone()
+        return out
     }
-    let target = max_json_bytes - 3u64
-    let out = std.text.Builder.new()
-    let used = 0u64
-    for cp in s.chars() {
-        let w = json_escaped_char_len(cp)
-        if used + w > target {
-            break
-        }
-        let _ = out.push_scalar(cp)
-        used += w
-    }
-    out.push_str("...")
-    out.finish()
+    let cut = json_trunc_cut(s, max_json_bytes - 3u64)
+    let out: str = s[0u64..cut].clone()
+    out.push("...")
+    out
 }
 
 // ---------------------------------------------------------------------------
-// Finite, -0.0-safe f64 JSON formatting
+// Finite, -0.0-safe f64 JSON formatting & zero-overhead JSON builder
 // ---------------------------------------------------------------------------
 
 priv fn is_neg_zero_text(s: str) -> bool {
-    if s.len() < 2u64 || s.byte(0) != '-' {
+    let bs: [u8] = s
+    let n = bs.len
+    if n < 2u64 || bs[0u64] != '-' {
         return false
     }
     let i = 1u64
-    while i < s.len() {
-        let b = s.byte(i)
+    while i < n {
+        let b = bs[i]
         if b != '0' && b != '.' {
             return false
         }
@@ -113,98 +136,290 @@ priv fn is_neg_zero_text(s: str) -> bool {
     true
 }
 
-priv fn push_json_f64_full(mut out: std.bytes.Bytes, x: f64) {
-    if !std.f64.is_finite(x) || x == 0.0 {
-        out.push_str("0.0")
+// ---------------------------------------------------------------------------
+// Single-pass SIMD script-safe JSON string escaper
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn needs_script_json_escape_byte(b: u8) -> bool {
+    b < 0x20u8 || b == '"' || b == '\\' || b == '<' || b == '>' || b == '&' || b == 0xE2u8
+}
+
+@inline(always)
+priv fn script_esc_lanes16(v: simd<u8, 16>) -> simd<bool, 16> {
+    (v < std.simd.u8x16.splat(0x20u8))
+        | (v == std.simd.u8x16.splat('"'))
+        | (v == std.simd.u8x16.splat('\\'))
+        | (v == std.simd.u8x16.splat('<'))
+        | (v == std.simd.u8x16.splat('>'))
+        | (v == std.simd.u8x16.splat('&'))
+        | (v == std.simd.u8x16.splat(0xE2u8))
+}
+
+@overflow(wrap)
+priv fn find_script_json_escape(bs: [u8], from: u64) -> u64 {
+    let n = bs.len
+    let i = from
+    while i + 16u64 <= n {
+        let m = std.simd.boolx16.bitmask(script_esc_lanes16(std.simd.u8x16.load(bs, i)))
+        if m != 0u32 {
+            return i + m.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    if n >= 16u64 && i < n {
+        let tail_start = n - 16u64
+        let shift = (i - tail_start).to_u32()
+        let m = std.simd.boolx16.bitmask(script_esc_lanes16(std.simd.u8x16.load(bs, tail_start))) >> shift
+        if m != 0u32 {
+            return i + m.trailing_zeros().to_u64()
+        }
+        return n
+    }
+    while i < n {
+        if needs_script_json_escape_byte(bs[i]) {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+@inline(never)
+priv fn push_json_str_script_safe(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    let n = bs.len
+    if n == 0u64 {
+        out.push_u16_le(0x2222u16)
         return
     }
-    let tmp: str = ""
-    std.text.push_f64_shortest(mut tmp, x)
-    if is_neg_zero_text(tmp) {
-        out.push_str("0.0")
-    } else {
-        out.push_str(tmp)
+    let esc0 = find_script_json_escape(bs, 0u64)
+    if esc0 == n {
+        let _ = out.write_spare(n + 2u64, { mut w =>
+            w.push('"')
+            w.push_bytes(bs)
+            w.push('"')
+        })
+        return
     }
+    out.reserve(n + 16u64)
+    out.push_byte('"')
+    let start = 0u64
+    let i = esc0
+    while i < n {
+        let b = bs[i]
+        if b == '"' {
+            if i > start { out.push_bytes(bs[start..i]) }
+            out.push_u16_le(0x225Cu16)
+            i += 1u64
+            start = i
+        } else if b == '\\' {
+            if i > start { out.push_bytes(bs[start..i]) }
+            out.push_u16_le(0x5C5Cu16)
+            i += 1u64
+            start = i
+        } else if b == '<' {
+            if i > start { out.push_bytes(bs[start..i]) }
+            out.push_str("\\u003c")
+            i += 1u64
+            start = i
+        } else if b == '>' {
+            if i > start { out.push_bytes(bs[start..i]) }
+            out.push_str("\\u003e")
+            i += 1u64
+            start = i
+        } else if b == '&' {
+            if i > start { out.push_bytes(bs[start..i]) }
+            out.push_str("\\u0026")
+            i += 1u64
+            start = i
+        } else if b < 0x20u8 {
+            if i > start { out.push_bytes(bs[start..i]) }
+            if b == '\n' {
+                out.push_u16_le(0x6E5Cu16)
+            } else if b == '\r' {
+                out.push_u16_le(0x725Cu16)
+            } else if b == '\t' {
+                out.push_u16_le(0x745Cu16)
+            } else if b == 8u8 {
+                out.push_u16_le(0x625Cu16)
+            } else if b == 12u8 {
+                out.push_u16_le(0x665Cu16)
+            } else {
+                out.push_str("\\u00")
+                let hi = (b >> 4u8) & 0x0Fu8
+                let lo = b & 0x0Fu8
+                let h0 = if hi < 10u8 { 48u8 + hi } else { 87u8 + hi }
+                let h1 = if lo < 10u8 { 48u8 + lo } else { 87u8 + lo }
+                out.push_u16_le(h0.to_u16() | (h1.to_u16() << 8u16))
+            }
+            i += 1u64
+            start = i
+        } else if b == 0xE2u8 && i + 2u64 < n && bs[i + 1u64] == 0x80u8 {
+            let b2 = bs[i + 2u64]
+            if b2 == 0xA8u8 {
+                if i > start { out.push_bytes(bs[start..i]) }
+                out.push_str("\\u2028")
+                i += 3u64
+                start = i
+            } else if b2 == 0xA9u8 {
+                if i > start { out.push_bytes(bs[start..i]) }
+                out.push_str("\\u2029")
+                i += 3u64
+                start = i
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+        if i < n {
+            i = find_script_json_escape(bs, i)
+        }
+    }
+    if start < n {
+        out.push_bytes(bs[start..n])
+    }
+    out.push_byte('"')
 }
-
-priv fn fmt_f64_compact_str(x: f64, max_dec: u8) -> str {
-    if !std.f64.is_finite(x) || x == 0.0 {
-        return "0"
-    }
-    let ax = if x < 0.0 { -x } else { x }
-    let tmp: str = ""
-    if ax >= 1.0e15 || ax < 1.0e-4 {
-        std.text.push_f64_shortest_compact(mut tmp, x)
-    } else {
-        std.text.push_f64_trimmed(mut tmp, x, max_dec)
-    }
-    if is_neg_zero_text(tmp) || tmp == "0" {
-        return "0"
-    }
-    tmp
-}
-
-priv fn push_json_f64_compact(mut out: std.bytes.Bytes, x: f64, max_dec: u8) {
-    out.push_str(fmt_f64_compact_str(x, max_dec))
-}
-
-// ---------------------------------------------------------------------------
-// Minimal JSON builder helper (tracks commas per object/array level)
-// ---------------------------------------------------------------------------
 
 priv struct Jb {
     b: std.bytes.Bytes,
-    first: Vec<bool>,
+    tmp: str,
+    script_safe: bool,
 }
 
-priv fn Jb.new() -> Jb {
-    Jb.with_capacity(256u64)
+priv fn Jb.with_capacity(cap: u64, script_safe: bool) -> Jb {
+    Jb { b: std.bytes.Bytes.with_capacity(cap), tmp: "", script_safe }
 }
 
-priv fn Jb.with_capacity(cap: u64) -> Jb {
-    let first: Vec<bool> = []
-    Jb { b: std.bytes.Bytes.with_capacity(cap), first }
+priv fn Jb.finish(move j: Jb) -> std.bytes.Bytes {
+    j.b
 }
 
-priv fn Jb.comma(mut j: Jb) {
-    let n = j.first.len()
-    if n > 0u64 {
-        if j.first[n - 1u64] {
-            j.first[n - 1u64] = false
-        } else {
-            j.b.push_byte(',')
-        }
+@inline(always)
+priv fn Jb.push_json_str(mut j: Jb, s: str) {
+    if !j.script_safe {
+        std.json.push_str(mut j.b, s)
+    } else {
+        push_json_str_script_safe(mut j.b, s)
     }
 }
 
-priv fn Jb.begin_obj(mut j: Jb) {
-    j.b.push_byte('{')
-    j.first.push(true)
+@cold
+priv fn Jb.push_f64_full_slow(mut j: Jb, x: f64) {
+    j.tmp.clear()
+    std.text.push_f64_shortest(mut j.tmp, x)
+    j.b.push_str(j.tmp)
 }
 
-priv fn Jb.end_obj(mut j: Jb) {
-    let _ = j.first.pop() ?? false
-    j.b.push_byte('}')
+@inline(never)
+priv fn Jb.push_f64_full_nz(mut j: Jb, x: f64) {
+    if !std.f64.is_finite(x) {
+        j.b.push_u24_le(0x30_2E_30u32)
+        return
+    }
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    if ax < 1.0e11 {
+        if ax >= 1.0 {
+            let ip = ax.to_u64()
+            if ip.to_f64() == ax {
+                if neg {
+                    j.b.push_byte('-')
+                }
+                j.b.push_u64(ip)
+                j.b.push_u16_le(0x302Eu16)
+                return
+            }
+        }
+        if ax >= 0.001 {
+            let scaled = (ax * 1000.0 + 0.5).to_u64()
+            if scaled.to_f64() / 1000.0 == ax {
+                if neg {
+                    j.b.push_byte('-')
+                }
+                let int_part = scaled / 1000u64
+                let frac = (scaled - int_part * 1000u64).to_u32()
+                j.b.push_u64(int_part)
+                if frac == 0u32 {
+                    j.b.push_u16_le(0x302Eu16)
+                } else {
+                    let d0 = frac / 100u32
+                    let r1 = frac - d0 * 100u32
+                    if r1 == 0u32 {
+                        j.b.push_u16_le(0x2Eu16 | ((d0.to_u16() + 48u16) << 8u16))
+                    } else {
+                        let d1 = r1 / 10u32
+                        let d2 = r1 - d1 * 10u32
+                        if d2 == 0u32 {
+                            j.b.push_u24_le(0x2Eu32 | ((d0 + 48u32) << 8u32) | ((d1 + 48u32) << 16u32))
+                        } else {
+                            j.b.push_u32_le(
+                                0x2Eu32
+                                    | ((d0 + 48u32) << 8u32)
+                                    | ((d1 + 48u32) << 16u32)
+                                    | ((d2 + 48u32) << 24u32),
+                            )
+                        }
+                    }
+                }
+                return
+            }
+        }
+    }
+    j.push_f64_full_slow(x)
 }
 
-priv fn Jb.begin_arr(mut j: Jb) {
-    j.b.push_byte('[')
-    j.first.push(true)
+@inline(always)
+priv fn Jb.push_f64_full(mut j: Jb, x: f64) {
+    if x == 0.0 {
+        j.b.push_u24_le(0x30_2E_30u32)
+        return
+    }
+    j.push_f64_full_nz(x)
 }
 
-priv fn Jb.end_arr(mut j: Jb) {
-    let _ = j.first.pop() ?? false
-    j.b.push_byte(']')
+@inline
+priv fn Jb.fmt_f64_compact_tmp(mut j: Jb, x: f64, max_dec: u8) -> bool {
+    if !std.f64.is_finite(x) || x == 0.0 {
+        return false
+    }
+    let ax = if x < 0.0 { -x } else { x }
+    j.tmp.clear()
+    if ax >= 1.0e15 || ax < 1.0e-4 {
+        std.text.push_f64_shortest_compact(mut j.tmp, x)
+        return true
+    }
+    std.text.push_f64_trimmed(mut j.tmp, x, max_dec)
+    if j.tmp == "0" || (x < 0.0 && is_neg_zero_text(j.tmp)) {
+        return false
+    }
+    true
 }
 
-priv fn Jb.key(mut j: Jb, k: str) {
-    j.comma()
+@inline
+priv fn Jb.push_f64_compact(mut j: Jb, x: f64, max_dec: u8) {
+    if j.fmt_f64_compact_tmp(x, max_dec) {
+        j.b.push_str(j.tmp)
+    } else {
+        j.b.push_byte('0')
+    }
+}
+
+priv fn Jb.push_dynamic_key(mut j: Jb, k: str, comma: bool) {
+    if comma {
+        j.b.push_byte(',')
+    }
     let bs: [u8] = k
+    let n = bs.len
     let simple = true
     let i = 0u64
-    while i < bs.len() {
+    while i < n {
         let c = bs[i]
-        if c < 0x20u8 || c >= 0x80u8 || c == '"' || c == '\\' {
+        if c < 0x20u8 || c >= 0x80u8 || c == '"' || c == '\\'
+            || (j.script_safe && (c == '<' || c == '>' || c == '&'))
+        {
             simple = false
             break
         }
@@ -212,50 +427,54 @@ priv fn Jb.key(mut j: Jb, k: str) {
     }
     if simple {
         j.b.push_byte('"')
-        j.b.push_str(k)
-        j.b.push_byte('"')
+        j.b.push_bytes(bs)
+        j.b.push_str("\":")
     } else {
-        std.json.push_str(mut j.b, k)
+        j.push_json_str(k)
+        j.b.push_byte(':')
     }
-    j.b.push_byte(':')
 }
 
-priv fn Jb.key_lit(mut j: Jb, k: str) {
-    j.comma()
-    j.b.push_byte('"')
-    j.b.push_str(k)
-    j.b.push_str("\":")
+// Static-prefix emitters (caller passes pre-formatted literal prefix like `,"field":` or `{"field":`)
+
+@inline(always)
+priv fn Jb.p_str(mut j: Jb, pfx: str, v: str) {
+    j.b.push_str(pfx)
+    j.push_json_str(v)
 }
 
-priv fn Jb.f_str(mut j: Jb, k: str, v: str) {
-    j.key(k)
-    std.json.push_str(mut j.b, v)
-}
-
-priv fn Jb.f_str_nz(mut j: Jb, k: str, v: str) {
+@inline(always)
+priv fn Jb.p_str_nz(mut j: Jb, pfx: str, v: str) {
     if v.len() > 0u64 {
-        j.f_str(k, v)
+        j.b.push_str(pfx)
+        j.push_json_str(v)
     }
 }
 
-priv fn Jb.f_opt_str(mut j: Jb, k: str, v: Option<str>) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_opt_str_or(mut j: Jb, pfx: str, null_lit: str, v: Option<str>) {
     match v {
-        .Some(s) => std.json.push_str(mut j.b, s),
-        .None => j.b.push_str("null"),
+        .Some(s) => {
+            j.b.push_str(pfx)
+            j.push_json_str(s)
+        },
+        .None => j.b.push_str(null_lit),
     }
 }
 
-priv fn Jb.f_opt_str_nz(mut j: Jb, k: str, v: Option<str>) {
+@inline(always)
+priv fn Jb.p_opt_str_nz(mut j: Jb, pfx: str, v: Option<str>) {
     if v is .Some(s) {
         if s.len() > 0u64 {
-            j.f_str(k, s)
+            j.b.push_str(pfx)
+            j.push_json_str(s)
         }
     }
 }
 
-priv fn Jb.f_bool(mut j: Jb, k: str, v: bool) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_bool(mut j: Jb, pfx: str, v: bool) {
+    j.b.push_str(pfx)
     if v {
         j.b.push_str("true")
     } else {
@@ -263,597 +482,879 @@ priv fn Jb.f_bool(mut j: Jb, k: str, v: bool) {
     }
 }
 
-priv fn Jb.f_bool_nz(mut j: Jb, k: str, v: bool) {
-    if v {
-        j.f_bool(k, true)
-    }
-}
-
-priv fn Jb.f_u64(mut j: Jb, k: str, v: u64) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_u64(mut j: Jb, pfx: str, v: u64) {
+    j.b.push_str(pfx)
     j.b.push_u64(v)
 }
 
-priv fn Jb.f_u64_nz(mut j: Jb, k: str, v: u64) {
+@inline(always)
+priv fn Jb.p_u64_nz(mut j: Jb, pfx: str, v: u64) {
     if v != 0u64 {
-        j.f_u64(k, v)
+        j.b.push_str(pfx)
+        j.b.push_u64(v)
     }
 }
 
-priv fn Jb.f_u32(mut j: Jb, k: str, v: u32) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_u32(mut j: Jb, pfx: str, v: u32) {
+    j.b.push_str(pfx)
     j.b.push_u64(v.to_u64())
 }
 
-priv fn Jb.f_u32_nz(mut j: Jb, k: str, v: u32) {
+@inline(always)
+priv fn Jb.p_u32_nz(mut j: Jb, pfx: str, v: u32) {
     if v != 0u32 {
-        j.f_u32(k, v)
+        j.b.push_str(pfx)
+        j.b.push_u64(v.to_u64())
     }
 }
 
-priv fn Jb.f_i64(mut j: Jb, k: str, v: i64) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_i64(mut j: Jb, pfx: str, v: i64) {
+    j.b.push_str(pfx)
     j.b.push_i64(v)
 }
 
-priv fn Jb.f_i64_nz(mut j: Jb, k: str, v: i64) {
+@inline(always)
+priv fn Jb.p_i64_nz(mut j: Jb, pfx: str, v: i64) {
     if v != 0i64 {
-        j.f_i64(k, v)
+        j.b.push_str(pfx)
+        j.b.push_i64(v)
     }
 }
 
-priv fn Jb.f_opt_u32(mut j: Jb, k: str, v: Option<u32>) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_opt_u32(mut j: Jb, pfx: str, v: Option<u32>) {
+    j.b.push_str(pfx)
     match v {
         .Some(x) => j.b.push_u64(x.to_u64()),
         .None => j.b.push_str("null"),
     }
 }
 
-priv fn Jb.f_opt_u32_keep_zero(mut j: Jb, k: str, v: Option<u32>) {
+@inline(always)
+priv fn Jb.p_opt_u32_keep_zero(mut j: Jb, pfx: str, v: Option<u32>) {
     if v is .Some(x) {
-        j.f_u32(k, x)
+        j.b.push_str(pfx)
+        j.b.push_u64(x.to_u64())
     }
 }
 
-priv fn Jb.f_opt_i64(mut j: Jb, k: str, v: Option<i64>) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_opt_i64(mut j: Jb, pfx: str, v: Option<i64>) {
+    j.b.push_str(pfx)
     match v {
         .Some(x) => j.b.push_i64(x),
         .None => j.b.push_str("null"),
     }
 }
 
-priv fn Jb.f_opt_i64_some(mut j: Jb, k: str, v: Option<i64>) {
-    if v is .Some(x) {
-        j.f_i64(k, x)
+@inline(always)
+priv fn Jb.p_f64_full(mut j: Jb, pfx: str, v: f64) {
+    j.b.push_str(pfx)
+    j.push_f64_full(v)
+}
+
+@inline
+priv fn Jb.p_f64_nz(mut j: Jb, pfx: str, v: f64, max_dec: u8) {
+    if j.fmt_f64_compact_tmp(v, max_dec) {
+        j.b.push_str(pfx)
+        j.b.push_str(j.tmp)
     }
 }
 
-priv fn Jb.f_f64_full(mut j: Jb, k: str, v: f64) {
-    j.key(k)
-    push_json_f64_full(mut j.b, v)
-}
-
-priv fn Jb.f_f64_nz(mut j: Jb, k: str, v: f64, max_dec: u8) {
-    let s = fmt_f64_compact_str(v, max_dec)
-    if s != "0" {
-        j.key(k)
-        j.b.push_str(s)
-    }
-}
-
-priv fn Jb.f_opt_f64_full(mut j: Jb, k: str, v: Option<f64>) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_opt_f64_full_or(mut j: Jb, pfx: str, null_lit: str, v: Option<f64>) {
     match v {
         .Some(x) => {
             if std.f64.is_finite(x) {
-                push_json_f64_full(mut j.b, x)
+                j.b.push_str(pfx)
+                j.push_f64_full(x)
             } else {
-                j.b.push_str("null")
+                j.b.push_str(null_lit)
             }
         },
-        .None => j.b.push_str("null"),
+        .None => j.b.push_str(null_lit),
     }
 }
 
-priv fn Jb.f_opt_f64_keep_zero(mut j: Jb, k: str, v: Option<f64>, max_dec: u8) {
+@inline
+priv fn Jb.p_opt_f64_nz(mut j: Jb, pfx: str, v: Option<f64>, max_dec: u8) {
     if v is .Some(x) {
-        if std.f64.is_finite(x) {
-            j.key(k)
-            push_json_f64_compact(mut j.b, x, max_dec)
+        if j.fmt_f64_compact_tmp(x, max_dec) {
+            j.b.push_str(pfx)
+            j.b.push_str(j.tmp)
         }
     }
 }
 
-priv fn Jb.f_opt_f64_nz(mut j: Jb, k: str, v: Option<f64>, max_dec: u8) {
-    if v is .Some(x) {
-        let s = fmt_f64_compact_str(x, max_dec)
-        if s != "0" {
-            j.key(k)
-            j.b.push_str(s)
-        }
-    }
-}
-
-priv fn Jb.f_opt_u64(mut j: Jb, k: str, v: Option<u64>) {
-    j.key(k)
+@inline(always)
+priv fn Jb.p_opt_u64_or(mut j: Jb, pfx: str, null_lit: str, v: Option<u64>) {
     match v {
-        .Some(x) => j.b.push_u64(x),
-        .None => j.b.push_str("null"),
+        .Some(x) => {
+            j.b.push_str(pfx)
+            j.b.push_u64(x)
+        },
+        .None => j.b.push_str(null_lit),
     }
 }
 
-priv fn Jb.f_str_arr(mut j: Jb, k: str, arr: Vec<str>) {
-    j.key(k)
-    j.begin_arr()
+priv fn Jb.p_str_arr(mut j: Jb, pfx: str, arr: Vec<str>) {
+    j.b.push_str(pfx)
+    j.b.push_byte('[')
+    let first = true
     for s in arr {
-        j.comma()
-        std.json.push_str(mut j.b, s)
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
+        j.push_json_str(s)
     }
-    j.end_arr()
+    j.b.push_byte(']')
 }
 
-priv fn Jb.f_opt_str_arr(mut j: Jb, k: str, arr: Option<Vec<str>>) {
-    j.key(k)
+priv fn Jb.p_opt_str_arr_or(mut j: Jb, pfx: str, null_lit: str, arr: Option<Vec<str>>) {
     match arr {
         .Some(list) => {
-            j.begin_arr()
+            j.b.push_str(pfx)
+            j.b.push_byte('[')
+            let first = true
             for s in list {
-                j.comma()
-                std.json.push_str(mut j.b, s)
+                if first {
+                    first = false
+                } else {
+                    j.b.push_byte(',')
+                }
+                j.push_json_str(s)
             }
-            j.end_arr()
+            j.b.push_byte(']')
         },
-        .None => j.b.push_str("null"),
+        .None => j.b.push_str(null_lit),
     }
 }
 
-priv fn Jb.finish(move j: Jb) -> str {
-    j.b.into_str_lossy()
+// Comma-tracked helpers for small optional-first objects (meta, summary, buffers, diff_summary)
+
+@inline
+priv fn Jb.comma_if(mut j: Jb, mut first: bool) {
+    if first {
+        first = false
+    } else {
+        j.b.push_byte(',')
+    }
+}
+
+@inline
+priv fn Jb.of_str_nz(mut j: Jb, mut first: bool, k_lit: str, v: str) {
+    if v.len() > 0u64 {
+        j.comma_if(mut first)
+        j.b.push_str(k_lit)
+        j.push_json_str(v)
+    }
+}
+
+@inline
+priv fn Jb.of_u64_nz(mut j: Jb, mut first: bool, k_lit: str, v: u64) {
+    if v != 0u64 {
+        j.comma_if(mut first)
+        j.b.push_str(k_lit)
+        j.b.push_u64(v)
+    }
+}
+
+@inline
+priv fn Jb.of_u32_nz(mut j: Jb, mut first: bool, k_lit: str, v: u32) {
+    if v != 0u32 {
+        j.comma_if(mut first)
+        j.b.push_str(k_lit)
+        j.b.push_u64(v.to_u64())
+    }
+}
+
+@inline
+priv fn Jb.of_f64_nz(mut j: Jb, mut first: bool, k_lit: str, v: f64, max_dec: u8) {
+    if j.fmt_f64_compact_tmp(v, max_dec) {
+        j.comma_if(mut first)
+        j.b.push_str(k_lit)
+        j.b.push_str(j.tmp)
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Full-mode serialization (SPEC §3.3, budget == .None)
 // ---------------------------------------------------------------------------
 
+@inline(always)
+priv fn write_shared_only_buffers_full(mut j: Jb, sh: u64, sr: u64) {
+    if (sh | sr) == 0u64 {
+        j.b.push_str("{\"shared_hit\":0,\"shared_read\":0,\"shared_dirtied\":0,\"shared_written\":0,\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+        return
+    }
+    j.b.push_str("{\"shared_hit\":")
+    j.b.push_u64(sh)
+    if sr == 0u64 {
+        j.b.push_str(",\"shared_read\":0,\"shared_dirtied\":0,\"shared_written\":0,\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+        return
+    }
+    j.b.push_str(",\"shared_read\":")
+    j.b.push_u64(sr)
+    j.b.push_str(",\"shared_dirtied\":0,\"shared_written\":0,\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+}
+
 priv fn write_buffers_full(mut j: Jb, b: pgclot_core.model.Buffers) {
-    j.begin_obj()
-    j.f_u64("shared_hit", b.shared_hit)
-    j.f_u64("shared_read", b.shared_read)
-    j.f_u64("shared_dirtied", b.shared_dirtied)
-    j.f_u64("shared_written", b.shared_written)
-    j.f_u64("local_hit", b.local_hit)
-    j.f_u64("local_read", b.local_read)
-    j.f_u64("local_dirtied", b.local_dirtied)
-    j.f_u64("local_written", b.local_written)
-    j.f_u64("temp_read", b.temp_read)
-    j.f_u64("temp_written", b.temp_written)
-    j.end_obj()
+    let tail_zero = (b.local_hit | b.local_read | b.local_dirtied | b.local_written | b.temp_read | b.temp_written) == 0u64
+    if tail_zero && (b.shared_dirtied | b.shared_written) == 0u64 {
+        if (b.shared_hit | b.shared_read) == 0u64 {
+            j.b.push_str("{\"shared_hit\":0,\"shared_read\":0,\"shared_dirtied\":0,\"shared_written\":0,\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+            return
+        }
+        j.b.push_str("{\"shared_hit\":")
+        j.b.push_u64(b.shared_hit)
+        if b.shared_read == 0u64 {
+            j.b.push_str(",\"shared_read\":0,\"shared_dirtied\":0,\"shared_written\":0,\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+            return
+        }
+        j.b.push_str(",\"shared_read\":")
+        j.b.push_u64(b.shared_read)
+        j.b.push_str(",\"shared_dirtied\":0,\"shared_written\":0,\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+        return
+    }
+    j.b.push_str("{\"shared_hit\":")
+    j.b.push_u64(b.shared_hit)
+    j.b.push_str(",\"shared_read\":")
+    j.b.push_u64(b.shared_read)
+    j.b.push_str(",\"shared_dirtied\":")
+    j.b.push_u64(b.shared_dirtied)
+    j.b.push_str(",\"shared_written\":")
+    j.b.push_u64(b.shared_written)
+    if tail_zero {
+        j.b.push_str(",\"local_hit\":0,\"local_read\":0,\"local_dirtied\":0,\"local_written\":0,\"temp_read\":0,\"temp_written\":0}")
+        return
+    }
+    j.b.push_str(",\"local_hit\":")
+    j.b.push_u64(b.local_hit)
+    j.b.push_str(",\"local_read\":")
+    j.b.push_u64(b.local_read)
+    j.b.push_str(",\"local_dirtied\":")
+    j.b.push_u64(b.local_dirtied)
+    j.b.push_str(",\"local_written\":")
+    j.b.push_u64(b.local_written)
+    j.b.push_str(",\"temp_read\":")
+    j.b.push_u64(b.temp_read)
+    j.b.push_str(",\"temp_written\":")
+    j.b.push_u64(b.temp_written)
+    j.b.push_byte('}')
 }
 
 priv fn write_summary_buffers_full(mut j: Jb, b: pgclot_core.model.SummaryBuffers) {
-    j.begin_obj()
-    j.f_u64("shared_hit", b.shared_hit)
-    j.f_u64("shared_read", b.shared_read)
-    j.f_u64("shared_dirtied", b.shared_dirtied)
-    j.f_u64("shared_written", b.shared_written)
-    j.f_u64("local_hit", b.local_hit)
-    j.f_u64("local_read", b.local_read)
-    j.f_u64("local_dirtied", b.local_dirtied)
-    j.f_u64("local_written", b.local_written)
-    j.f_u64("temp_read", b.temp_read)
-    j.f_u64("temp_written", b.temp_written)
-    j.f_opt_f64_full("shared_hit_ratio", b.shared_hit_ratio)
-    j.f_u64("temp_spill_bytes", b.temp_spill_bytes)
-    j.end_obj()
+    j.b.push_str("{\"shared_hit\":")
+    j.b.push_u64(b.shared_hit)
+    j.b.push_str(",\"shared_read\":")
+    j.b.push_u64(b.shared_read)
+    j.b.push_str(",\"shared_dirtied\":")
+    j.b.push_u64(b.shared_dirtied)
+    j.b.push_str(",\"shared_written\":")
+    j.b.push_u64(b.shared_written)
+    j.b.push_str(",\"local_hit\":")
+    j.b.push_u64(b.local_hit)
+    j.b.push_str(",\"local_read\":")
+    j.b.push_u64(b.local_read)
+    j.b.push_str(",\"local_dirtied\":")
+    j.b.push_u64(b.local_dirtied)
+    j.b.push_str(",\"local_written\":")
+    j.b.push_u64(b.local_written)
+    j.b.push_str(",\"temp_read\":")
+    j.b.push_u64(b.temp_read)
+    j.b.push_str(",\"temp_written\":")
+    j.b.push_u64(b.temp_written)
+    j.p_opt_f64_full_or(",\"shared_hit_ratio\":", ",\"shared_hit_ratio\":null", b.shared_hit_ratio)
+    j.p_u64(",\"temp_spill_bytes\":", b.temp_spill_bytes)
+    j.b.push_byte('}')
 }
 
 priv fn write_io_full(mut j: Jb, t: pgclot_core.model.IoTiming) {
-    j.begin_obj()
-    j.f_f64_full("shared_read", t.shared_read)
-    j.f_f64_full("shared_write", t.shared_write)
-    j.f_f64_full("local_read", t.local_read)
-    j.f_f64_full("local_write", t.local_write)
-    j.f_f64_full("temp_read", t.temp_read)
-    j.f_f64_full("temp_write", t.temp_write)
-    j.f_bool("io_legacy_combined", t.io_legacy_combined)
-    j.end_obj()
+    if !t.has_any() {
+        if t.io_legacy_combined {
+            j.b.push_str("{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":true}")
+        } else {
+            j.b.push_str("{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false}")
+        }
+        return
+    }
+    j.p_f64_full("{\"shared_read\":", t.shared_read)
+    j.p_f64_full(",\"shared_write\":", t.shared_write)
+    j.p_f64_full(",\"local_read\":", t.local_read)
+    j.p_f64_full(",\"local_write\":", t.local_write)
+    j.p_f64_full(",\"temp_read\":", t.temp_read)
+    j.p_f64_full(",\"temp_write\":", t.temp_write)
+    j.p_bool(",\"io_legacy_combined\":", t.io_legacy_combined)
+    j.b.push_byte('}')
 }
 
 priv fn write_wal_full(mut j: Jb, w: pgclot_core.model.WalStats) {
-    j.begin_obj()
-    j.f_u64("records", w.records)
-    j.f_u64("fpi", w.fpi)
-    j.f_u64("bytes", w.bytes)
-    j.end_obj()
+    if (w.records | w.fpi | w.bytes) == 0u64 {
+        j.b.push_str("{\"records\":0,\"fpi\":0,\"bytes\":0}")
+        return
+    }
+    j.b.push_str("{\"records\":")
+    j.b.push_u64(w.records)
+    j.b.push_str(",\"fpi\":")
+    j.b.push_u64(w.fpi)
+    j.b.push_str(",\"bytes\":")
+    j.b.push_u64(w.bytes)
+    j.b.push_byte('}')
 }
 
 priv fn write_ser_full(mut j: Jb, s: pgclot_core.model.SerializationSummary) {
-    j.begin_obj()
-    j.f_str("format", s.format)
-    j.f_f64_full("time_ms", s.time_ms)
-    j.f_u64("output_volume_kb", s.output_volume_kb)
-    j.end_obj()
+    j.p_str("{\"format\":", s.format)
+    j.p_f64_full(",\"time_ms\":", s.time_ms)
+    j.p_u64(",\"output_volume_kb\":", s.output_volume_kb)
+    j.b.push_byte('}')
 }
 
 priv fn write_meta_full(mut j: Jb, m: pgclot_core.model.PlanMeta) {
-    j.begin_obj()
-    j.f_opt_i64("run_id", m.run_id)
-    j.f_str("query_fingerprint", m.query_fingerprint)
-    j.f_str("fp_source", m.fp_source.as_str())
-    j.f_str_arr("tags", m.tags)
-    j.f_str("label", m.label)
-    j.f_str("pg_version", m.pg_version)
-    j.f_opt_str("query_identifier", m.query_identifier)
-    j.key_lit("settings")
-    j.begin_obj()
-    for kv in m.settings {
-        j.f_str(kv.0, kv.1)
+    j.p_opt_i64("{\"run_id\":", m.run_id)
+    j.p_str(",\"query_fingerprint\":", m.query_fingerprint)
+    match m.fp_source {
+        .Sql => j.b.push_str(",\"fp_source\":\"sql\""),
+        .Relations => j.b.push_str(",\"fp_source\":\"relations\""),
     }
-    j.end_obj()
-    j.end_obj()
+    j.p_str_arr(",\"tags\":", m.tags)
+    j.p_str(",\"label\":", m.label)
+    j.p_str(",\"pg_version\":", m.pg_version)
+    j.p_opt_str_or(",\"query_identifier\":", ",\"query_identifier\":null", m.query_identifier)
+    j.b.push_str(",\"settings\":{")
+    let first = true
+    for kv in m.settings {
+        j.push_dynamic_key(kv.0, !first)
+        first = false
+        j.push_json_str(kv.1)
+    }
+    j.b.push_str("}}")
 }
 
 priv fn write_summary_full(mut j: Jb, s: pgclot_core.model.PlanSummary) {
-    j.begin_obj()
-    j.f_f64_full("execution_ms", s.execution_ms)
-    j.f_f64_full("planning_ms", s.planning_ms)
-    j.f_f64_full("planning_memory_used_kb", s.planning_memory_used_kb)
-    j.f_f64_full("planning_memory_allocated_kb", s.planning_memory_allocated_kb)
-    j.f_f64_full("triggers_ms", s.triggers_ms)
-    j.f_f64_full("jit_ms", s.jit_ms)
-    j.key_lit("serialization")
+    j.p_f64_full("{\"execution_ms\":", s.execution_ms)
+    j.p_f64_full(",\"planning_ms\":", s.planning_ms)
+    j.p_f64_full(",\"planning_memory_used_kb\":", s.planning_memory_used_kb)
+    j.p_f64_full(",\"planning_memory_allocated_kb\":", s.planning_memory_allocated_kb)
+    j.p_f64_full(",\"triggers_ms\":", s.triggers_ms)
+    j.p_f64_full(",\"jit_ms\":", s.jit_ms)
+    j.b.push_str(",\"serialization\":")
     write_ser_full(mut j, s.serialization)
-    j.f_u32("node_count", s.node_count)
-    j.f_u32("max_depth", s.max_depth)
-    j.f_f64_full("root_rows_actual", s.root_rows_actual)
-    j.f_f64_full("root_rows_planned", s.root_rows_planned)
-    j.f_f64_full("root_total_cost", s.root_total_cost)
-    j.key_lit("buffers")
+    j.p_u32(",\"node_count\":", s.node_count)
+    j.p_u32(",\"max_depth\":", s.max_depth)
+    j.p_f64_full(",\"root_rows_actual\":", s.root_rows_actual)
+    j.p_f64_full(",\"root_rows_planned\":", s.root_rows_planned)
+    j.p_f64_full(",\"root_total_cost\":", s.root_total_cost)
+    j.b.push_str(",\"buffers\":")
     write_summary_buffers_full(mut j, s.buffers)
-    j.key_lit("io_timing_ms")
+    j.b.push_str(",\"io_timing_ms\":")
     write_io_full(mut j, s.io_timing_ms)
-    j.f_f64_full("io_wall_ms", s.io_wall_ms)
-    j.key_lit("wal")
+    j.p_f64_full(",\"io_wall_ms\":", s.io_wall_ms)
+    j.b.push_str(",\"wal\":")
     write_wal_full(mut j, s.wal)
-    j.end_obj()
+    j.b.push_byte('}')
 }
 
-priv fn write_details_full(mut j: Jb, d: pgclot_core.model.NodeDetails) {
-    j.begin_obj()
-    j.f_opt_str("filter", d.filter)
-    j.f_opt_str("index_cond", d.index_cond)
-    j.f_opt_str("hash_cond", d.hash_cond)
-    j.f_opt_str("merge_cond", d.merge_cond)
-    j.f_opt_str("join_filter", d.join_filter)
-    j.f_opt_str("recheck_cond", d.recheck_cond)
-    j.f_opt_str("one_time_filter", d.one_time_filter)
-    j.f_opt_str_arr("sort_key", d.sort_key)
-    j.f_opt_str_arr("group_key", d.group_key)
-    j.f_opt_str("cache_key", d.cache_key)
-    j.f_opt_str("function_call", d.function_call)
-    j.f_opt_str_arr("output", d.output)
-    j.f_opt_f64_full("rows_removed_by_filter", d.rows_removed_by_filter)
-    j.f_opt_f64_full("rows_removed_by_join_filter", d.rows_removed_by_join_filter)
-    j.f_opt_f64_full("rows_removed_by_index_recheck", d.rows_removed_by_index_recheck)
-    j.f_opt_str("sort_method", d.sort_method)
-    j.f_opt_str("sort_space_type", d.sort_space_type)
-    j.f_opt_u64("sort_space_kb", d.sort_space_kb)
-    j.f_opt_u64("hash_batches", d.hash_batches)
-    j.f_opt_u64("lossy_heap_blocks", d.lossy_heap_blocks)
-    j.f_opt_u64("heap_fetches", d.heap_fetches)
-    j.f_opt_u64("subplans_removed", d.subplans_removed)
-    j.f_opt_str("join_type", d.join_type)
-    j.f_opt_str("strategy", d.strategy)
-    j.f_opt_str("scan_direction", d.scan_direction)
-    j.f_opt_str("partial_mode", d.partial_mode)
-    j.end_obj()
+@cold
+priv fn write_details_full_cold(
+    mut j: Jb,
+    filter: Option<str>,
+    rows_removed_by_filter: Option<f64>,
+    d: pgclot_core.model.NodeColdDetails,
+) {
+    let head_none = filter.is_none() && d.index_cond.is_none() && d.hash_cond.is_none()
+        && d.merge_cond.is_none() && d.join_filter.is_none() && d.recheck_cond.is_none()
+        && d.one_time_filter.is_none() && d.sort_key.is_none() && d.group_key.is_none()
+        && d.cache_key.is_none() && d.function_call.is_none() && d.output.is_none()
+    let tail_none = rows_removed_by_filter.is_none() && d.rows_removed_by_join_filter.is_none()
+        && d.rows_removed_by_index_recheck.is_none() && d.sort_method.is_none()
+        && d.sort_space_type.is_none() && d.sort_space_kb.is_none() && d.hash_batches.is_none()
+        && d.lossy_heap_blocks.is_none() && d.heap_fetches.is_none() && d.subplans_removed.is_none()
+        && d.join_type.is_none() && d.strategy.is_none() && d.scan_direction.is_none()
+        && d.partial_mode.is_none()
+    if head_none && tail_none {
+        j.b.push_str("{\"filter\":null,\"index_cond\":null,\"hash_cond\":null,\"merge_cond\":null,\"join_filter\":null,\"recheck_cond\":null,\"one_time_filter\":null,\"sort_key\":null,\"group_key\":null,\"cache_key\":null,\"function_call\":null,\"output\":null,\"rows_removed_by_filter\":null,\"rows_removed_by_join_filter\":null,\"rows_removed_by_index_recheck\":null,\"sort_method\":null,\"sort_space_type\":null,\"sort_space_kb\":null,\"hash_batches\":null,\"lossy_heap_blocks\":null,\"heap_fetches\":null,\"subplans_removed\":null,\"join_type\":null,\"strategy\":null,\"scan_direction\":null,\"partial_mode\":null}")
+        return
+    }
+    if head_none {
+        j.b.push_str("{\"filter\":null,\"index_cond\":null,\"hash_cond\":null,\"merge_cond\":null,\"join_filter\":null,\"recheck_cond\":null,\"one_time_filter\":null,\"sort_key\":null,\"group_key\":null,\"cache_key\":null,\"function_call\":null,\"output\":null")
+    } else {
+        j.p_opt_str_or("{\"filter\":", "{\"filter\":null", filter)
+        j.p_opt_str_or(",\"index_cond\":", ",\"index_cond\":null", d.index_cond)
+        j.p_opt_str_or(",\"hash_cond\":", ",\"hash_cond\":null", d.hash_cond)
+        j.p_opt_str_or(",\"merge_cond\":", ",\"merge_cond\":null", d.merge_cond)
+        j.p_opt_str_or(",\"join_filter\":", ",\"join_filter\":null", d.join_filter)
+        j.p_opt_str_or(",\"recheck_cond\":", ",\"recheck_cond\":null", d.recheck_cond)
+        j.p_opt_str_or(",\"one_time_filter\":", ",\"one_time_filter\":null", d.one_time_filter)
+        j.p_opt_str_arr_or(",\"sort_key\":", ",\"sort_key\":null", d.sort_key)
+        j.p_opt_str_arr_or(",\"group_key\":", ",\"group_key\":null", d.group_key)
+        j.p_opt_str_or(",\"cache_key\":", ",\"cache_key\":null", d.cache_key)
+        j.p_opt_str_or(",\"function_call\":", ",\"function_call\":null", d.function_call)
+        j.p_opt_str_arr_or(",\"output\":", ",\"output\":null", d.output)
+    }
+    if tail_none {
+        j.b.push_str(",\"rows_removed_by_filter\":null,\"rows_removed_by_join_filter\":null,\"rows_removed_by_index_recheck\":null,\"sort_method\":null,\"sort_space_type\":null,\"sort_space_kb\":null,\"hash_batches\":null,\"lossy_heap_blocks\":null,\"heap_fetches\":null,\"subplans_removed\":null,\"join_type\":null,\"strategy\":null,\"scan_direction\":null,\"partial_mode\":null}")
+        return
+    }
+    j.p_opt_f64_full_or(",\"rows_removed_by_filter\":", ",\"rows_removed_by_filter\":null", rows_removed_by_filter)
+    j.p_opt_f64_full_or(",\"rows_removed_by_join_filter\":", ",\"rows_removed_by_join_filter\":null", d.rows_removed_by_join_filter)
+    j.p_opt_f64_full_or(",\"rows_removed_by_index_recheck\":", ",\"rows_removed_by_index_recheck\":null", d.rows_removed_by_index_recheck)
+    j.p_opt_str_or(",\"sort_method\":", ",\"sort_method\":null", d.sort_method)
+    j.p_opt_str_or(",\"sort_space_type\":", ",\"sort_space_type\":null", d.sort_space_type)
+    j.p_opt_u64_or(",\"sort_space_kb\":", ",\"sort_space_kb\":null", d.sort_space_kb)
+    j.p_opt_u64_or(",\"hash_batches\":", ",\"hash_batches\":null", d.hash_batches)
+    j.p_opt_u64_or(",\"lossy_heap_blocks\":", ",\"lossy_heap_blocks\":null", d.lossy_heap_blocks)
+    j.p_opt_u64_or(",\"heap_fetches\":", ",\"heap_fetches\":null", d.heap_fetches)
+    j.p_opt_u64_or(",\"subplans_removed\":", ",\"subplans_removed\":null", d.subplans_removed)
+    j.p_opt_str_or(",\"join_type\":", ",\"join_type\":null", d.join_type)
+    j.p_opt_str_or(",\"strategy\":", ",\"strategy\":null", d.strategy)
+    j.p_opt_str_or(",\"scan_direction\":", ",\"scan_direction\":null", d.scan_direction)
+    j.p_opt_str_or(",\"partial_mode\":", ",\"partial_mode\":null", d.partial_mode)
+    j.b.push_byte('}')
 }
 
 priv fn write_node_full(mut j: Jb, n: pgclot_core.model.PlanNode) {
-    j.begin_obj()
-    j.f_u32("id", n.id)
-    j.f_opt_u32("parent_id", n.parent_id)
-    j.f_str("parent_rel", n.parent_rel)
-    j.f_u32("depth", n.depth)
-    j.f_str("node_type", n.node_type)
-    j.f_bool("parallel_aware", n.parallel_aware)
-    j.f_bool("single_copy", n.single_copy)
-    j.key_lit("attribution")
+    j.b.reserve(2560u64)
+    j.p_u32("{\"id\":", n.id)
+    j.p_opt_u32(",\"parent_id\":", n.parent_id)
+    if n.parent_rel == "Outer" {
+        j.b.push_str(",\"parent_rel\":\"Outer\"")
+    } else if n.parent_rel == "Inner" {
+        j.b.push_str(",\"parent_rel\":\"Inner\"")
+    } else if n.parent_rel.len() == 0u64 {
+        j.b.push_str(",\"parent_rel\":\"\"")
+    } else {
+        j.p_str(",\"parent_rel\":", n.parent_rel)
+    }
+    j.p_u32(",\"depth\":", n.depth)
+    j.p_str(",\"node_type\":", n.node_type)
+    if !n.parallel_aware && !n.single_copy {
+        j.b.push_str(",\"parallel_aware\":false,\"single_copy\":false")
+    } else {
+        j.p_bool(",\"parallel_aware\":", n.parallel_aware)
+        j.p_bool(",\"single_copy\":", n.single_copy)
+    }
     match n.attribution {
-        .Some(a) => std.json.push_str(mut j.b, a.as_str()),
-        .None => j.b.push_str("null"),
+        .Some(.Exact) => j.b.push_str(",\"attribution\":\"exact\""),
+        .Some(.Unverified) => j.b.push_str(",\"attribution\":\"unverified\""),
+        .None => j.b.push_str(",\"attribution\":null"),
     }
-    j.f_opt_str("relation", n.relation)
-    j.f_opt_str("schema", n.schema)
-    j.f_opt_str("alias", n.alias)
-    j.f_opt_str("index_name", n.index_name)
-    j.f_opt_str("cte_name", n.cte_name)
-    j.f_opt_str("subplan_name", n.subplan_name)
+    if n.relation.is_none() && n.schema.is_none() && n.alias.is_none() {
+        j.b.push_str(",\"relation\":null,\"schema\":null,\"alias\":null")
+    } else {
+        j.p_opt_str_or(",\"relation\":", ",\"relation\":null", n.relation)
+        j.p_opt_str_or(",\"schema\":", ",\"schema\":null", n.schema)
+        j.p_opt_str_or(",\"alias\":", ",\"alias\":null", n.alias)
+    }
+    match n.details {
+        .None => j.b.push_str(",\"index_name\":null,\"cte_name\":null,\"subplan_name\":null"),
+        .Some(db) => {
+            let d = db.view()
+            if d.index_name.is_none() && d.cte_name.is_none() && d.subplan_name.is_none() {
+                j.b.push_str(",\"index_name\":null,\"cte_name\":null,\"subplan_name\":null")
+            } else {
+                j.p_opt_str_or(",\"index_name\":", ",\"index_name\":null", d.index_name)
+                j.p_opt_str_or(",\"cte_name\":", ",\"cte_name\":null", d.cte_name)
+                j.p_opt_str_or(",\"subplan_name\":", ",\"subplan_name\":null", d.subplan_name)
+            }
+        },
+    }
     // Internal cte_def_node_id is intentionally omitted per §C.2.
-    j.f_str("logical_path", n.logical_path)
-    j.key_lit("cost")
-    j.begin_obj()
-    j.f_f64_full("startup", n.cost.startup)
-    j.f_f64_full("total", n.cost.total)
-    j.end_obj()
-    j.key_lit("rows")
-    j.begin_obj()
-    j.f_f64_full("planned", n.rows.planned)
-    j.f_f64_full("actual_per_loop", n.rows.actual_per_loop)
-    j.f_u64("loops", n.rows.loops)
-    j.f_f64_full("actual_total", n.rows.actual_total)
-    j.f_opt_f64_full("skew_factor", n.rows.skew_factor)
-    j.key_lit("skew_dir")
+    j.p_str(",\"logical_path\":", n.logical_path)
+    j.p_f64_full(",\"cost\":{\"startup\":", n.cost.startup)
+    j.p_f64_full(",\"total\":", n.cost.total)
+    j.p_f64_full("},\"rows\":{\"planned\":", n.rows.planned)
+    j.p_f64_full(",\"actual_per_loop\":", n.rows.actual_per_loop)
+    if n.rows.loops == 1u64 {
+        j.b.push_str(",\"loops\":1")
+    } else {
+        j.p_u64(",\"loops\":", n.rows.loops)
+    }
+    j.p_f64_full(",\"actual_total\":", n.rows.actual_total)
+    j.p_opt_f64_full_or(",\"skew_factor\":", ",\"skew_factor\":null", n.rows.skew_factor)
     match n.rows.skew_dir {
-        .Some(d) => std.json.push_str(mut j.b, d.as_str()),
-        .None => j.b.push_str("null"),
+        .Some(.Under) => j.b.push_str(",\"skew_dir\":\"under\""),
+        .Some(.Over) => j.b.push_str(",\"skew_dir\":\"over\""),
+        .Some(.Exact) => j.b.push_str(",\"skew_dir\":\"exact\""),
+        .None => j.b.push_str(",\"skew_dir\":null"),
     }
-    j.end_obj()
-    j.key_lit("time")
-    j.begin_obj()
-    j.f_f64_full("startup_ms", n.time.startup_ms)
-    j.f_f64_full("total_per_loop_ms", n.time.total_per_loop_ms)
-    j.f_f64_full("inclusive_ms", n.time.inclusive_ms)
-    j.f_f64_full("exclusive_ms", n.time.exclusive_ms)
-    j.f_f64_full("worker_cpu_ms", n.time.worker_cpu_ms)
-    j.f_f64_full("time_pct", n.time.time_pct)
-    j.f_f64_full("inclusive_time_pct", n.time.inclusive_time_pct)
-    j.f_bool("timing_clamped", n.time.timing_clamped)
-    j.end_obj()
-    j.key_lit("buffers_inclusive")
-    write_buffers_full(mut j, n.buffers_inclusive)
-    j.key_lit("buffers_exclusive")
-    write_buffers_full(mut j, n.buffers_exclusive)
-    j.key_lit("io_timing_inclusive_ms")
-    write_io_full(mut j, n.io_timing_inclusive_ms)
-    j.key_lit("io_timing_exclusive_ms")
-    write_io_full(mut j, n.io_timing_exclusive_ms)
-    j.f_f64_full("io_wall_ms", n.io_wall_ms)
-    j.key_lit("wal")
-    write_wal_full(mut j, n.wal)
-    j.key_lit("details")
-    write_details_full(mut j, n.details)
-    j.key_lit("parallel")
-    j.begin_obj()
-    j.f_u32("workers_planned", n.parallel.workers_planned)
-    j.f_u32("workers_launched", n.parallel.workers_launched)
-    j.f_u32("effective_participants", n.parallel.effective_participants)
-    j.f_opt_f64_full("max_worker_ms", n.parallel.max_worker_ms)
-    j.key_lit("workers")
-    j.begin_arr()
-    for w in n.parallel.workers {
-        j.comma()
-        j.begin_obj()
-        j.f_u32("worker_number", w.worker_number)
-        j.f_opt_f64_full("actual_startup_time", w.actual_startup_time)
-        j.f_opt_f64_full("actual_total_time", w.actual_total_time)
-        j.f_opt_f64_full("actual_rows", w.actual_rows)
-        j.f_opt_u64("actual_loops", w.actual_loops)
-        j.key_lit("buffers")
-        write_buffers_full(mut j, w.buffers)
-        j.key_lit("io_timing")
-        write_io_full(mut j, w.io_timing)
-        j.end_obj()
+    j.p_f64_full("},\"time\":{\"startup_ms\":", n.time.startup_ms)
+    j.p_f64_full(",\"total_per_loop_ms\":", n.time.total_per_loop_ms)
+    j.p_f64_full(",\"inclusive_ms\":", n.time.inclusive_ms)
+    j.p_f64_full(",\"exclusive_ms\":", n.time.exclusive_ms)
+    j.p_f64_full(",\"worker_cpu_ms\":", n.time.worker_cpu_ms)
+    j.p_f64_full(",\"time_pct\":", n.time.time_pct)
+    j.p_f64_full(",\"inclusive_time_pct\":", n.time.inclusive_time_pct)
+    if !n.time.timing_clamped {
+        j.b.push_str(",\"timing_clamped\":false},\"buffers_inclusive\":")
+    } else {
+        j.b.push_str(",\"timing_clamped\":true},\"buffers_inclusive\":")
     }
-    j.end_arr()
-    j.end_obj()
-    j.f_u32("omitted_children", n.omitted_children)
-    j.end_obj()
+    match n.io_wal {
+        .None => {
+            write_shared_only_buffers_full(mut j, n.shared_hit_incl, n.shared_read_incl)
+            j.b.push_str(",\"buffers_exclusive\":")
+            write_shared_only_buffers_full(mut j, n.shared_hit_excl, n.shared_read_excl)
+            j.b.push_str(",\"io_timing_inclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_timing_exclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_wall_ms\":0.0,\"wal\":{\"records\":0,\"fpi\":0,\"bytes\":0},\"details\":")
+        },
+        .Some(wb) => {
+            let w = wb.view()
+            write_buffers_full(mut j, n.buffers_inclusive())
+            j.b.push_str(",\"buffers_exclusive\":")
+            write_buffers_full(mut j, n.buffers_exclusive())
+            if !w.io_timing_inclusive_ms.has_any() && !w.io_timing_inclusive_ms.io_legacy_combined
+                && !w.io_timing_exclusive_ms.has_any() && !w.io_timing_exclusive_ms.io_legacy_combined
+                && (!std.f64.is_finite(w.io_wall_ms) || w.io_wall_ms == 0.0)
+                && (w.wal.records | w.wal.fpi | w.wal.bytes) == 0u64
+            {
+                j.b.push_str(",\"io_timing_inclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_timing_exclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_wall_ms\":0.0,\"wal\":{\"records\":0,\"fpi\":0,\"bytes\":0},\"details\":")
+            } else {
+                j.b.push_str(",\"io_timing_inclusive_ms\":")
+                write_io_full(mut j, w.io_timing_inclusive_ms)
+                j.b.push_str(",\"io_timing_exclusive_ms\":")
+                write_io_full(mut j, w.io_timing_exclusive_ms)
+                j.p_f64_full(",\"io_wall_ms\":", w.io_wall_ms)
+                j.b.push_str(",\"wal\":")
+                write_wal_full(mut j, w.wal)
+                j.b.push_str(",\"details\":")
+            }
+        },
+    }
+    match n.details {
+        .None => {
+            if n.filter.is_none() && n.rows_removed_by_filter.is_none() {
+                j.b.push_str("{\"filter\":null,\"index_cond\":null,\"hash_cond\":null,\"merge_cond\":null,\"join_filter\":null,\"recheck_cond\":null,\"one_time_filter\":null,\"sort_key\":null,\"group_key\":null,\"cache_key\":null,\"function_call\":null,\"output\":null,\"rows_removed_by_filter\":null,\"rows_removed_by_join_filter\":null,\"rows_removed_by_index_recheck\":null,\"sort_method\":null,\"sort_space_type\":null,\"sort_space_kb\":null,\"hash_batches\":null,\"lossy_heap_blocks\":null,\"heap_fetches\":null,\"subplans_removed\":null,\"join_type\":null,\"strategy\":null,\"scan_direction\":null,\"partial_mode\":null}")
+            } else {
+                j.p_opt_str_or("{\"filter\":", "{\"filter\":null", n.filter)
+                j.b.push_str(",\"index_cond\":null,\"hash_cond\":null,\"merge_cond\":null,\"join_filter\":null,\"recheck_cond\":null,\"one_time_filter\":null,\"sort_key\":null,\"group_key\":null,\"cache_key\":null,\"function_call\":null,\"output\":null")
+                j.p_opt_f64_full_or(",\"rows_removed_by_filter\":", ",\"rows_removed_by_filter\":null", n.rows_removed_by_filter)
+                j.b.push_str(",\"rows_removed_by_join_filter\":null,\"rows_removed_by_index_recheck\":null,\"sort_method\":null,\"sort_space_type\":null,\"sort_space_kb\":null,\"hash_batches\":null,\"lossy_heap_blocks\":null,\"heap_fetches\":null,\"subplans_removed\":null,\"join_type\":null,\"strategy\":null,\"scan_direction\":null,\"partial_mode\":null}")
+            }
+        },
+        .Some(db) => write_details_full_cold(mut j, n.filter, n.rows_removed_by_filter, db.view()),
+    }
+    match n.parallel {
+        .None => {
+            if n.omitted_children == 0u32 {
+                j.b.push_str(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":0}")
+                return
+            }
+            j.p_u32(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":", n.omitted_children)
+            j.b.push_byte('}')
+            return
+        },
+        .Some(pb) => {
+            let pv = pb.view()
+            if pv.workers_planned == 0u32 && pv.workers_launched == 0u32
+                && pv.effective_participants == 1u32 && pv.max_worker_ms.is_none()
+                && pv.workers.len() == 0u64
+            {
+                if n.omitted_children == 0u32 {
+                    j.b.push_str(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":0}")
+                    return
+                }
+                j.p_u32(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":", n.omitted_children)
+                j.b.push_byte('}')
+                return
+            }
+            j.p_u32(",\"parallel\":{\"workers_planned\":", pv.workers_planned)
+            j.p_u32(",\"workers_launched\":", pv.workers_launched)
+            j.p_u32(",\"effective_participants\":", pv.effective_participants)
+            j.p_opt_f64_full_or(",\"max_worker_ms\":", ",\"max_worker_ms\":null", pv.max_worker_ms)
+            j.b.push_str(",\"workers\":[")
+            let wfirst = true
+            for w in pv.workers {
+                if wfirst {
+                    wfirst = false
+                } else {
+                    j.b.push_byte(',')
+                }
+                j.p_u32("{\"worker_number\":", w.worker_number)
+                j.p_opt_f64_full_or(",\"actual_startup_time\":", ",\"actual_startup_time\":null", w.actual_startup_time)
+                j.p_opt_f64_full_or(",\"actual_total_time\":", ",\"actual_total_time\":null", w.actual_total_time)
+                j.p_opt_f64_full_or(",\"actual_rows\":", ",\"actual_rows\":null", w.actual_rows)
+                j.p_opt_u64_or(",\"actual_loops\":", ",\"actual_loops\":null", w.actual_loops)
+                j.b.push_str(",\"buffers\":")
+                write_buffers_full(mut j, w.buffers)
+                j.b.push_str(",\"io_timing\":")
+                write_io_full(mut j, w.io_timing)
+                j.b.push_byte('}')
+            }
+            j.p_u32("]},\"omitted_children\":", n.omitted_children)
+            j.b.push_byte('}')
+        },
+    }
 }
 
 priv fn write_nodes_full(mut j: Jb, nodes: Vec<pgclot_core.model.PlanNode>) {
-    j.begin_arr()
+    j.b.push_byte('[')
+    let first = true
     for n in nodes {
-        j.comma()
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
         write_node_full(mut j, n)
     }
-    j.end_arr()
+    j.b.push_byte(']')
 }
 
 priv fn write_metric_delta_full(mut j: Jb, d: pgclot_core.model.MetricDelta) {
-    j.begin_obj()
-    j.f_f64_full("a", d.a)
-    j.f_f64_full("b", d.b)
-    j.f_f64_full("delta", d.delta)
-    j.f_opt_f64_full("delta_pct", d.delta_pct)
-    j.end_obj()
+    j.p_f64_full("{\"a\":", d.a)
+    j.p_f64_full(",\"b\":", d.b)
+    j.p_f64_full(",\"delta\":", d.delta)
+    j.p_opt_f64_full_or(",\"delta_pct\":", ",\"delta_pct\":null", d.delta_pct)
+    j.b.push_byte('}')
+}
+
+priv fn push_severity_field(mut j: Jb, s: pgclot_core.model.Severity) {
+    match s {
+        .Critical => j.b.push_str(",\"severity\":\"critical\""),
+        .Warn => j.b.push_str(",\"severity\":\"warn\""),
+        .Info => j.b.push_str(",\"severity\":\"info\""),
+    }
+}
+
+priv fn push_match_kind_open(mut j: Jb, k: pgclot_core.model.MatchKind) {
+    match k {
+        .Exact => j.b.push_str("{\"match_kind\":\"exact\""),
+        .OperatorChanged => j.b.push_str("{\"match_kind\":\"operator_changed\""),
+        .JoinReordered => j.b.push_str("{\"match_kind\":\"join_reordered\""),
+        .Structural => j.b.push_str("{\"match_kind\":\"structural\""),
+        .Added => j.b.push_str("{\"match_kind\":\"added\""),
+        .Removed => j.b.push_str("{\"match_kind\":\"removed\""),
+    }
+}
+
+priv fn push_status_close(mut j: Jb, s: pgclot_core.model.NodeDiffStatus) {
+    match s {
+        .Improved => j.b.push_str(",\"status\":\"improved\"}"),
+        .Regressed => j.b.push_str(",\"status\":\"regressed\"}"),
+        .Unchanged => j.b.push_str(",\"status\":\"unchanged\"}"),
+        .Added => j.b.push_str(",\"status\":\"added\"}"),
+        .Removed => j.b.push_str(",\"status\":\"removed\"}"),
+    }
 }
 
 priv fn write_advice_ref(mut j: Jb, ar: pgclot_core.model.AdviceRef, omit_none_node_id: bool) {
-    j.begin_obj()
-    j.f_str("code", ar.code)
-    j.f_str("severity", ar.severity.as_str())
+    j.p_str("{\"code\":", ar.code)
+    push_severity_field(mut j, ar.severity)
     if omit_none_node_id {
-        j.f_opt_u32_keep_zero("node_id", ar.node_id)
+        j.p_opt_u32_keep_zero(",\"node_id\":", ar.node_id)
     } else {
-        j.f_opt_u32("node_id", ar.node_id)
+        j.p_opt_u32(",\"node_id\":", ar.node_id)
     }
-    j.end_obj()
+    j.b.push_byte('}')
 }
 
 priv fn write_node_diff_full(mut j: Jb, d: pgclot_core.model.NodeDiff) {
-    j.begin_obj()
-    j.f_str("match_kind", d.match_kind.as_str())
-    j.f_opt_u32("node_a_id", d.node_a_id)
-    j.f_opt_u32("node_b_id", d.node_b_id)
-    j.f_opt_str("label_a", d.label_a)
-    j.f_opt_str("label_b", d.label_b)
-    j.f_str("reason", d.reason)
-    j.f_f64_full("delta_exclusive_ms", d.delta_exclusive_ms)
-    j.f_f64_full("delta_inclusive_ms", d.delta_inclusive_ms)
-    j.f_i64("delta_exclusive_buffers", d.delta_exclusive_buffers)
-    j.f_i64("delta_temp_written", d.delta_temp_written)
-    j.f_f64_full("delta_rows", d.delta_rows)
-    j.f_opt_f64_full("delta_row_skew", d.delta_row_skew)
-    j.f_str("status", d.status.as_str())
-    j.end_obj()
+    push_match_kind_open(mut j, d.match_kind)
+    j.p_opt_u32(",\"node_a_id\":", d.node_a_id)
+    j.p_opt_u32(",\"node_b_id\":", d.node_b_id)
+    j.p_opt_str_or(",\"label_a\":", ",\"label_a\":null", d.label_a)
+    j.p_opt_str_or(",\"label_b\":", ",\"label_b\":null", d.label_b)
+    j.p_str(",\"reason\":", d.reason)
+    j.p_f64_full(",\"delta_exclusive_ms\":", d.delta_exclusive_ms)
+    j.p_f64_full(",\"delta_inclusive_ms\":", d.delta_inclusive_ms)
+    j.p_i64(",\"delta_exclusive_buffers\":", d.delta_exclusive_buffers)
+    j.p_i64(",\"delta_temp_written\":", d.delta_temp_written)
+    j.p_f64_full(",\"delta_rows\":", d.delta_rows)
+    j.p_opt_f64_full_or(",\"delta_row_skew\":", ",\"delta_row_skew\":null", d.delta_row_skew)
+    push_status_close(mut j, d.status)
 }
 
-priv fn render_analysis_full(plan: pgclot_core.model.AnalysisResult) -> str {
-    let cap = std.u64.saturating_add(std.u64.saturating_mul(plan.nodes.len(), 1536u64), 4096u64)
-    let j = Jb.with_capacity(cap)
-    j.begin_obj()
-    j.f_str("schema_version", pgclot_core.model.SCHEMA_VERSION)
-    j.f_str("kind", "plan")
-    j.f_str("input_format", plan.input_format)
-    j.f_bool("is_analyzed", plan.is_analyzed)
-    j.f_bool("has_buffers", plan.has_buffers)
+priv fn render_analysis_full(plan: pgclot_core.model.AnalysisResult, script_safe: bool) -> std.bytes.Bytes {
+    let cap = std.u64.saturating_add(std.u64.saturating_mul(plan.nodes.len(), 2432u64), 4096u64)
+    let j = Jb.with_capacity(cap, script_safe)
+    j.b.push_str("{\"schema_version\":\"1.0\",\"kind\":\"plan\"")
+    j.p_str(",\"input_format\":", plan.input_format)
+    j.p_bool(",\"is_analyzed\":", plan.is_analyzed)
+    j.p_bool(",\"has_buffers\":", plan.has_buffers)
     // Internal has_io_timing is intentionally omitted per §C.2.
-    j.f_bool("redacted", plan.redacted)
-    j.f_bool("truncated", plan.truncated)
-    j.f_u32("omitted_nodes", plan.omitted_nodes)
-    j.key_lit("meta")
+    j.p_bool(",\"redacted\":", plan.redacted)
+    j.p_bool(",\"truncated\":", plan.truncated)
+    j.p_u32(",\"omitted_nodes\":", plan.omitted_nodes)
+    j.b.push_str(",\"meta\":")
     write_meta_full(mut j, plan.meta)
-    j.key_lit("summary")
+    j.b.push_str(",\"summary\":")
     write_summary_full(mut j, plan.summary)
-    j.key_lit("top_bottlenecks")
-    j.begin_arr()
+    j.b.push_str(",\"top_bottlenecks\":[")
+    let bfirst = true
     for b in plan.top_bottlenecks {
-        j.comma()
-        j.begin_obj()
-        j.f_u32("node_id", b.node_id)
-        j.f_str("node_type", b.node_type)
-        j.f_str("target", b.target)
-        j.f_f64_full("exclusive_ms", b.exclusive_ms)
-        j.f_f64_full("time_pct", b.time_pct)
-        j.f_u64("exclusive_buffers", b.exclusive_buffers)
-        j.end_obj()
+        if bfirst {
+            bfirst = false
+        } else {
+            j.b.push_byte(',')
+        }
+        j.p_u32("{\"node_id\":", b.node_id)
+        j.p_str(",\"node_type\":", b.node_type)
+        j.p_str(",\"target\":", b.target)
+        j.p_f64_full(",\"exclusive_ms\":", b.exclusive_ms)
+        j.p_f64_full(",\"time_pct\":", b.time_pct)
+        j.p_u64(",\"exclusive_buffers\":", b.exclusive_buffers)
+        j.b.push_byte('}')
     }
-    j.end_arr()
-    j.key_lit("advices")
-    j.begin_arr()
+    j.b.push_str("],\"advices\":[")
+    let afirst = true
     for a in plan.advices {
-        j.comma()
-        j.begin_obj()
-        j.f_str("code", a.code)
-        j.f_str("severity", a.severity.as_str())
-        j.f_opt_u32("node_id", a.node_id)
-        j.f_str("title", a.title)
-        j.f_str("detail", a.detail)
-        j.f_f64_full("metric_value", a.metric_value)
-        j.end_obj()
+        if afirst {
+            afirst = false
+        } else {
+            j.b.push_byte(',')
+        }
+        j.p_str("{\"code\":", a.code)
+        push_severity_field(mut j, a.severity)
+        j.p_opt_u32(",\"node_id\":", a.node_id)
+        j.p_str(",\"title\":", a.title)
+        j.p_str(",\"detail\":", a.detail)
+        j.p_f64_full(",\"metric_value\":", a.metric_value)
+        j.b.push_byte('}')
     }
-    j.end_arr()
-    j.key_lit("nodes")
+    j.b.push_str("],\"nodes\":")
     write_nodes_full(mut j, plan.nodes)
-    j.key_lit("triggers")
-    j.begin_arr()
+    j.b.push_str(",\"triggers\":[")
+    let tfirst = true
     for tr in plan.triggers {
-        j.comma()
-        j.begin_obj()
-        j.f_str("trigger_name", tr.trigger_name)
-        j.f_str("relation", tr.relation)
-        j.f_opt_str("constraint_name", tr.constraint_name)
-        j.f_f64_full("time_ms", tr.time_ms)
-        j.f_u64("called", tr.called)
-        j.end_obj()
+        if tfirst {
+            tfirst = false
+        } else {
+            j.b.push_byte(',')
+        }
+        j.p_str("{\"trigger_name\":", tr.trigger_name)
+        j.p_str(",\"relation\":", tr.relation)
+        j.p_opt_str_or(",\"constraint_name\":", ",\"constraint_name\":null", tr.constraint_name)
+        j.p_f64_full(",\"time_ms\":", tr.time_ms)
+        j.p_u64(",\"called\":", tr.called)
+        j.b.push_byte('}')
     }
-    j.end_arr()
-    j.key_lit("jit")
+    j.b.push_str("],\"jit\":")
     match plan.jit {
         .None => j.b.push_str("null"),
         .Some(jt) => {
-            j.begin_obj()
-            j.f_u64("functions", jt.functions)
-            j.f_bool("inlining", jt.inlining)
-            j.f_bool("optimization", jt.optimization)
-            j.f_bool("expressions", jt.expressions)
-            j.f_bool("deforming", jt.deforming)
-            j.f_f64_full("timing_generation_ms", jt.timing_generation_ms)
-            j.f_f64_full("timing_inlining_ms", jt.timing_inlining_ms)
-            j.f_f64_full("timing_optimization_ms", jt.timing_optimization_ms)
-            j.f_f64_full("timing_emission_ms", jt.timing_emission_ms)
-            j.f_f64_full("timing_deform_ms", jt.timing_deform_ms)
-            j.f_f64_full("timing_total_ms", jt.timing_total_ms)
-            j.end_obj()
+            j.p_u64("{\"functions\":", jt.functions)
+            j.p_bool(",\"inlining\":", jt.inlining)
+            j.p_bool(",\"optimization\":", jt.optimization)
+            j.p_bool(",\"expressions\":", jt.expressions)
+            j.p_bool(",\"deforming\":", jt.deforming)
+            j.p_f64_full(",\"timing_generation_ms\":", jt.timing_generation_ms)
+            j.p_f64_full(",\"timing_inlining_ms\":", jt.timing_inlining_ms)
+            j.p_f64_full(",\"timing_optimization_ms\":", jt.timing_optimization_ms)
+            j.p_f64_full(",\"timing_emission_ms\":", jt.timing_emission_ms)
+            j.p_f64_full(",\"timing_deform_ms\":", jt.timing_deform_ms)
+            j.p_f64_full(",\"timing_total_ms\":", jt.timing_total_ms)
+            j.b.push_byte('}')
         },
     }
-    j.end_obj()
+    j.b.push_byte('}')
     j.finish()
 }
 
-priv fn render_diff_full(diff: pgclot_core.model.DiffResult) -> str {
-    let node_count = std.u64.saturating_add(
-        std.u64.saturating_add(diff.plan_a_nodes.len(), diff.plan_b_nodes.len()),
-        diff.node_diffs.len(),
+priv fn push_diff_header_common(
+    mut j: Jb,
+    mode: pgclot_core.model.DiffMode,
+    verdict: pgclot_core.model.Verdict,
+) {
+    match mode {
+        .Analyzed => j.b.push_str("{\"schema_version\":\"1.0\",\"kind\":\"diff\",\"diff_mode\":\"analyzed\""),
+        .Estimate => j.b.push_str("{\"schema_version\":\"1.0\",\"kind\":\"diff\",\"diff_mode\":\"estimate\""),
+    }
+    match verdict {
+        .Improved => j.b.push_str(",\"verdict\":\"improved\""),
+        .Regressed => j.b.push_str(",\"verdict\":\"regressed\""),
+        .Mixed => j.b.push_str(",\"verdict\":\"mixed\""),
+        .Neutral => j.b.push_str(",\"verdict\":\"neutral\""),
+    }
+}
+
+priv fn render_diff_full(diff: pgclot_core.model.DiffResult, script_safe: bool) -> std.bytes.Bytes {
+    let nodes_total = std.u64.saturating_add(diff.plan_a_nodes.len(), diff.plan_b_nodes.len())
+    let diffs_total = std.u64.saturating_add(diff.node_diffs.len(), diff.regressions.len())
+    let cap = std.u64.saturating_add(
+        std.u64.saturating_add(
+            std.u64.saturating_mul(nodes_total, 2432u64),
+            std.u64.saturating_mul(diffs_total, 320u64),
+        ),
+        4096u64,
     )
-    let cap = std.u64.saturating_add(std.u64.saturating_mul(node_count, 1536u64), 4096u64)
-    let j = Jb.with_capacity(cap)
-    j.begin_obj()
-    j.f_str("schema_version", pgclot_core.model.SCHEMA_VERSION)
-    j.f_str("kind", "diff")
-    j.f_str("diff_mode", diff.diff_mode.as_str())
-    j.f_str("verdict", diff.verdict.as_str())
-    j.f_bool("redacted", diff.redacted)
-    j.f_bool("truncated", diff.truncated)
-    j.f_u32("omitted_nodes", diff.omitted_nodes)
-    j.key_lit("a")
-    j.begin_obj()
-    j.f_str("ref", diff.a.ref_name)
-    j.key_lit("summary")
+    let j = Jb.with_capacity(cap, script_safe)
+    push_diff_header_common(mut j, diff.diff_mode, diff.verdict)
+    j.p_bool(",\"redacted\":", diff.redacted)
+    j.p_bool(",\"truncated\":", diff.truncated)
+    j.p_u32(",\"omitted_nodes\":", diff.omitted_nodes)
+    j.p_str(",\"a\":{\"ref\":", diff.a.ref_name)
+    j.b.push_str(",\"summary\":")
     write_summary_full(mut j, diff.a.summary)
-    j.end_obj()
-    j.key_lit("b")
-    j.begin_obj()
-    j.f_str("ref", diff.b.ref_name)
-    j.key_lit("summary")
+    j.p_str("},\"b\":{\"ref\":", diff.b.ref_name)
+    j.b.push_str(",\"summary\":")
     write_summary_full(mut j, diff.b.summary)
-    j.end_obj()
-    j.key_lit("diff_summary")
-    j.begin_obj()
-    j.key_lit("execution_ms")
+    j.b.push_str("},\"diff_summary\":{\"execution_ms\":")
     write_metric_delta_full(mut j, diff.diff_summary.execution_ms)
-    j.key_lit("planning_ms")
+    j.b.push_str(",\"planning_ms\":")
     write_metric_delta_full(mut j, diff.diff_summary.planning_ms)
-    j.key_lit("total_buffers")
+    j.b.push_str(",\"total_buffers\":")
     write_metric_delta_full(mut j, diff.diff_summary.total_buffers)
-    j.key_lit("shared_read_blocks")
+    j.b.push_str(",\"shared_read_blocks\":")
     write_metric_delta_full(mut j, diff.diff_summary.shared_read_blocks)
-    j.key_lit("temp_written_blocks")
+    j.b.push_str(",\"temp_written_blocks\":")
     write_metric_delta_full(mut j, diff.diff_summary.temp_written_blocks)
-    j.key_lit("local_blocks")
+    j.b.push_str(",\"local_blocks\":")
     write_metric_delta_full(mut j, diff.diff_summary.local_blocks)
-    j.key_lit("root_rows_actual")
+    j.b.push_str(",\"root_rows_actual\":")
     write_metric_delta_full(mut j, diff.diff_summary.root_rows_actual)
-    j.key_lit("root_total_cost")
+    j.b.push_str(",\"root_total_cost\":")
     write_metric_delta_full(mut j, diff.diff_summary.root_total_cost)
-    j.end_obj()
-    j.f_str_arr("shape_changes", diff.shape_changes)
-    j.key_lit("advice_added")
-    j.begin_arr()
+    j.b.push_byte('}')
+    j.p_str_arr(",\"shape_changes\":", diff.shape_changes)
+    j.b.push_str(",\"advice_added\":[")
+    let first = true
     for ar in diff.advice_added {
-        j.comma()
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
         write_advice_ref(mut j, ar, false)
     }
-    j.end_arr()
-    j.key_lit("advice_resolved")
-    j.begin_arr()
+    j.b.push_str("],\"advice_resolved\":[")
+    first = true
     for ar in diff.advice_resolved {
-        j.comma()
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
         write_advice_ref(mut j, ar, false)
     }
-    j.end_arr()
-    j.key_lit("regressions")
-    j.begin_arr()
+    j.b.push_str("],\"regressions\":[")
+    first = true
     for r in diff.regressions {
-        j.comma()
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
         write_node_diff_full(mut j, r)
     }
-    j.end_arr()
-    j.key_lit("node_diffs")
-    j.begin_arr()
+    j.b.push_str("],\"node_diffs\":[")
+    first = true
     for r in diff.node_diffs {
-        j.comma()
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
         write_node_diff_full(mut j, r)
     }
-    j.end_arr()
-    j.key_lit("plan_a_nodes")
+    j.b.push_str("],\"plan_a_nodes\":")
     write_nodes_full(mut j, diff.plan_a_nodes)
-    j.key_lit("plan_b_nodes")
+    j.b.push_str(",\"plan_b_nodes\":")
     write_nodes_full(mut j, diff.plan_b_nodes)
-    j.end_obj()
+    j.b.push_byte('}')
     j.finish()
 }
 
@@ -863,18 +1364,21 @@ priv fn render_diff_full(diff: pgclot_core.model.DiffResult) -> str {
 
 @derive(Copy)
 priv struct AnalysisBudgetState {
-    include_meta: bool,
-    meta_tier: u8,          // 0=full, 1=no label/qid/settings, 2=also no tags, 3=also pg_version<=24, 4=no pg_version, 5=no run_id/fp_source/fp
-    summary_tier: u8,       // 0=normal, 1=drop jit/triggers/io_wall/buf details except spill, 2=only exec/cost, 3=omit summary
+    meta_tier: u8, // 0=full, 1=no label/qid/settings, 2=also no tags, 3=also pg_version<=24, 4=no pg_version, 5=omit meta
+    summary_tier: u8, // 0=normal, 1=drop jit/triggers/io_wall/buf details except spill, 2=only exec/cost, 3=omit summary
     bn_count: u64,
     bn_target_cap: u64,
     adv_count: u64,
     adv_include_title: bool,
     adv_detail_cap: u64,
-    node_count: u64,
-    truncated: bool,
     omit_is_analyzed: bool,
-    render_cap: u64,
+}
+
+@derive(Copy)
+priv struct NodeSortEntry {
+    score: f64,
+    id: u32,
+    idx: u64,
 }
 
 priv fn cmp_f64_desc(x: f64, y: f64) -> Ordering {
@@ -882,34 +1386,105 @@ priv fn cmp_f64_desc(x: f64, y: f64) -> Ordering {
         .Less
     } else if x < y {
         .Greater
+    } else if x == y {
+        .Equal
+    } else if x == x {
+        .Less
+    } else if y == y {
+        .Greater
     } else {
         .Equal
     }
 }
 
-priv fn sorted_node_indices(plan: pgclot_core.model.AnalysisResult) -> Vec<u64> {
-    let idx: Vec<u64> = []
-    for i in 0..plan.nodes.len() {
-        idx.push(i)
+@inline
+priv fn node_entry_better(a: NodeSortEntry, b: NodeSortEntry) -> bool {
+    let o = cmp_f64_desc(a.score, b.score)
+    if o == .Less {
+        true
+    } else if o == .Greater {
+        false
+    } else {
+        a.id < b.id
     }
-    let analyzed = plan.is_analyzed
-    idx.sort_by { a, b =>
-        let na = plan.nodes[a]
-        let nb = plan.nodes[b]
-        let o = if analyzed {
-            cmp_f64_desc(na.time.exclusive_ms, nb.time.exclusive_ms)
-        } else {
-            cmp_f64_desc(na.cost.total, nb.cost.total)
+}
+
+priv fn node_heap_sift_down(mut h: Vec<NodeSortEntry>, start: u64) {
+    let n = h.len()
+    let i = start
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= n {
+            break
         }
+        let r = l + 1u64
+        // Min-heap of best entries: root is the WORST kept entry so far.
+        let worst = if r < n && node_entry_better(h[l], h[r]) { r } else { l }
+        if node_entry_better(h[i], h[worst]) {
+            let tmp = h[i]
+            h[i] = h[worst]
+            h[worst] = tmp
+            i = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sorted_node_indices_top_k(plan: pgclot_core.model.AnalysisResult, max_k: u64) -> Vec<u64> {
+    let n = plan.nodes.len()
+    let analyzed = plan.is_analyzed
+    if max_k == 0u64 || n == 0u64 {
+        let empty: Vec<u64> = []
+        return empty
+    }
+    let entries: Vec<NodeSortEntry> = if max_k * 4u64 < n {
+        // Bounded min-heap: O(N log K) worst-case, ~O(N) typical, tiny K-element buffer.
+        let h: Vec<NodeSortEntry> = std.Vec.with_capacity(max_k)
+        for i in 0..max_k {
+            let nd = plan.nodes[i]
+            let score = if analyzed { nd.time.exclusive_ms } else { nd.cost.total }
+            h.push(NodeSortEntry { score, id: nd.id, idx: i })
+        }
+        let p = max_k / 2u64
+        while p > 0u64 {
+            p -= 1u64
+            node_heap_sift_down(mut h, p)
+        }
+        for i in max_k..n {
+            let nd = plan.nodes[i]
+            let score = if analyzed { nd.time.exclusive_ms } else { nd.cost.total }
+            let cand = NodeSortEntry { score, id: nd.id, idx: i }
+            if node_entry_better(cand, h[0u64]) {
+                h[0u64] = cand
+                node_heap_sift_down(mut h, 0u64)
+            }
+        }
+        h
+    } else {
+        let all: Vec<NodeSortEntry> = std.Vec.with_capacity(n)
+        for i in 0..n {
+            let nd = plan.nodes[i]
+            let score = if analyzed { nd.time.exclusive_ms } else { nd.cost.total }
+            all.push(NodeSortEntry { score, id: nd.id, idx: i })
+        }
+        all
+    }
+    entries.sort_by { a, b =>
+        let o = cmp_f64_desc(a.score, b.score)
         if o != .Equal {
             o
-        } else if na.id < nb.id {
+        } else if a.id < b.id {
             .Less
-        } else if na.id > nb.id {
+        } else if a.id > b.id {
             .Greater
         } else {
             .Equal
         }
+    }
+    let idx: Vec<u64> = std.Vec.with_capacity(entries.len())
+    for e in entries {
+        idx.push(e.idx)
     }
     idx
 }
@@ -920,253 +1495,376 @@ priv fn write_compact_node(
     is_analyzed: bool,
     omitted_ch: u32,
 ) {
-    j.begin_obj()
     // Omit-empty exception #2: id=0 and parent_id=Some(0) preserved.
-    j.f_u32("id", n.id)
-    j.f_opt_u32_keep_zero("parent_id", n.parent_id)
-    j.f_str("node_type", n.node_type)
-    j.f_opt_str_nz("relation", n.relation)
-    j.f_opt_str_nz("index_name", n.index_name)
+    j.p_u32("{\"id\":", n.id)
+    j.p_opt_u32_keep_zero(",\"parent_id\":", n.parent_id)
+    j.p_str(",\"node_type\":", n.node_type)
+    j.p_opt_str_nz(",\"relation\":", n.relation)
+    if n.details is .Some(db) {
+        j.p_opt_str_nz(",\"index_name\":", db.view().index_name)
+    }
     if is_analyzed {
-        j.f_f64_nz("exclusive_ms", n.time.exclusive_ms, 2u8)
-        j.f_f64_nz("time_pct", n.time.time_pct, 1u8)
+        j.p_f64_nz(",\"exclusive_ms\":", n.time.exclusive_ms, 2u8)
+        j.p_f64_nz(",\"time_pct\":", n.time.time_pct, 1u8)
         let eb = pgclot_core.metrics.exclusive_buffers_total(n)
-        j.f_u64_nz("exclusive_buffers", eb)
-        j.f_f64_nz("io_wall_ms", n.io_wall_ms, 2u8)
-        j.f_opt_f64_nz("skew_factor", n.rows.skew_factor, 2u8)
+        j.p_u64_nz(",\"exclusive_buffers\":", eb)
+        j.p_f64_nz(",\"io_wall_ms\":", n.io_wall_ms(), 2u8)
+        j.p_opt_f64_nz(",\"skew_factor\":", n.rows.skew_factor, 2u8)
     } else {
-        j.f_f64_nz("total_cost", n.cost.total, 2u8)
-        j.f_f64_nz("plan_rows", n.rows.planned, 2u8)
+        j.p_f64_nz(",\"total_cost\":", n.cost.total, 2u8)
+        j.p_f64_nz(",\"plan_rows\":", n.rows.planned, 2u8)
     }
-    j.f_u32_nz("omitted_children", omitted_ch)
-    j.end_obj()
+    j.p_u32_nz(",\"omitted_children\":", omitted_ch)
+    j.b.push_byte('}')
 }
 
-priv fn write_compact_nodes_all(
+priv fn write_analysis_header(
     mut j: Jb,
-    nodes: Vec<pgclot_core.model.PlanNode>,
-    is_analyzed: bool,
+    plan: pgclot_core.model.AnalysisResult,
+    omit_is_analyzed: bool,
+    truncated: bool,
+    omitted: u32,
 ) {
-    j.begin_arr()
-    for n in nodes {
-        j.comma()
-        write_compact_node(mut j, n, is_analyzed, 0u32)
+    j.b.push_str("{\"schema_version\":\"1.0\",\"kind\":\"plan\"")
+    if !omit_is_analyzed {
+        if plan.is_analyzed {
+            j.b.push_str(",\"is_analyzed\":true")
+        }
+        if plan.has_buffers {
+            j.b.push_str(",\"has_buffers\":true")
+        }
+        if plan.redacted {
+            j.b.push_str(",\"redacted\":true")
+        }
     }
-    j.end_arr()
+    j.p_bool(",\"truncated\":", truncated)
+    j.p_u32_nz(",\"omitted_nodes\":", omitted)
 }
 
-priv fn render_analysis_budget_state(
+priv fn write_analysis_meta_budget(
+    mut j: Jb,
+    m: pgclot_core.model.PlanMeta,
+    meta_tier: u8,
+) {
+    if meta_tier >= 5u8 {
+        return
+    }
+    let save = j.b.len()
+    j.b.push_str(",\"meta\":{")
+    let first = true
+    if m.run_id is .Some(rid) {
+        j.comma_if(mut first)
+        j.b.push_str("\"run_id\":")
+        j.b.push_i64(rid)
+    }
+    if m.query_fingerprint.len() > 0u64 {
+        j.comma_if(mut first)
+        j.b.push_str("\"query_fingerprint\":")
+        j.push_json_str(m.query_fingerprint)
+        match m.fp_source {
+            .Sql => j.b.push_str(",\"fp_source\":\"sql\""),
+            .Relations => j.b.push_str(",\"fp_source\":\"relations\""),
+        }
+    }
+    if meta_tier < 2u8 && m.tags.len() > 0u64 {
+        j.comma_if(mut first)
+        j.p_str_arr("\"tags\":", m.tags)
+    }
+    if meta_tier == 0u8 {
+        j.of_str_nz(mut first, "\"label\":", m.label)
+        if m.query_identifier is .Some(qid) {
+            j.of_str_nz(mut first, "\"query_identifier\":", qid)
+        }
+        if m.settings.len() > 0u64 {
+            j.comma_if(mut first)
+            j.b.push_str("\"settings\":{")
+            let sfirst = true
+            for kv in m.settings {
+                j.push_dynamic_key(kv.0, !sfirst)
+                sfirst = false
+                j.push_json_str(kv.1)
+            }
+            j.b.push_byte('}')
+        }
+    }
+    if meta_tier < 3u8 {
+        j.of_str_nz(mut first, "\"pg_version\":", m.pg_version)
+    } else if meta_tier == 3u8 && m.pg_version.len() > 0u64 {
+        j.comma_if(mut first)
+        j.b.push_str("\"pg_version\":")
+        j.push_json_str(truncate_json_utf8(m.pg_version, 24u64))
+    }
+    if first {
+        j.b.truncate(save)
+    } else {
+        j.b.push_byte('}')
+    }
+}
+
+priv fn write_analysis_summary_budget(
+    mut j: Jb,
+    s: pgclot_core.model.PlanSummary,
+    summary_tier: u8,
+) {
+    if summary_tier >= 3u8 {
+        return
+    }
+    let save = j.b.len()
+    j.b.push_str(",\"summary\":{")
+    let first = true
+    if summary_tier <= 1u8 {
+        j.of_f64_nz(mut first, "\"execution_ms\":", s.execution_ms, 2u8)
+        j.of_f64_nz(mut first, "\"planning_ms\":", s.planning_ms, 2u8)
+        j.of_u32_nz(mut first, "\"node_count\":", s.node_count)
+        if summary_tier == 0u8 {
+            j.of_f64_nz(mut first, "\"root_rows_actual\":", s.root_rows_actual, 2u8)
+        }
+        j.of_f64_nz(mut first, "\"root_total_cost\":", s.root_total_cost, 2u8)
+        let bsave = j.b.len()
+        let bhad_outer_first = first
+        j.comma_if(mut first)
+        j.b.push_str("\"buffers\":{")
+        let bfirst = true
+        if summary_tier == 0u8 {
+            j.of_u64_nz(mut bfirst, "\"shared_hit\":", s.buffers.shared_hit)
+            j.of_u64_nz(mut bfirst, "\"shared_read\":", s.buffers.shared_read)
+            j.of_u64_nz(mut bfirst, "\"temp_written\":", s.buffers.temp_written)
+            // Omit-empty exception #4: keep shared_hit_ratio when Some(0.0).
+            if s.buffers.shared_hit_ratio is .Some(x) {
+                if std.f64.is_finite(x) {
+                    j.comma_if(mut bfirst)
+                    j.b.push_str("\"shared_hit_ratio\":")
+                    j.push_f64_compact(x, 3u8)
+                }
+            }
+        }
+        j.of_u64_nz(mut bfirst, "\"temp_spill_bytes\":", s.buffers.temp_spill_bytes)
+        if bfirst {
+            j.b.truncate(bsave)
+            first = bhad_outer_first
+        } else {
+            j.b.push_byte('}')
+        }
+        if summary_tier == 0u8 {
+            j.of_f64_nz(mut first, "\"io_wall_ms\":", s.io_wall_ms, 2u8)
+            j.of_f64_nz(mut first, "\"jit_ms\":", s.jit_ms, 2u8)
+            j.of_f64_nz(mut first, "\"triggers_ms\":", s.triggers_ms, 2u8)
+        }
+    } else {
+        j.of_f64_nz(mut first, "\"execution_ms\":", s.execution_ms, 2u8)
+        j.of_f64_nz(mut first, "\"root_total_cost\":", s.root_total_cost, 2u8)
+    }
+    if first {
+        j.b.truncate(save)
+    } else {
+        j.b.push_byte('}')
+    }
+}
+
+priv fn write_bottleneck_budget(
+    mut j: Jb,
+    b: pgclot_core.model.Bottleneck,
+    target_cap: u64,
+) {
+    // Omit-empty exception #2: node_id=0 is preserved.
+    j.p_u32("{\"node_id\":", b.node_id)
+    j.p_str_nz(",\"node_type\":", b.node_type)
+    if target_cap > 0u64 {
+        let tgt = truncate_json_utf8(b.target, target_cap)
+        j.p_str_nz(",\"target\":", tgt)
+    } else {
+        j.p_str_nz(",\"target\":", b.target)
+    }
+    j.p_f64_nz(",\"exclusive_ms\":", b.exclusive_ms, 2u8)
+    j.p_f64_nz(",\"time_pct\":", b.time_pct, 1u8)
+    j.p_u64_nz(",\"exclusive_buffers\":", b.exclusive_buffers)
+    j.b.push_byte('}')
+}
+
+priv fn write_advice_budget(
+    mut j: Jb,
+    a: pgclot_core.model.Advice,
+    include_title: bool,
+    detail_cap: u64,
+) {
+    j.p_str("{\"code\":", a.code)
+    push_severity_field(mut j, a.severity)
+    // Omit-empty exception #2: node_id=Some(0) is preserved.
+    j.p_opt_u32_keep_zero(",\"node_id\":", a.node_id)
+    if include_title {
+        j.p_str_nz(",\"title\":", a.title)
+    }
+    if detail_cap > 0u64 {
+        let det = truncate_json_utf8(a.detail, detail_cap)
+        j.p_str_nz(",\"detail\":", det)
+    } else {
+        j.p_str_nz(",\"detail\":", a.detail)
+    }
+    j.b.push_byte('}')
+}
+
+priv fn write_analysis_bottlenecks_all(
+    mut j: Jb,
+    plan: pgclot_core.model.AnalysisResult,
+    count: u64,
+    target_cap: u64,
+) {
+    let lim = min_u64(count, plan.top_bottlenecks.len())
+    if lim == 0u64 {
+        return
+    }
+    j.b.push_str(",\"top_bottlenecks\":[")
+    let i = 0u64
+    while i < lim {
+        if i > 0u64 {
+            j.b.push_byte(',')
+        }
+        write_bottleneck_budget(mut j, plan.top_bottlenecks[i], target_cap)
+        i += 1u64
+    }
+    j.b.push_byte(']')
+}
+
+priv fn write_analysis_advices_all(
+    mut j: Jb,
+    plan: pgclot_core.model.AnalysisResult,
+    count: u64,
+    include_title: bool,
+    detail_cap: u64,
+) {
+    let lim = min_u64(count, plan.advices.len())
+    if lim == 0u64 {
+        return
+    }
+    j.b.push_str(",\"advices\":[")
+    let i = 0u64
+    while i < lim {
+        if i > 0u64 {
+            j.b.push_byte(',')
+        }
+        write_advice_budget(mut j, plan.advices[i], include_title, detail_cap)
+        i += 1u64
+    }
+    j.b.push_byte(']')
+}
+
+priv fn write_analysis_nodes_k_within(
+    mut j: Jb,
     plan: pgclot_core.model.AnalysisResult,
     sorted_ids: Vec<u64>,
-    st: AnalysisBudgetState,
-) -> str {
-    let j = Jb.with_capacity(st.render_cap)
-    j.begin_obj()
-    j.f_str("schema_version", pgclot_core.model.SCHEMA_VERSION)
-    j.f_str("kind", "plan")
-    if !st.omit_is_analyzed {
-        j.f_bool_nz("is_analyzed", plan.is_analyzed)
-        j.f_bool_nz("has_buffers", plan.has_buffers)
-        j.f_bool_nz("redacted", plan.redacted)
+    total_children: Vec<u32>,
+    mut included_children: Vec<u32>,
+    k: u64,
+    base_len: u64,
+    limit: u64,
+) -> bool {
+    let n_nodes = plan.nodes.len()
+    let lim = min_u64(k, sorted_ids.len())
+    if lim == 0u64 {
+        return base_len + 1u64 <= limit
     }
-    j.f_bool("truncated", st.truncated)
-    let omitted = if plan.nodes.len() > st.node_count {
-        (plan.nodes.len() - st.node_count).to_u32()
+    // Count included direct children in O(k) without scanning all N nodes.
+    let idx = 0u64
+    while idx < lim {
+        let ni = sorted_ids[idx]
+        if plan.nodes[ni].parent_id is .Some(pid) {
+            let p = pid.to_u64()
+            if p < n_nodes {
+                included_children[p] += 1u32
+            }
+        }
+        idx += 1u64
+    }
+    j.b.push_str(",\"nodes\":[")
+    let fits = true
+    let idx2 = 0u64
+    while idx2 < lim {
+        if idx2 > 0u64 {
+            j.b.push_byte(',')
+        }
+        let ni = sorted_ids[idx2]
+        let om = total_children[ni] - included_children[ni]
+        write_compact_node(mut j, plan.nodes[ni], plan.is_analyzed, om)
+        // Early-abort as soon as serialized bytes + "]}" exceed limit.
+        if base_len + j.b.len() + 2u64 > limit {
+            fits = false
+            break
+        }
+        idx2 += 1u64
+    }
+    // Reset touched parent counts in O(k).
+    let r = 0u64
+    while r < lim {
+        let ni = sorted_ids[r]
+        if plan.nodes[ni].parent_id is .Some(pid) {
+            let p = pid.to_u64()
+            if p < n_nodes {
+                included_children[p] = 0u32
+            }
+        }
+        r += 1u64
+    }
+    if fits {
+        j.b.push_byte(']')
+    }
+    fits
+}
+
+priv fn u64_dec_len(v: u64) -> u64 {
+    if v < 10u64 {
+        1u64
+    } else if v < 100u64 {
+        2u64
+    } else if v < 1000u64 {
+        3u64
+    } else if v < 10000u64 {
+        4u64
+    } else if v < 100000u64 {
+        5u64
     } else {
-        0u32
+        let x = v
+        let d = 0u64
+        while x > 0u64 {
+            x /= 10u64
+            d += 1u64
+        }
+        d
     }
-    j.f_u32_nz("omitted_nodes", omitted)
+}
 
-    // Meta
-    if st.include_meta && st.meta_tier < 5u8 {
-        let m = plan.meta
-        let mj = Jb.new()
-        mj.begin_obj()
-        mj.f_opt_i64_some("run_id", m.run_id)
-        mj.f_str_nz("query_fingerprint", m.query_fingerprint)
-        if m.query_fingerprint.len() > 0u64 {
-            mj.f_str("fp_source", m.fp_source.as_str())
+priv fn analysis_header_len(
+    plan: pgclot_core.model.AnalysisResult,
+    omit_is_analyzed: bool,
+    truncated: bool,
+    omitted: u32,
+) -> u64 {
+    // {"schema_version":"1.0","kind":"plan" = 37 bytes
+    let len = 37u64
+    if !omit_is_analyzed {
+        if plan.is_analyzed {
+            len += 19u64 // ,"is_analyzed":true
         }
-        if st.meta_tier < 2u8 && m.tags.len() > 0u64 {
-            mj.f_str_arr("tags", m.tags)
+        if plan.has_buffers {
+            len += 19u64 // ,"has_buffers":true
         }
-        if st.meta_tier == 0u8 {
-            mj.f_str_nz("label", m.label)
-            mj.f_opt_str_nz("query_identifier", m.query_identifier)
-            if m.settings.len() > 0u64 {
-                mj.key_lit("settings")
-                mj.begin_obj()
-                for kv in m.settings {
-                    mj.f_str(kv.0, kv.1)
-                }
-                mj.end_obj()
-            }
-        }
-        if st.meta_tier < 3u8 {
-            mj.f_str_nz("pg_version", m.pg_version)
-        } else if st.meta_tier == 3u8 && m.pg_version.len() > 0u64 {
-            mj.f_str("pg_version", truncate_json_utf8(m.pg_version, 24u64))
-        }
-        mj.end_obj()
-        let meta_s = mj.finish()
-        if meta_s != "{}" {
-            j.key_lit("meta")
-            j.b.push_str(meta_s)
-        }
-    } else if st.include_meta && st.meta_tier == 5u8 {
-        // Emergency: omit meta completely unless nothing else helps.
-    }
-
-    // Summary
-    if st.summary_tier < 3u8 {
-        let s = plan.summary
-        let sj = Jb.new()
-        sj.begin_obj()
-        if st.summary_tier <= 1u8 {
-            sj.f_f64_nz("execution_ms", s.execution_ms, 2u8)
-            sj.f_f64_nz("planning_ms", s.planning_ms, 2u8)
-            sj.f_u32_nz("node_count", s.node_count)
-            if st.summary_tier == 0u8 {
-                sj.f_f64_nz("root_rows_actual", s.root_rows_actual, 2u8)
-            }
-            sj.f_f64_nz("root_total_cost", s.root_total_cost, 2u8)
-            let bj = Jb.new()
-            bj.begin_obj()
-            if st.summary_tier == 0u8 {
-                bj.f_u64_nz("shared_hit", s.buffers.shared_hit)
-                bj.f_u64_nz("shared_read", s.buffers.shared_read)
-                bj.f_u64_nz("temp_written", s.buffers.temp_written)
-                // Omit-empty exception #4: keep shared_hit_ratio when Some(0.0).
-                bj.f_opt_f64_keep_zero("shared_hit_ratio", s.buffers.shared_hit_ratio, 3u8)
-            }
-            bj.f_u64_nz("temp_spill_bytes", s.buffers.temp_spill_bytes)
-            bj.end_obj()
-            let buf_s = bj.finish()
-            if buf_s != "{}" {
-                sj.key_lit("buffers")
-                sj.b.push_str(buf_s)
-            }
-            if st.summary_tier == 0u8 {
-                sj.f_f64_nz("io_wall_ms", s.io_wall_ms, 2u8)
-                sj.f_f64_nz("jit_ms", s.jit_ms, 2u8)
-                sj.f_f64_nz("triggers_ms", s.triggers_ms, 2u8)
-            }
-        } else {
-            // tier 2: minimal summary
-            sj.f_f64_nz("execution_ms", s.execution_ms, 2u8)
-            sj.f_f64_nz("root_total_cost", s.root_total_cost, 2u8)
-        }
-        sj.end_obj()
-        let sum_s = sj.finish()
-        if sum_s != "{}" {
-            j.key_lit("summary")
-            j.b.push_str(sum_s)
+        if plan.redacted {
+            len += 16u64 // ,"redacted":true
         }
     }
-
-    // Top Bottlenecks
-    if st.bn_count > 0u64 {
-        j.key_lit("top_bottlenecks")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.bn_count && i < plan.top_bottlenecks.len() {
-            let b = plan.top_bottlenecks[i]
-            j.comma()
-            j.begin_obj()
-            // Omit-empty exception #2: node_id=0 is preserved.
-            j.f_u32("node_id", b.node_id)
-            j.f_str_nz("node_type", b.node_type)
-            let tgt = if st.bn_target_cap > 0u64 {
-                truncate_json_utf8(b.target, st.bn_target_cap)
-            } else {
-                b.target.clone()
-            }
-            j.f_str_nz("target", tgt)
-            j.f_f64_nz("exclusive_ms", b.exclusive_ms, 2u8)
-            j.f_f64_nz("time_pct", b.time_pct, 1u8)
-            j.f_u64_nz("exclusive_buffers", b.exclusive_buffers)
-            j.end_obj()
-            i += 1u64
-        }
-        j.end_arr()
+    len += if truncated { 17u64 } else { 18u64 } // ,"truncated":true / false
+    if omitted != 0u32 {
+        len += 17u64 + u64_dec_len(omitted.to_u64()) // ,"omitted_nodes":<N>
     }
-
-    // Advices
-    if st.adv_count > 0u64 {
-        j.key_lit("advices")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.adv_count && i < plan.advices.len() {
-            let a = plan.advices[i]
-            j.comma()
-            j.begin_obj()
-            j.f_str("code", a.code)
-            j.f_str("severity", a.severity.as_str())
-            // Omit-empty exception #2: node_id=Some(0) is preserved.
-            j.f_opt_u32_keep_zero("node_id", a.node_id)
-            if st.adv_include_title {
-                j.f_str_nz("title", a.title)
-            }
-            let det = if st.adv_detail_cap > 0u64 {
-                truncate_json_utf8(a.detail, st.adv_detail_cap)
-            } else {
-                a.detail.clone()
-            }
-            j.f_str_nz("detail", det)
-            j.end_obj()
-            i += 1u64
-        }
-        j.end_arr()
-    }
-
-    // Nodes (with exact direct-child omitted_children computation)
-    if st.node_count > 0u64 {
-        let included: Vec<bool> = []
-        for _ in 0..plan.nodes.len() {
-            included.push(false)
-        }
-        let k = 0u64
-        while k < st.node_count && k < sorted_ids.len() {
-            included[sorted_ids[k]] = true
-            k += 1u64
-        }
-        let omitted_ch: Vec<u32> = []
-        for _ in 0..plan.nodes.len() {
-            omitted_ch.push(0u32)
-        }
-        for i in 0..plan.nodes.len() {
-            if !included[i] {
-                if plan.nodes[i].parent_id is .Some(pid) {
-                    let p = pid.to_u64()
-                    if p < omitted_ch.len() {
-                        omitted_ch[p] += 1u32
-                    }
-                }
-            }
-        }
-        j.key_lit("nodes")
-        j.begin_arr()
-        let k2 = 0u64
-        while k2 < st.node_count && k2 < sorted_ids.len() {
-            let ni = sorted_ids[k2]
-            j.comma()
-            write_compact_node(mut j, plan.nodes[ni], plan.is_analyzed, omitted_ch[ni])
-            k2 += 1u64
-        }
-        j.end_arr()
-    }
-
-    j.end_obj()
-    j.finish()
+    len
 }
 
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
 
-priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u64) -> str {
+priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u64, script_safe: bool) -> std.bytes.Bytes {
     let limit = budget_byte_limit(budget)
-    let sorted_ids = sorted_node_indices(plan)
+    let total_n = plan.nodes.len()
 
     let meta_tier: u8 = if budget <= 400u64 { 1u8 } else { 0u8 }
     let meta_dropped = budget <= 400u64
@@ -1204,10 +1902,11 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
     }
 
     let base_truncated = meta_dropped || bn_loss || adv_loss
-    let node_est = std.u64.saturating_add(std.u64.saturating_mul(plan.nodes.len(), 1536u64), 512u64)
-    let render_cap = min_u64(std.u64.saturating_add(limit, 256u64), node_est)
+    let render_cap = min_u64(
+        std.u64.saturating_add(limit, 256u64),
+        std.u64.saturating_add(std.u64.saturating_mul(total_n, 256u64), 1024u64),
+    )
     let st = AnalysisBudgetState {
-        include_meta: true,
         meta_tier,
         summary_tier: 0u8,
         bn_count,
@@ -1215,152 +1914,246 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
         adv_count,
         adv_include_title,
         adv_detail_cap,
-        node_count: 0u64,
-        truncated: base_truncated || plan.nodes.len() > 0u64,
         omit_is_analyzed: false,
-        render_cap,
     }
 
-    // Fast-path + binary search for maximum number of nodes fitting within byte limit (O(N log N)).
-    let total_n = sorted_ids.len()
-    let best_nodes = 0u64
-    if total_n > 0u64 {
+    // Pre-render the fixed middle section (meta + summary + top_bottlenecks + advices) ONCE.
+    let mid_jb = Jb.with_capacity(min_u64(render_cap, 4096u64), script_safe)
+    write_analysis_meta_budget(mut mid_jb, plan.meta, st.meta_tier)
+    write_analysis_summary_budget(mut mid_jb, plan.summary, st.summary_tier)
+    write_analysis_bottlenecks_all(mut mid_jb, plan, st.bn_count, st.bn_target_cap)
+    write_analysis_advices_all(mut mid_jb, plan, st.adv_count, st.adv_include_title, st.adv_detail_cap)
+    let mid_len = mid_jb.b.len()
+
+    let hdr_zero_nodes = analysis_header_len(plan, false, base_truncated || total_n > 0u64, total_n.to_u32())
+    if total_n == 0u64 {
+        if hdr_zero_nodes + mid_len + 1u64 <= limit {
+            let out = Jb.with_capacity(hdr_zero_nodes + mid_len + 1u64, script_safe)
+            write_analysis_header(mut out, plan, false, base_truncated, 0u32)
+            out.b.push_bytes(mid_jb.b.view_of())
+            out.b.push_byte('}')
+            return out.finish()
+        }
+    } else if analysis_header_len(plan, false, true, total_n.to_u32()) + mid_len + 1u64 <= limit {
+        // Base with 0 nodes fits! Compute tight upper bound before sorting.
+        let base_trunc_len = analysis_header_len(plan, false, true, total_n.to_u32()) + mid_len + 1u64
+        let rem = limit - base_trunc_len
+        // Each compact node is >= 23 bytes (+1 comma) and omitted_nodes shrinks by at most 16 bytes.
+        let max_hi = std.u64.saturating_add(rem, 16u64) / 23u64 + 1u64
+        let can_fit_all = std.u64.saturating_mul(total_n, 23u64) <= limit
+        let top_k_need = if can_fit_all { total_n } else { min_u64(total_n, max_hi) }
+        let sorted_ids = sorted_node_indices_top_k(plan, top_k_need)
+        let total_children: Vec<u32> = std.Vec.filled(total_n, 0u32)
+        for i in 0..total_n {
+            if plan.nodes[i].parent_id is .Some(pid) {
+                let p = pid.to_u64()
+                if p < total_n {
+                    total_children[p] += 1u32
+                }
+            }
+        }
+        let included_children: Vec<u32> = std.Vec.filled(total_n, 0u32)
+        let nodes_jb = Jb.with_capacity(render_cap, script_safe)
+
+        // Fast-path: check if ALL nodes fit.
         let fits_all = false
-        if std.u64.saturating_mul(total_n, 23u64) <= limit {
-            let trial_all = st
-            trial_all.node_count = total_n
-            trial_all.truncated = base_truncated
-            if render_analysis_budget_state(plan, sorted_ids, trial_all).len() <= limit {
+        if can_fit_all {
+            let all_hdr_len = analysis_header_len(plan, false, base_truncated, 0u32)
+            nodes_jb.b.clear()
+            if write_analysis_nodes_k_within(
+                mut nodes_jb,
+                plan,
+                sorted_ids,
+                total_children,
+                mut included_children,
+                total_n,
+                all_hdr_len + mid_len,
+                limit,
+            ) {
                 fits_all = true
             }
         }
         if fits_all {
-            best_nodes = total_n
-        } else {
-            let trial_zero = st
-            trial_zero.node_count = 0u64
-            trial_zero.truncated = true
-            if render_analysis_budget_state(plan, sorted_ids, trial_zero).len() <= limit {
-                let lo = 0u64
-                let hi = total_n
-                while lo + 1u64 < hi {
-                    let mid = lo + (hi - lo) / 2u64
-                    let trial = st
-                    trial.node_count = mid
-                    trial.truncated = true
-                    if render_analysis_budget_state(plan, sorted_ids, trial).len() <= limit {
-                        lo = mid
-                    } else {
-                        hi = mid
-                    }
-                }
-                best_nodes = lo
+            let out = Jb.with_capacity(analysis_header_len(plan, false, base_truncated, 0u32) + mid_len + nodes_jb.b.len() + 1u64, script_safe)
+            write_analysis_header(mut out, plan, false, base_truncated, 0u32)
+            out.b.push_bytes(mid_jb.b.view_of())
+            out.b.push_bytes(nodes_jb.b.view_of())
+            out.b.push_byte('}')
+            return out.finish()
+        }
+
+        // Binary search in clamped range [0, hi) with O(mid) probes and early-abort.
+        let lo = 0u64
+        let hi = min_u64(total_n, max_hi)
+        let best_nodes_bytes = std.bytes.Bytes.new()
+        while lo + 1u64 < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let pfx_len = analysis_header_len(plan, false, true, (total_n - mid).to_u32()) + mid_len
+            nodes_jb.b.clear()
+            if write_analysis_nodes_k_within(
+                mut nodes_jb,
+                plan,
+                sorted_ids,
+                total_children,
+                mut included_children,
+                mid,
+                pfx_len,
+                limit,
+            ) {
+                lo = mid
+                best_nodes_bytes.clear()
+                best_nodes_bytes.push_bytes(nodes_jb.b.view_of())
+            } else {
+                hi = mid
             }
         }
-    }
-    st.node_count = best_nodes
-    st.truncated = base_truncated || best_nodes < sorted_ids.len()
-    let out = render_analysis_budget_state(plan, sorted_ids, st)
-    if out.len() <= limit {
-        return out
+        let final_omitted = (total_n - lo).to_u32()
+        let out = Jb.with_capacity(
+            analysis_header_len(plan, false, true, final_omitted) + mid_len + best_nodes_bytes.len() + 1u64,
+            script_safe,
+        )
+        write_analysis_header(mut out, plan, false, true, final_omitted)
+        out.b.push_bytes(mid_jb.b.view_of())
+        if lo > 0u64 {
+            out.b.push_bytes(best_nodes_bytes.view_of())
+        }
+        out.b.push_byte('}')
+        return out.finish()
     }
 
-    // Step 4 fallback chain (§C.6), binary-searched for O(log K) renders per section.
-    st.truncated = true
-    // 5. advices -> 0
-    if st.adv_count > 0u64 && out.len() > limit {
-        let trial_zero = st
-        trial_zero.adv_count = 0u64
-        let out_zero = render_analysis_budget_state(plan, sorted_ids, trial_zero)
-        if out_zero.len() > limit {
-            st.adv_count = 0u64
-            out = out_zero
-        } else {
-            let lo = 0u64
-            let hi = st.adv_count
-            let best_out = out_zero
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let trial = st
-                trial.adv_count = mid
-                let s = render_analysis_budget_state(plan, sorted_ids, trial)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
+    // Step 4 fallback chain (§C.6): node_count == 0, truncated == true.
+    let omitted_all = total_n.to_u32()
+    let j = Jb.with_capacity(min_u64(limit + 256u64, 4096u64), script_safe)
+
+    // 5. Stream-append advices (single O(K) pass).
+    if st.adv_count > 0u64 {
+        j.b.clear()
+        write_analysis_header(mut j, plan, false, true, omitted_all)
+        write_analysis_meta_budget(mut j, plan.meta, st.meta_tier)
+        write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+        write_analysis_bottlenecks_all(mut j, plan, st.bn_count, st.bn_target_cap)
+        if j.b.len() + 1u64 <= limit {
+            let arr_start = j.b.len()
+            j.b.push_str(",\"advices\":[")
+            let kept = 0u64
+            let lim_a = min_u64(st.adv_count, plan.advices.len())
+            let i = 0u64
+            while i < lim_a {
+                let prev = j.b.len()
+                if i > 0u64 {
+                    j.b.push_byte(',')
                 }
-            }
-            st.adv_count = lo
-            out = best_out
-        }
-    }
-    if out.len() <= limit {
-        return out
-    }
-    // 7. top_bottlenecks -> 0
-    if st.bn_count > 0u64 && out.len() > limit {
-        let trial_zero = st
-        trial_zero.bn_count = 0u64
-        let out_zero = render_analysis_budget_state(plan, sorted_ids, trial_zero)
-        if out_zero.len() > limit {
-            st.bn_count = 0u64
-            out = out_zero
-        } else {
-            let lo = 0u64
-            let hi = st.bn_count
-            let best_out = out_zero
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let trial = st
-                trial.bn_count = mid
-                let s = render_analysis_budget_state(plan, sorted_ids, trial)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
+                write_advice_budget(mut j, plan.advices[i], st.adv_include_title, st.adv_detail_cap)
+                if j.b.len() + 2u64 > limit {
+                    j.b.truncate(prev)
+                    break
                 }
+                kept += 1u64
+                i += 1u64
             }
-            st.bn_count = lo
-            out = best_out
+            if kept > 0u64 {
+                j.b.push_str("]}")
+            } else {
+                j.b.truncate(arr_start)
+                j.b.push_byte('}')
+            }
+            return j.finish()
         }
+        st.adv_count = 0u64
     }
-    if out.len() <= limit {
-        return out
+
+    // 7. Stream-append top_bottlenecks (single O(K) pass).
+    if st.bn_count > 0u64 {
+        j.b.clear()
+        write_analysis_header(mut j, plan, false, true, omitted_all)
+        write_analysis_meta_budget(mut j, plan.meta, st.meta_tier)
+        write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+        if j.b.len() + 1u64 <= limit {
+            let arr_start = j.b.len()
+            j.b.push_str(",\"top_bottlenecks\":[")
+            let kept = 0u64
+            let lim_b = min_u64(st.bn_count, plan.top_bottlenecks.len())
+            let i = 0u64
+            while i < lim_b {
+                let prev = j.b.len()
+                if i > 0u64 {
+                    j.b.push_byte(',')
+                }
+                write_bottleneck_budget(mut j, plan.top_bottlenecks[i], st.bn_target_cap)
+                if j.b.len() + 2u64 > limit {
+                    j.b.truncate(prev)
+                    break
+                }
+                kept += 1u64
+                i += 1u64
+            }
+            if kept > 0u64 {
+                j.b.push_str("]}")
+            } else {
+                j.b.truncate(arr_start)
+                j.b.push_byte('}')
+            }
+            return j.finish()
+        }
+        st.bn_count = 0u64
     }
+
     // 8. Compress meta (label/qid/settings -> tags -> pg_version<=24 -> drop pg_version)
-    while st.meta_tier < 4u8 && out.len() > limit {
+    while st.meta_tier < 4u8 {
         st.meta_tier += 1u8
-        out = render_analysis_budget_state(plan, sorted_ids, st)
+        j.b.clear()
+        write_analysis_header(mut j, plan, false, true, omitted_all)
+        write_analysis_meta_budget(mut j, plan.meta, st.meta_tier)
+        write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+        j.b.push_byte('}')
+        if j.b.len() <= limit {
+            return j.finish()
+        }
     }
-    if out.len() <= limit {
-        return out
-    }
+
     // 9. Compress summary
     st.summary_tier = 1u8
-    out = render_analysis_budget_state(plan, sorted_ids, st)
-    if out.len() <= limit {
-        return out
+    j.b.clear()
+    write_analysis_header(mut j, plan, false, true, omitted_all)
+    write_analysis_meta_budget(mut j, plan.meta, st.meta_tier)
+    write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+    j.b.push_byte('}')
+    if j.b.len() <= limit {
+        return j.finish()
     }
+
     // 10. Emergency limit
     st.meta_tier = 5u8
-    out = render_analysis_budget_state(plan, sorted_ids, st)
-    if out.len() <= limit {
-        return out
+    j.b.clear()
+    write_analysis_header(mut j, plan, false, true, omitted_all)
+    write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+    j.b.push_byte('}')
+    if j.b.len() <= limit {
+        return j.finish()
     }
+
     st.summary_tier = 2u8
-    out = render_analysis_budget_state(plan, sorted_ids, st)
-    if out.len() <= limit {
-        return out
+    j.b.clear()
+    write_analysis_header(mut j, plan, false, true, omitted_all)
+    write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+    j.b.push_byte('}')
+    if j.b.len() <= limit {
+        return j.finish()
     }
+
     st.omit_is_analyzed = true
-    out = render_analysis_budget_state(plan, sorted_ids, st)
-    if out.len() <= limit {
-        return out
+    j.b.clear()
+    write_analysis_header(mut j, plan, true, true, omitted_all)
+    write_analysis_summary_budget(mut j, plan.summary, st.summary_tier)
+    j.b.push_byte('}')
+    if j.b.len() <= limit {
+        return j.finish()
     }
-    st.summary_tier = 3u8
-    render_analysis_budget_state(plan, sorted_ids, st)
+
+    j.b.clear()
+    write_analysis_header(mut j, plan, true, true, omitted_all)
+    j.b.push_byte('}')
+    j.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,42 +2161,34 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
-priv struct DiffBudgetState {
-    include_ref_summary: bool,
-    ref_cap: u64,              // 0 = full, 24, 8
-    diff_summary_tier: u8,     // 0=non-zero, 1=4 key metrics, 2=emergency (null pct + exec/cost), 3=only exec/cost or null pct, 4=omit
-    adv_added_count: u64,
-    adv_resolved_count: u64,
-    shape_count: u64,
-    reg_count: u64,
-    nd_count: u64,
-    include_plan_nodes: bool,
-    truncated: bool,
-    render_cap: u64,
+priv struct NdSortEntry {
+    prio: u8,
+    mag: f64,
+    idx: u64,
 }
 
-priv fn write_metric_delta_budget(mut j: Jb, name: str, d: pgclot_core.model.MetricDelta) {
+priv fn write_metric_delta_budget(mut j: Jb, mut first: bool, k_lit: str, d: pgclot_core.model.MetricDelta) {
     // Omit-empty exception #3: all 4 fields always preserved (incl. a:0, delta_pct:null).
-    j.key(name)
-    j.begin_obj()
-    j.key_lit("a")
-    push_json_f64_compact(mut j.b, d.a, 2u8)
-    j.key_lit("b")
-    push_json_f64_compact(mut j.b, d.b, 2u8)
-    j.key_lit("delta")
-    push_json_f64_compact(mut j.b, d.delta, 2u8)
-    j.key_lit("delta_pct")
+    j.comma_if(mut first)
+    j.b.push_str(k_lit)
+    j.b.push_str("{\"a\":")
+    j.push_f64_compact(d.a, 2u8)
+    j.b.push_str(",\"b\":")
+    j.push_f64_compact(d.b, 2u8)
+    j.b.push_str(",\"delta\":")
+    j.push_f64_compact(d.delta, 2u8)
+    j.b.push_str(",\"delta_pct\":")
     match d.delta_pct {
         .Some(p) => {
             if std.f64.is_finite(p) {
-                push_json_f64_compact(mut j.b, p, 2u8)
+                j.push_f64_compact(p, 2u8)
             } else {
                 j.b.push_str("null")
             }
         },
         .None => j.b.push_str("null"),
     }
-    j.end_obj()
+    j.b.push_byte('}')
 }
 
 priv fn node_cost_delta(diff: pgclot_core.model.DiffResult, d: pgclot_core.model.NodeDiff) -> f64 {
@@ -1425,22 +2210,20 @@ priv fn node_cost_delta(diff: pgclot_core.model.DiffResult, d: pgclot_core.model
 }
 
 priv fn write_node_diff_compact(mut j: Jb, diff: pgclot_core.model.DiffResult, d: pgclot_core.model.NodeDiff) {
-    j.begin_obj()
-    j.f_str("match_kind", d.match_kind.as_str())
+    push_match_kind_open(mut j, d.match_kind)
     // Omit-empty exception #2: node_a_id / node_b_id == Some(0) preserved.
-    j.f_opt_u32_keep_zero("node_a_id", d.node_a_id)
-    j.f_opt_u32_keep_zero("node_b_id", d.node_b_id)
-    j.f_opt_str_nz("label_a", d.label_a)
-    j.f_opt_str_nz("label_b", d.label_b)
+    j.p_opt_u32_keep_zero(",\"node_a_id\":", d.node_a_id)
+    j.p_opt_u32_keep_zero(",\"node_b_id\":", d.node_b_id)
+    j.p_opt_str_nz(",\"label_a\":", d.label_a)
+    j.p_opt_str_nz(",\"label_b\":", d.label_b)
     if diff.diff_mode == .Analyzed {
-        j.f_f64_nz("delta_exclusive_ms", d.delta_exclusive_ms, 2u8)
-        j.f_i64_nz("delta_exclusive_buffers", d.delta_exclusive_buffers)
-        j.f_i64_nz("delta_temp_written", d.delta_temp_written)
+        j.p_f64_nz(",\"delta_exclusive_ms\":", d.delta_exclusive_ms, 2u8)
+        j.p_i64_nz(",\"delta_exclusive_buffers\":", d.delta_exclusive_buffers)
+        j.p_i64_nz(",\"delta_temp_written\":", d.delta_temp_written)
     } else {
-        j.f_f64_nz("delta_total_cost", node_cost_delta(diff, d), 2u8)
+        j.p_f64_nz(",\"delta_total_cost\":", node_cost_delta(diff, d), 2u8)
     }
-    j.f_str("status", d.status.as_str())
-    j.end_obj()
+    push_status_close(mut j, d.status)
 }
 
 priv fn nd_priority(d: pgclot_core.model.NodeDiff) -> u8 {
@@ -1453,37 +2236,100 @@ priv fn nd_priority(d: pgclot_core.model.NodeDiff) -> u8 {
     }
 }
 
-priv fn sorted_nd_indices(diff: pgclot_core.model.DiffResult) -> Vec<u64> {
-    let ids: Vec<u64> = []
-    for i in 0..diff.node_diffs.len() {
-        ids.push(i)
+@inline
+priv fn nd_entry_better(a: NdSortEntry, b: NdSortEntry) -> bool {
+    if a.prio != b.prio {
+        a.prio < b.prio
+    } else if a.mag != b.mag {
+        a.mag > b.mag
+    } else {
+        a.idx < b.idx
     }
+}
+
+priv fn nd_heap_sift_down(mut h: Vec<NdSortEntry>, start: u64) {
+    let n = h.len()
+    let i = start
+    while true {
+        let l = i * 2u64 + 1u64
+        if l >= n {
+            break
+        }
+        let r = l + 1u64
+        let worst = if r < n && nd_entry_better(h[l], h[r]) { r } else { l }
+        if nd_entry_better(h[i], h[worst]) {
+            let tmp = h[i]
+            h[i] = h[worst]
+            h[worst] = tmp
+            i = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sorted_nd_indices_top_k(diff: pgclot_core.model.DiffResult, max_k: u64) -> Vec<u64> {
+    let n = diff.node_diffs.len()
     let analyzed = diff.diff_mode == .Analyzed
-    ids.sort_by { a, b =>
-        let da = diff.node_diffs[a]
-        let db = diff.node_diffs[b]
-        let pa = nd_priority(da)
-        let pb = nd_priority(db)
-        if pa < pb {
+    if max_k == 0u64 || n == 0u64 {
+        let empty: Vec<u64> = []
+        return empty
+    }
+    let entries: Vec<NdSortEntry> = if max_k * 4u64 < n {
+        let h: Vec<NdSortEntry> = std.Vec.with_capacity(max_k)
+        for i in 0..max_k {
+            let d = diff.node_diffs[i]
+            let v = if analyzed { d.delta_exclusive_ms } else { node_cost_delta(diff, d) }
+            let mag = if v < 0.0 { -v } else { v }
+            h.push(NdSortEntry { prio: nd_priority(d), mag, idx: i })
+        }
+        let p = max_k / 2u64
+        while p > 0u64 {
+            p -= 1u64
+            nd_heap_sift_down(mut h, p)
+        }
+        for i in max_k..n {
+            let d = diff.node_diffs[i]
+            let v = if analyzed { d.delta_exclusive_ms } else { node_cost_delta(diff, d) }
+            let mag = if v < 0.0 { -v } else { v }
+            let cand = NdSortEntry { prio: nd_priority(d), mag, idx: i }
+            if nd_entry_better(cand, h[0u64]) {
+                h[0u64] = cand
+                nd_heap_sift_down(mut h, 0u64)
+            }
+        }
+        h
+    } else {
+        let all: Vec<NdSortEntry> = std.Vec.with_capacity(n)
+        for i in 0..n {
+            let d = diff.node_diffs[i]
+            let v = if analyzed { d.delta_exclusive_ms } else { node_cost_delta(diff, d) }
+            let mag = if v < 0.0 { -v } else { v }
+            all.push(NdSortEntry { prio: nd_priority(d), mag, idx: i })
+        }
+        all
+    }
+    entries.sort_by { a, b =>
+        if a.prio < b.prio {
             .Less
-        } else if pa > pb {
+        } else if a.prio > b.prio {
             .Greater
         } else {
-            let va = if analyzed { da.delta_exclusive_ms } else { node_cost_delta(diff, da) }
-            let vb = if analyzed { db.delta_exclusive_ms } else { node_cost_delta(diff, db) }
-            let ma = if va < 0.0 { -va } else { va }
-            let mb = if vb < 0.0 { -vb } else { vb }
-            let o = cmp_f64_desc(ma, mb)
+            let o = cmp_f64_desc(a.mag, b.mag)
             if o != .Equal {
                 o
-            } else if a < b {
+            } else if a.idx < b.idx {
                 .Less
-            } else if a > b {
+            } else if a.idx > b.idx {
                 .Greater
             } else {
                 .Equal
             }
         }
+    }
+    let ids: Vec<u64> = std.Vec.with_capacity(entries.len())
+    for e in entries {
+        ids.push(e.idx)
     }
     ids
 }
@@ -1497,51 +2343,55 @@ priv fn write_diff_summary_budget(
     diff: pgclot_core.model.DiffResult,
     tier: u8,
 ) {
+    if tier >= 4u8 {
+        return
+    }
     let ds = diff.diff_summary
-    let sj = Jb.new()
-    sj.begin_obj()
+    let save = j.b.len()
+    j.b.push_str(",\"diff_summary\":{")
+    let first = true
     if tier == 0u8 {
         if metric_nonzero(ds.execution_ms) {
-            write_metric_delta_budget(mut sj, "execution_ms", ds.execution_ms)
+            write_metric_delta_budget(mut j, mut first, "\"execution_ms\":", ds.execution_ms)
         }
         if metric_nonzero(ds.planning_ms) {
-            write_metric_delta_budget(mut sj, "planning_ms", ds.planning_ms)
+            write_metric_delta_budget(mut j, mut first, "\"planning_ms\":", ds.planning_ms)
         }
         if metric_nonzero(ds.total_buffers) {
-            write_metric_delta_budget(mut sj, "total_buffers", ds.total_buffers)
+            write_metric_delta_budget(mut j, mut first, "\"total_buffers\":", ds.total_buffers)
         }
         if metric_nonzero(ds.shared_read_blocks) {
-            write_metric_delta_budget(mut sj, "shared_read_blocks", ds.shared_read_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"shared_read_blocks\":", ds.shared_read_blocks)
         }
         if metric_nonzero(ds.temp_written_blocks) {
-            write_metric_delta_budget(mut sj, "temp_written_blocks", ds.temp_written_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"temp_written_blocks\":", ds.temp_written_blocks)
         }
         if metric_nonzero(ds.local_blocks) {
-            write_metric_delta_budget(mut sj, "local_blocks", ds.local_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"local_blocks\":", ds.local_blocks)
         }
         if metric_nonzero(ds.root_rows_actual) {
-            write_metric_delta_budget(mut sj, "root_rows_actual", ds.root_rows_actual)
+            write_metric_delta_budget(mut j, mut first, "\"root_rows_actual\":", ds.root_rows_actual)
         }
         if metric_nonzero(ds.root_total_cost) {
-            write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+            write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
         }
     } else if tier == 1u8 {
         if diff.diff_mode == .Analyzed {
             if metric_nonzero(ds.execution_ms) {
-                write_metric_delta_budget(mut sj, "execution_ms", ds.execution_ms)
+                write_metric_delta_budget(mut j, mut first, "\"execution_ms\":", ds.execution_ms)
             }
             if metric_nonzero(ds.total_buffers) {
-                write_metric_delta_budget(mut sj, "total_buffers", ds.total_buffers)
+                write_metric_delta_budget(mut j, mut first, "\"total_buffers\":", ds.total_buffers)
             }
             if metric_nonzero(ds.temp_written_blocks) {
-                write_metric_delta_budget(mut sj, "temp_written_blocks", ds.temp_written_blocks)
+                write_metric_delta_budget(mut j, mut first, "\"temp_written_blocks\":", ds.temp_written_blocks)
             }
             if metric_nonzero(ds.root_total_cost) {
-                write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+                write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
             }
         } else {
             if metric_nonzero(ds.root_total_cost) {
-                write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+                write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
             }
         }
     } else if tier == 2u8 {
@@ -1550,209 +2400,272 @@ priv fn write_diff_summary_budget(
         let emitted_exec = false
         let emitted_cost = false
         if diff.diff_mode == .Analyzed && metric_nonzero(ds.execution_ms) {
-            write_metric_delta_budget(mut sj, "execution_ms", ds.execution_ms)
+            write_metric_delta_budget(mut j, mut first, "\"execution_ms\":", ds.execution_ms)
             emitted_exec = true
         } else if metric_nonzero(ds.root_total_cost) {
-            write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+            write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
             emitted_cost = true
         }
         if !emitted_exec && ds.execution_ms.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "execution_ms", ds.execution_ms)
+            write_metric_delta_budget(mut j, mut first, "\"execution_ms\":", ds.execution_ms)
         }
         if ds.temp_written_blocks.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "temp_written_blocks", ds.temp_written_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"temp_written_blocks\":", ds.temp_written_blocks)
         }
         if ds.total_buffers.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "total_buffers", ds.total_buffers)
+            write_metric_delta_budget(mut j, mut first, "\"total_buffers\":", ds.total_buffers)
         }
         if ds.shared_read_blocks.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "shared_read_blocks", ds.shared_read_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"shared_read_blocks\":", ds.shared_read_blocks)
         }
         if ds.local_blocks.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "local_blocks", ds.local_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"local_blocks\":", ds.local_blocks)
         }
         if ds.planning_ms.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "planning_ms", ds.planning_ms)
+            write_metric_delta_budget(mut j, mut first, "\"planning_ms\":", ds.planning_ms)
         }
         if ds.root_rows_actual.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "root_rows_actual", ds.root_rows_actual)
+            write_metric_delta_budget(mut j, mut first, "\"root_rows_actual\":", ds.root_rows_actual)
         }
         if !emitted_cost && ds.root_total_cost.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+            write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
         }
     } else if tier == 3u8 {
         // Ultra-emergency: single metric (prefer delta_pct == None).
         let wrote = false
         if ds.execution_ms.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "execution_ms", ds.execution_ms)
+            write_metric_delta_budget(mut j, mut first, "\"execution_ms\":", ds.execution_ms)
             wrote = true
         } else if ds.temp_written_blocks.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "temp_written_blocks", ds.temp_written_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"temp_written_blocks\":", ds.temp_written_blocks)
             wrote = true
         } else if ds.total_buffers.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "total_buffers", ds.total_buffers)
+            write_metric_delta_budget(mut j, mut first, "\"total_buffers\":", ds.total_buffers)
             wrote = true
         } else if ds.shared_read_blocks.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "shared_read_blocks", ds.shared_read_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"shared_read_blocks\":", ds.shared_read_blocks)
             wrote = true
         } else if ds.local_blocks.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "local_blocks", ds.local_blocks)
+            write_metric_delta_budget(mut j, mut first, "\"local_blocks\":", ds.local_blocks)
             wrote = true
         } else if ds.planning_ms.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "planning_ms", ds.planning_ms)
+            write_metric_delta_budget(mut j, mut first, "\"planning_ms\":", ds.planning_ms)
             wrote = true
         } else if ds.root_rows_actual.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "root_rows_actual", ds.root_rows_actual)
+            write_metric_delta_budget(mut j, mut first, "\"root_rows_actual\":", ds.root_rows_actual)
             wrote = true
         } else if ds.root_total_cost.delta_pct is .None {
-            write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+            write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
             wrote = true
         }
         if !wrote {
             if diff.diff_mode == .Analyzed && metric_nonzero(ds.execution_ms) {
-                write_metric_delta_budget(mut sj, "execution_ms", ds.execution_ms)
+                write_metric_delta_budget(mut j, mut first, "\"execution_ms\":", ds.execution_ms)
             } else if metric_nonzero(ds.root_total_cost) {
-                write_metric_delta_budget(mut sj, "root_total_cost", ds.root_total_cost)
+                write_metric_delta_budget(mut j, mut first, "\"root_total_cost\":", ds.root_total_cost)
             }
         }
     }
-    sj.end_obj()
-    let s = sj.finish()
-    if s != "{}" {
-        j.key_lit("diff_summary")
-        j.b.push_str(s)
+    if first {
+        j.b.truncate(save)
+    } else {
+        j.b.push_byte('}')
     }
 }
 
 priv fn write_compact_summary_obj(mut j: Jb, s: pgclot_core.model.PlanSummary) {
-    j.begin_obj()
-    j.f_f64_nz("execution_ms", s.execution_ms, 2u8)
-    j.f_f64_nz("planning_ms", s.planning_ms, 2u8)
-    j.f_u32_nz("node_count", s.node_count)
-    j.f_f64_nz("root_total_cost", s.root_total_cost, 2u8)
-    j.end_obj()
+    j.b.push_byte('{')
+    let first = true
+    j.of_f64_nz(mut first, "\"execution_ms\":", s.execution_ms, 2u8)
+    j.of_f64_nz(mut first, "\"planning_ms\":", s.planning_ms, 2u8)
+    j.of_u32_nz(mut first, "\"node_count\":", s.node_count)
+    j.of_f64_nz(mut first, "\"root_total_cost\":", s.root_total_cost, 2u8)
+    j.b.push_byte('}')
 }
 
-priv fn render_diff_budget_state(
+priv fn write_diff_budget_core(
+    mut j: Jb,
     diff: pgclot_core.model.DiffResult,
-    nd_ids: Vec<u64>,
-    st: DiffBudgetState,
-) -> str {
-    let j = Jb.with_capacity(st.render_cap)
-    j.begin_obj()
-    j.f_str("schema_version", pgclot_core.model.SCHEMA_VERSION)
-    j.f_str("kind", "diff")
-    j.f_str("diff_mode", diff.diff_mode.as_str())
-    j.f_str("verdict", diff.verdict.as_str())
-    j.f_bool_nz("redacted", diff.redacted)
-    j.f_bool("truncated", st.truncated)
-    let omitted = if st.include_plan_nodes {
-        0u32
-    } else {
-        (diff.plan_a_nodes.len() + diff.plan_b_nodes.len()).to_u32()
+    truncated: bool,
+    omitted_nodes: u32,
+    include_ref_summary: bool,
+    ref_cap: u64,
+    diff_summary_tier: u8,
+) {
+    push_diff_header_common(mut j, diff.diff_mode, diff.verdict)
+    if diff.redacted {
+        j.b.push_str(",\"redacted\":true")
     }
-    j.f_u32_nz("omitted_nodes", omitted)
+    j.p_bool(",\"truncated\":", truncated)
+    j.p_u32_nz(",\"omitted_nodes\":", omitted_nodes)
 
-    let ref_a = if st.ref_cap > 0u64 {
-        truncate_json_utf8(diff.a.ref_name, st.ref_cap)
+    j.b.push_str(",\"a\":{\"ref\":")
+    if ref_cap > 0u64 {
+        j.push_json_str(truncate_json_utf8(diff.a.ref_name, ref_cap))
     } else {
-        diff.a.ref_name.clone()
+        j.push_json_str(diff.a.ref_name)
     }
-    let ref_b = if st.ref_cap > 0u64 {
-        truncate_json_utf8(diff.b.ref_name, st.ref_cap)
-    } else {
-        diff.b.ref_name.clone()
-    }
-    j.key_lit("a")
-    j.begin_obj()
-    j.f_str("ref", ref_a)
-    if st.include_ref_summary {
-        j.key_lit("summary")
+    if include_ref_summary {
+        j.b.push_str(",\"summary\":")
         write_compact_summary_obj(mut j, diff.a.summary)
     }
-    j.end_obj()
-    j.key_lit("b")
-    j.begin_obj()
-    j.f_str("ref", ref_b)
-    if st.include_ref_summary {
-        j.key_lit("summary")
+    j.b.push_str("},\"b\":{\"ref\":")
+    if ref_cap > 0u64 {
+        j.push_json_str(truncate_json_utf8(diff.b.ref_name, ref_cap))
+    } else {
+        j.push_json_str(diff.b.ref_name)
+    }
+    if include_ref_summary {
+        j.b.push_str(",\"summary\":")
         write_compact_summary_obj(mut j, diff.b.summary)
     }
-    j.end_obj()
-
-    if st.diff_summary_tier < 4u8 {
-        write_diff_summary_budget(mut j, diff, st.diff_summary_tier)
-    }
-
-    if st.shape_count > 0u64 {
-        j.key_lit("shape_changes")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.shape_count && i < diff.shape_changes.len() {
-            j.comma()
-            std.json.push_str(mut j.b, diff.shape_changes[i])
-            i += 1u64
-        }
-        j.end_arr()
-    }
-    if st.adv_added_count > 0u64 {
-        j.key_lit("advice_added")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.adv_added_count && i < diff.advice_added.len() {
-            j.comma()
-            write_advice_ref(mut j, diff.advice_added[i], true)
-            i += 1u64
-        }
-        j.end_arr()
-    }
-    if st.adv_resolved_count > 0u64 {
-        j.key_lit("advice_resolved")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.adv_resolved_count && i < diff.advice_resolved.len() {
-            j.comma()
-            write_advice_ref(mut j, diff.advice_resolved[i], true)
-            i += 1u64
-        }
-        j.end_arr()
-    }
-    if st.reg_count > 0u64 {
-        j.key_lit("regressions")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.reg_count && i < diff.regressions.len() {
-            j.comma()
-            write_node_diff_compact(mut j, diff, diff.regressions[i])
-            i += 1u64
-        }
-        j.end_arr()
-    }
-    if st.nd_count > 0u64 {
-        j.key_lit("node_diffs")
-        j.begin_arr()
-        let i = 0u64
-        while i < st.nd_count && i < nd_ids.len() {
-            j.comma()
-            write_node_diff_compact(mut j, diff, diff.node_diffs[nd_ids[i]])
-            i += 1u64
-        }
-        j.end_arr()
-    }
-    if st.include_plan_nodes {
-        let is_ana = diff.diff_mode == .Analyzed
-        j.key_lit("plan_a_nodes")
-        write_compact_nodes_all(mut j, diff.plan_a_nodes, is_ana)
-        j.key_lit("plan_b_nodes")
-        write_compact_nodes_all(mut j, diff.plan_b_nodes, is_ana)
-    }
-    j.end_obj()
-    j.finish()
+    j.b.push_byte('}')
+    write_diff_summary_budget(mut j, diff, diff_summary_tier)
 }
 
-priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64) -> str {
+priv fn write_compact_nodes_within(
+    mut j: Jb,
+    pfx: str,
+    nodes: Vec<pgclot_core.model.PlanNode>,
+    is_analyzed: bool,
+    limit: u64,
+    tail_reserve: u64,
+) -> bool {
+    j.b.push_str(pfx)
+    let first = true
+    for n in nodes {
+        if first {
+            first = false
+        } else {
+            j.b.push_byte(',')
+        }
+        write_compact_node(mut j, n, is_analyzed, 0u32)
+        if j.b.len() + tail_reserve > limit {
+            return false
+        }
+    }
+    j.b.push_byte(']')
+    j.b.len() + tail_reserve - 1u64 <= limit
+}
+
+// Streams up to `max_count` items into `sec`, returning true iff ALL `max_count` fit
+// within `max_sec_bytes`. If 0 items fit, `sec.b` is left empty.
+priv fn stream_advice_refs_into(
+    mut sec: Jb,
+    pfx: str,
+    items: Vec<pgclot_core.model.AdviceRef>,
+    max_count: u64,
+    max_sec_bytes: u64,
+) -> bool {
+    let lim = min_u64(max_count, items.len())
+    if lim == 0u64 {
+        return true
+    }
+    if pfx.len() + 1u64 > max_sec_bytes {
+        return false
+    }
+    sec.b.push_str(pfx)
+    let kept = 0u64
+    let i = 0u64
+    while i < lim {
+        let prev = sec.b.len()
+        if i > 0u64 {
+            sec.b.push_byte(',')
+        }
+        write_advice_ref(mut sec, items[i], true)
+        if sec.b.len() + 1u64 > max_sec_bytes {
+            sec.b.truncate(prev)
+            break
+        }
+        kept += 1u64
+        i += 1u64
+    }
+    if kept == 0u64 {
+        sec.b.clear()
+        return false
+    }
+    sec.b.push_byte(']')
+    kept == lim
+}
+
+priv fn stream_shapes_into(
+    mut sec: Jb,
+    items: Vec<str>,
+    max_count: u64,
+    max_sec_bytes: u64,
+) -> bool {
+    let lim = min_u64(max_count, items.len())
+    if lim == 0u64 {
+        return true
+    }
+    let pfx = ",\"shape_changes\":["
+    if pfx.len() + 1u64 > max_sec_bytes {
+        return false
+    }
+    sec.b.push_str(pfx)
+    let kept = 0u64
+    let i = 0u64
+    while i < lim {
+        let prev = sec.b.len()
+        if i > 0u64 {
+            sec.b.push_byte(',')
+        }
+        sec.push_json_str(items[i])
+        if sec.b.len() + 1u64 > max_sec_bytes {
+            sec.b.truncate(prev)
+            break
+        }
+        kept += 1u64
+        i += 1u64
+    }
+    if kept == 0u64 {
+        sec.b.clear()
+        return false
+    }
+    sec.b.push_byte(']')
+    kept == lim
+}
+
+priv fn stream_regressions_into(
+    mut sec: Jb,
+    diff: pgclot_core.model.DiffResult,
+    max_count: u64,
+    max_sec_bytes: u64,
+) -> bool {
+    let lim = min_u64(max_count, diff.regressions.len())
+    if lim == 0u64 {
+        return true
+    }
+    let pfx = ",\"regressions\":["
+    if pfx.len() + 1u64 > max_sec_bytes {
+        return false
+    }
+    sec.b.push_str(pfx)
+    let kept = 0u64
+    let i = 0u64
+    while i < lim {
+        let prev = sec.b.len()
+        if i > 0u64 {
+            sec.b.push_byte(',')
+        }
+        write_node_diff_compact(mut sec, diff, diff.regressions[i])
+        if sec.b.len() + 1u64 > max_sec_bytes {
+            sec.b.truncate(prev)
+            break
+        }
+        kept += 1u64
+        i += 1u64
+    }
+    if kept == 0u64 {
+        sec.b.clear()
+        return false
+    }
+    sec.b.push_byte(']')
+    kept == lim
+}
+
+priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, script_safe: bool) -> std.bytes.Bytes {
     let limit = budget_byte_limit(budget)
-    let nd_ids = sorted_nd_indices(diff)
 
     let adv_cap = if budget <= 400u64 { 2u64 } else if budget <= 700u64 { 4u64 } else { 1000000u64 }
     let shape_cap = if budget <= 400u64 { 2u64 } else if budget <= 700u64 { 6u64 } else { diff.shape_changes.len() }
@@ -1770,304 +2683,212 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64) -> s
         || reg_count < diff.regressions.len()
         || !include_ref_summary
 
-    let node_est = std.u64.saturating_mul(
-        std.u64.saturating_add(
-            std.u64.saturating_add(diff.plan_a_nodes.len(), diff.plan_b_nodes.len()),
-            diff.node_diffs.len(),
-        ),
-        1536u64,
-    )
+    let total_plan_nodes = diff.plan_a_nodes.len() + diff.plan_b_nodes.len()
+    let has_nodes = total_plan_nodes > 0u64
+    let omitted_all = total_plan_nodes.to_u32()
+
     let render_cap = min_u64(
         std.u64.saturating_add(limit, 256u64),
-        std.u64.saturating_add(node_est, 1024u64),
+        std.u64.saturating_add(
+            std.u64.saturating_mul(total_plan_nodes + diff.node_diffs.len(), 256u64),
+            1024u64,
+        ),
     )
-    let st = DiffBudgetState {
-        include_ref_summary,
-        ref_cap: 0u64,
-        diff_summary_tier: 0u8,
-        adv_added_count,
-        adv_resolved_count,
-        shape_count,
-        reg_count,
-        nd_count: 0u64,
-        include_plan_nodes: false,
-        truncated: base_loss || diff.node_diffs.len() > 0u64
-            || diff.plan_a_nodes.len() > 0u64 || diff.plan_b_nodes.len() > 0u64,
-        render_cap,
+
+    // Render core (header + a + b + diff_summary) for the normal truncated=true, plan_nodes omitted layout.
+    let j = Jb.with_capacity(render_cap, script_safe)
+    write_diff_budget_core(mut j, diff, true, omitted_all, include_ref_summary, 0u64, 0u8)
+
+    if j.b.len() + 1u64 <= limit {
+        // Stream the 4 mid sections in keep-priority order (advice_added -> advice_resolved -> shape_changes -> regressions).
+        let rem = limit - j.b.len() - 1u64
+
+        let buf_adv_add = Jb.with_capacity(min_u64(rem, 512u64), script_safe)
+        let all_adv_add = stream_advice_refs_into(
+            mut buf_adv_add,
+            ",\"advice_added\":[",
+            diff.advice_added,
+            adv_added_count,
+            rem,
+        )
+        if !all_adv_add {
+            j.b.push_bytes(buf_adv_add.b.view_of())
+            j.b.push_byte('}')
+            return j.finish()
+        }
+
+        let rem2 = rem - buf_adv_add.b.len()
+        let buf_adv_res = Jb.with_capacity(min_u64(rem2, 512u64), script_safe)
+        let all_adv_res = stream_advice_refs_into(
+            mut buf_adv_res,
+            ",\"advice_resolved\":[",
+            diff.advice_resolved,
+            adv_resolved_count,
+            rem2,
+        )
+        if !all_adv_res {
+            j.b.push_bytes(buf_adv_add.b.view_of())
+            j.b.push_bytes(buf_adv_res.b.view_of())
+            j.b.push_byte('}')
+            return j.finish()
+        }
+
+        let rem3 = rem2 - buf_adv_res.b.len()
+        let buf_shape = Jb.with_capacity(min_u64(rem3, 512u64), script_safe)
+        let all_shape = stream_shapes_into(mut buf_shape, diff.shape_changes, shape_count, rem3)
+        if !all_shape {
+            j.b.push_bytes(buf_shape.b.view_of())
+            j.b.push_bytes(buf_adv_add.b.view_of())
+            j.b.push_bytes(buf_adv_res.b.view_of())
+            j.b.push_byte('}')
+            return j.finish()
+        }
+
+        let rem4 = rem3 - buf_shape.b.len()
+        let buf_reg = Jb.with_capacity(min_u64(rem4, 1024u64), script_safe)
+        let all_reg = stream_regressions_into(mut buf_reg, diff, reg_count, rem4)
+        // Emit the 4 sections in canonical JSON field order: shape, advice_added, advice_resolved, regressions.
+        let mid_start = j.b.len()
+        j.b.push_bytes(buf_shape.b.view_of())
+        j.b.push_bytes(buf_adv_add.b.view_of())
+        j.b.push_bytes(buf_adv_res.b.view_of())
+        j.b.push_bytes(buf_reg.b.view_of())
+        if !all_reg {
+            j.b.push_byte('}')
+            return j.finish()
+        }
+
+        // All 4 base sections fit! Stream node_diffs in a single O(K) pass.
+        let total_nd = diff.node_diffs.len()
+        let nd_start = j.b.len()
+        let best_nd = 0u64
+        let prev_before_last = nd_start
+        if total_nd > 0u64 && j.b.len() + 17u64 <= limit {
+            let rem_nd = limit - j.b.len() - 16u64
+            // Each compact NodeDiff is >= 39 bytes (`{"match_kind":"exact","status":"added"}`).
+            let max_nd_k = min_u64(total_nd, rem_nd / 36u64 + 2u64)
+            let nd_ids = sorted_nd_indices_top_k(diff, max_nd_k)
+            j.b.push_str(",\"node_diffs\":[")
+            let i = 0u64
+            while i < nd_ids.len() {
+                let prev = j.b.len()
+                if i > 0u64 {
+                    j.b.push_byte(',')
+                }
+                write_node_diff_compact(mut j, diff, diff.node_diffs[nd_ids[i]])
+                if j.b.len() + 2u64 > limit {
+                    j.b.truncate(prev)
+                    break
+                }
+                prev_before_last = prev
+                best_nd += 1u64
+                i += 1u64
+            }
+            if best_nd > 0u64 {
+                j.b.push_byte(']')
+            } else {
+                j.b.truncate(nd_start)
+            }
+        }
+
+        // Priority 4: plan_a_nodes + plan_b_nodes if all node_diffs fit and budget > 700.
+        if budget > 700u64 && best_nd == total_nd {
+            let full_j = Jb.with_capacity(render_cap, script_safe)
+            write_diff_budget_core(mut full_j, diff, base_loss, 0u32, include_ref_summary, 0u64, 0u8)
+            full_j.b.push_bytes(j.b.view_range(mid_start, j.b.len()))
+            let is_ana = diff.diff_mode == .Analyzed
+            // Reserve space for "]}" + empty ,"plan_b_nodes":[] (19 bytes) during plan_a_nodes.
+            if write_compact_nodes_within(mut full_j, ",\"plan_a_nodes\":[", diff.plan_a_nodes, is_ana, limit, 21u64)
+                && write_compact_nodes_within(mut full_j, ",\"plan_b_nodes\":[", diff.plan_b_nodes, is_ana, limit, 2u64)
+            {
+                full_j.b.push_byte('}')
+                if full_j.b.len() <= limit {
+                    return full_j.finish()
+                }
+            }
+        }
+
+        // Handle exact `truncated: false` case when all node_diffs fit, !base_loss, and !has_nodes.
+        let want_truncated = base_loss || best_nd < total_nd || has_nodes
+        if !want_truncated {
+            // "false" is 1 byte longer than "true".
+            if j.b.len() + 2u64 <= limit {
+                let final_j = Jb.with_capacity(j.b.len() + 2u64, script_safe)
+                write_diff_budget_core(mut final_j, diff, false, 0u32, include_ref_summary, 0u64, 0u8)
+                final_j.b.push_bytes(j.b.view_range(mid_start, j.b.len()))
+                final_j.b.push_byte('}')
+                return final_j.finish()
+            }
+            // Extra 1 byte pushed over limit: drop last node_diff so truncated stays true.
+            if best_nd > 1u64 {
+                j.b.truncate(prev_before_last)
+                j.b.push_str("]}")
+                return j.finish()
+            } else if best_nd == 1u64 {
+                j.b.truncate(nd_start)
+                j.b.push_byte('}')
+                return j.finish()
+            }
+        }
+
+        j.b.push_byte('}')
+        return j.finish()
     }
 
-    // Priority 3: fast-path + binary search for max fitting node_diffs (O(N log N)).
-    let total_nd = nd_ids.len()
-    let best_nd = 0u64
-    let has_nodes = diff.plan_a_nodes.len() > 0u64 || diff.plan_b_nodes.len() > 0u64
-    if total_nd > 0u64 {
-        let fits_all = false
-        if std.u64.saturating_mul(total_nd, 23u64) <= limit {
-            let trial_all = st
-            trial_all.nd_count = total_nd
-            trial_all.truncated = base_loss || has_nodes
-            if render_diff_budget_state(diff, nd_ids, trial_all).len() <= limit {
-                fits_all = true
-            }
-        }
-        if fits_all {
-            best_nd = total_nd
-        } else {
-            let trial_zero = st
-            trial_zero.nd_count = 0u64
-            trial_zero.truncated = true
-            if render_diff_budget_state(diff, nd_ids, trial_zero).len() <= limit {
-                let lo = 0u64
-                let hi = total_nd
-                while lo + 1u64 < hi {
-                    let mid = lo + (hi - lo) / 2u64
-                    let trial = st
-                    trial.nd_count = mid
-                    trial.truncated = true
-                    if render_diff_budget_state(diff, nd_ids, trial).len() <= limit {
-                        lo = mid
-                    } else {
-                        hi = mid
-                    }
-                }
-                best_nd = lo
-            }
+    // Core alone exceeded limit -> all variable arrays are 0; walk Steps 8-10 emergency tiers.
+    let inc_ref = include_ref_summary
+    let ref_cap = 0u64
+    let ds_tier = 0u8
+
+    // 8. Drop a.summary/b.summary, then truncate a.ref/b.ref <= 24 then <= 8 JSON bytes.
+    if inc_ref {
+        inc_ref = false
+        j.b.clear()
+        write_diff_budget_core(mut j, diff, true, omitted_all, false, 0u64, 0u8)
+        j.b.push_byte('}')
+        if j.b.len() <= limit {
+            return j.finish()
         }
     }
-    st.nd_count = best_nd
-
-    // Priority 4: plan_a_nodes + plan_b_nodes if all node_diffs fit and budget > 700.
-    if budget > 700u64 && best_nd == nd_ids.len() {
-        let trial = st
-        trial.include_plan_nodes = true
-        trial.truncated = base_loss
-        let s = render_diff_budget_state(diff, nd_ids, trial)
-        if s.len() <= limit {
-            return s
-        }
+    ref_cap = 24u64
+    j.b.clear()
+    write_diff_budget_core(mut j, diff, true, omitted_all, false, ref_cap, 0u8)
+    j.b.push_byte('}')
+    if j.b.len() <= limit {
+        return j.finish()
+    }
+    ref_cap = 8u64
+    j.b.clear()
+    write_diff_budget_core(mut j, diff, true, omitted_all, false, ref_cap, 0u8)
+    j.b.push_byte('}')
+    if j.b.len() <= limit {
+        return j.finish()
     }
 
-    st.truncated = base_loss || best_nd < nd_ids.len()
-        || diff.plan_a_nodes.len() > 0u64 || diff.plan_b_nodes.len() > 0u64
-    let out = render_diff_budget_state(diff, nd_ids, st)
-    if out.len() <= limit {
-        return out
-    }
-
-    // Step 4 fallback chain (§C.6)
-    st.truncated = true
-    // 1. plan_a_nodes & plan_b_nodes -> 0
-    if st.include_plan_nodes {
-        st.include_plan_nodes = false
-        out = render_diff_budget_state(diff, nd_ids, st)
-        if out.len() <= limit {
-            return out
+    // 9-10. Shrink diff_summary tiers 1..4.
+    while ds_tier < 4u8 {
+        ds_tier += 1u8
+        j.b.clear()
+        write_diff_budget_core(mut j, diff, true, omitted_all, false, ref_cap, ds_tier)
+        j.b.push_byte('}')
+        if j.b.len() <= limit || ds_tier == 4u8 {
+            return j.finish()
         }
     }
-    // 2. node_diffs -> 0 (binary search)
-    if st.nd_count > 0u64 && out.len() > limit {
-        let tz = st
-        tz.nd_count = 0u64
-        let oz = render_diff_budget_state(diff, nd_ids, tz)
-        if oz.len() > limit {
-            st.nd_count = 0u64
-            out = oz
-        } else {
-            let lo = 0u64
-            let hi = st.nd_count
-            let best_out = oz
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let tr = st
-                tr.nd_count = mid
-                let s = render_diff_budget_state(diff, nd_ids, tr)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
-                }
-            }
-            st.nd_count = lo
-            out = best_out
-        }
-    }
-    if out.len() <= limit {
-        return out
-    }
-    // 3. regressions -> 0 (binary search)
-    if st.reg_count > 0u64 && out.len() > limit {
-        let tz = st
-        tz.reg_count = 0u64
-        let oz = render_diff_budget_state(diff, nd_ids, tz)
-        if oz.len() > limit {
-            st.reg_count = 0u64
-            out = oz
-        } else {
-            let lo = 0u64
-            let hi = st.reg_count
-            let best_out = oz
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let tr = st
-                tr.reg_count = mid
-                let s = render_diff_budget_state(diff, nd_ids, tr)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
-                }
-            }
-            st.reg_count = lo
-            out = best_out
-        }
-    }
-    if out.len() <= limit {
-        return out
-    }
-    // 4. shape_changes -> 0 (binary search)
-    if st.shape_count > 0u64 && out.len() > limit {
-        let tz = st
-        tz.shape_count = 0u64
-        let oz = render_diff_budget_state(diff, nd_ids, tz)
-        if oz.len() > limit {
-            st.shape_count = 0u64
-            out = oz
-        } else {
-            let lo = 0u64
-            let hi = st.shape_count
-            let best_out = oz
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let tr = st
-                tr.shape_count = mid
-                let s = render_diff_budget_state(diff, nd_ids, tr)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
-                }
-            }
-            st.shape_count = lo
-            out = best_out
-        }
-    }
-    if out.len() <= limit {
-        return out
-    }
-    // 5. advice_resolved -> 0 (binary search)
-    if st.adv_resolved_count > 0u64 && out.len() > limit {
-        let tz = st
-        tz.adv_resolved_count = 0u64
-        let oz = render_diff_budget_state(diff, nd_ids, tz)
-        if oz.len() > limit {
-            st.adv_resolved_count = 0u64
-            out = oz
-        } else {
-            let lo = 0u64
-            let hi = st.adv_resolved_count
-            let best_out = oz
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let tr = st
-                tr.adv_resolved_count = mid
-                let s = render_diff_budget_state(diff, nd_ids, tr)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
-                }
-            }
-            st.adv_resolved_count = lo
-            out = best_out
-        }
-    }
-    if out.len() <= limit {
-        return out
-    }
-    // 6. advice_added -> 0 (binary search; critical kept longest because array is sorted critical -> warn -> info)
-    if st.adv_added_count > 0u64 && out.len() > limit {
-        let tz = st
-        tz.adv_added_count = 0u64
-        let oz = render_diff_budget_state(diff, nd_ids, tz)
-        if oz.len() > limit {
-            st.adv_added_count = 0u64
-            out = oz
-        } else {
-            let lo = 0u64
-            let hi = st.adv_added_count
-            let best_out = oz
-            while lo + 1u64 < hi {
-                let mid = lo + (hi - lo) / 2u64
-                let tr = st
-                tr.adv_added_count = mid
-                let s = render_diff_budget_state(diff, nd_ids, tr)
-                if s.len() <= limit {
-                    lo = mid
-                    best_out = s
-                } else {
-                    hi = mid
-                }
-            }
-            st.adv_added_count = lo
-            out = best_out
-        }
-    }
-    if out.len() <= limit {
-        return out
-    }
-    // 8. Drop a.summary/b.summary, truncate a.ref/b.ref <= 24 then <= 8 JSON bytes
-    if st.include_ref_summary {
-        st.include_ref_summary = false
-        out = render_diff_budget_state(diff, nd_ids, st)
-        if out.len() <= limit {
-            return out
-        }
-    }
-    st.ref_cap = 24u64
-    out = render_diff_budget_state(diff, nd_ids, st)
-    if out.len() <= limit {
-        return out
-    }
-    st.ref_cap = 8u64
-    out = render_diff_budget_state(diff, nd_ids, st)
-    if out.len() <= limit {
-        return out
-    }
-    // 9. Shrink diff_summary to 4 key metrics (or root_total_cost for Estimate)
-    st.diff_summary_tier = 1u8
-    out = render_diff_budget_state(diff, nd_ids, st)
-    if out.len() <= limit {
-        return out
-    }
-    // 10. Emergency: keep primary metric (exec/cost) AND delta_pct == None metrics
-    st.diff_summary_tier = 2u8
-    out = render_diff_budget_state(diff, nd_ids, st)
-    if out.len() <= limit {
-        return out
-    }
-    st.diff_summary_tier = 3u8
-    out = render_diff_budget_state(diff, nd_ids, st)
-    if out.len() <= limit {
-        return out
-    }
-    st.diff_summary_tier = 4u8
-    render_diff_budget_state(diff, nd_ids, st)
+    j.finish()
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-pub fn serialize_analysis_json(
+pub fn serialize_analysis_json_bytes(
     plan: pgclot_core.model.AnalysisResult,
     budget: Option<u64>,
-) -> str fails { pgclot_core.model.CoreError } {
+    script_safe: bool,
+) -> std.bytes.Bytes fails { pgclot_core.model.CoreError } {
     match budget {
-        .None => render_analysis_full(plan),
+        .None => render_analysis_full(plan, script_safe),
         .Some(b) => {
             if b < pgclot_core.model.MIN_BUDGET_TOKENS {
                 fail pgclot_core.model.CoreError.InvalidBudget {
@@ -2075,25 +2896,40 @@ pub fn serialize_analysis_json(
                     min_budget: pgclot_core.model.MIN_BUDGET_TOKENS,
                 }
             }
-            render_analysis_budget(plan, b)
+            render_analysis_budget(plan, b, script_safe)
         },
     }
+}
+
+pub fn serialize_diff_json_bytes(
+    diff: pgclot_core.model.DiffResult,
+    budget: Option<u64>,
+    script_safe: bool,
+) -> std.bytes.Bytes fails { pgclot_core.model.CoreError } {
+    match budget {
+        .None => render_diff_full(diff, script_safe),
+        .Some(b) => {
+            if b < pgclot_core.model.MIN_BUDGET_TOKENS {
+                fail pgclot_core.model.CoreError.InvalidBudget {
+                    budget: b,
+                    min_budget: pgclot_core.model.MIN_BUDGET_TOKENS,
+                }
+            }
+            render_diff_budget(diff, b, script_safe)
+        },
+    }
+}
+
+pub fn serialize_analysis_json(
+    plan: pgclot_core.model.AnalysisResult,
+    budget: Option<u64>,
+) -> str fails { pgclot_core.model.CoreError } {
+    serialize_analysis_json_bytes(plan, budget, false)?.into_str_lossy()
 }
 
 pub fn serialize_diff_json(
     diff: pgclot_core.model.DiffResult,
     budget: Option<u64>,
 ) -> str fails { pgclot_core.model.CoreError } {
-    match budget {
-        .None => render_diff_full(diff),
-        .Some(b) => {
-            if b < pgclot_core.model.MIN_BUDGET_TOKENS {
-                fail pgclot_core.model.CoreError.InvalidBudget {
-                    budget: b,
-                    min_budget: pgclot_core.model.MIN_BUDGET_TOKENS,
-                }
-            }
-            render_diff_budget(diff, b)
-        },
-    }
+    serialize_diff_json_bytes(diff, budget, false)?.into_str_lossy()
 }

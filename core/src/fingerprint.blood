@@ -1,22 +1,8 @@
 namespace pgclot_core.fingerprint
 
-priv const K256: [u32; 64] = [
-    0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
-    0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
-    0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
-    0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
-    0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
-    0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
-    0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
-    0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
-    0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
-    0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
-    0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
-    0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
-    0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
-    0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
-    0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
-    0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+priv const HEX_DIGITS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 ]
 
 pub struct FingerprintResult {
@@ -24,92 +10,358 @@ pub struct FingerprintResult {
     pub fp_source: pgclot_core.model.FpSource,
 }
 
+priv struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: u64,
+    total_len: u64,
+}
+
+priv fn Sha256State.new() -> Sha256State {
+    Sha256State {
+        h: [
+            0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
+            0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
+        ],
+        buf: [0u8; 64],
+        buf_len: 0u64,
+        total_len: 0u64,
+    }
+}
+
+@inline(always)
 @overflow(wrap)
-priv fn rotr(x: u32, n: u32) -> u32 {
-    (x >> n) | (x << (32u32 - n))
+priv fn sha256_round(
+    a: u32,
+    b: u32,
+    c: u32,
+    mut d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    mut h: u32,
+    wk: u32,
+) {
+    let s1 = std.u32.rotate_right(e, 6u32)
+        ^ std.u32.rotate_right(e, 11u32)
+        ^ std.u32.rotate_right(e, 25u32)
+    let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
+    let t1 = h + s1 + ch + wk
+    let s0 = std.u32.rotate_right(a, 2u32)
+        ^ std.u32.rotate_right(a, 13u32)
+        ^ std.u32.rotate_right(a, 22u32)
+    let maj = (a & b) ^ (a & c) ^ (b & c)
+    d = d + t1
+    h = t1 + s0 + maj
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sha256_sched(w0: u32, w1: u32, w9: u32, w14: u32) -> u32 {
+    let s0 = std.u32.rotate_right(w1, 7u32) ^ std.u32.rotate_right(w1, 18u32) ^ (w1 >> 3u32)
+    let s1 = std.u32.rotate_right(w14, 17u32) ^ std.u32.rotate_right(w14, 19u32) ^ (w14 >> 10u32)
+    w0 + s0 + w9 + s1
 }
 
 @overflow(wrap)
-priv fn compress_block(h: [u32; 8], block: [u8], offset: u64) -> [u32; 8] {
-    let w: [u32; 64] = [0u32; 64]
-    for i in 0..16u64 {
-        let base = offset + i * 4u64
-        w[i] = (block[base].to_u32() << 24u32)
-            | (block[base + 1u64].to_u32() << 16u32)
-            | (block[base + 2u64].to_u32() << 8u32)
-            | block[base + 3u64].to_u32()
+priv fn compress_block(
+    mut state: [u32; 8],
+    block: [u8],
+    offset: u64,
+) requires offset <= block.len && block.len - offset >= 64u64 {
+    let w0 = std.bytes.load_u32_be(block, offset)
+    let w1 = std.bytes.load_u32_be(block, offset + 4u64)
+    let w2 = std.bytes.load_u32_be(block, offset + 8u64)
+    let w3 = std.bytes.load_u32_be(block, offset + 12u64)
+    let w4 = std.bytes.load_u32_be(block, offset + 16u64)
+    let w5 = std.bytes.load_u32_be(block, offset + 20u64)
+    let w6 = std.bytes.load_u32_be(block, offset + 24u64)
+    let w7 = std.bytes.load_u32_be(block, offset + 28u64)
+    let w8 = std.bytes.load_u32_be(block, offset + 32u64)
+    let w9 = std.bytes.load_u32_be(block, offset + 36u64)
+    let w10 = std.bytes.load_u32_be(block, offset + 40u64)
+    let w11 = std.bytes.load_u32_be(block, offset + 44u64)
+    let w12 = std.bytes.load_u32_be(block, offset + 48u64)
+    let w13 = std.bytes.load_u32_be(block, offset + 52u64)
+    let w14 = std.bytes.load_u32_be(block, offset + 56u64)
+    let w15 = std.bytes.load_u32_be(block, offset + 60u64)
+
+    let a = state[0]
+    let b = state[1]
+    let c = state[2]
+    let d = state[3]
+    let e = state[4]
+    let f = state[5]
+    let g = state[6]
+    let h = state[7]
+
+    // Rounds 0..15
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w0 + 0x428a2f98u32)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w1 + 0x71374491u32)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w2 + 0xb5c0fbcfu32)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w3 + 0xe9b5dba5u32)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w4 + 0x3956c25bu32)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w5 + 0x59f111f1u32)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w6 + 0x923f82a4u32)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w7 + 0xab1c5ed5u32)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w8 + 0xd807aa98u32)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w9 + 0x12835b01u32)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w10 + 0x243185beu32)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w11 + 0x550c7dc3u32)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w12 + 0x72be5d74u32)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w13 + 0x80deb1feu32)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w14 + 0x9bdc06a7u32)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w15 + 0xc19bf174u32)
+
+    // Rounds 16..31
+    w0 = sha256_sched(w0, w1, w9, w14)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w0 + 0xe49b69c1u32)
+    w1 = sha256_sched(w1, w2, w10, w15)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w1 + 0xefbe4786u32)
+    w2 = sha256_sched(w2, w3, w11, w0)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w2 + 0x0fc19dc6u32)
+    w3 = sha256_sched(w3, w4, w12, w1)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w3 + 0x240ca1ccu32)
+    w4 = sha256_sched(w4, w5, w13, w2)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w4 + 0x2de92c6fu32)
+    w5 = sha256_sched(w5, w6, w14, w3)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w5 + 0x4a7484aau32)
+    w6 = sha256_sched(w6, w7, w15, w4)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w6 + 0x5cb0a9dcu32)
+    w7 = sha256_sched(w7, w8, w0, w5)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w7 + 0x76f988dau32)
+    w8 = sha256_sched(w8, w9, w1, w6)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w8 + 0x983e5152u32)
+    w9 = sha256_sched(w9, w10, w2, w7)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w9 + 0xa831c66du32)
+    w10 = sha256_sched(w10, w11, w3, w8)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w10 + 0xb00327c8u32)
+    w11 = sha256_sched(w11, w12, w4, w9)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w11 + 0xbf597fc7u32)
+    w12 = sha256_sched(w12, w13, w5, w10)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w12 + 0xc6e00bf3u32)
+    w13 = sha256_sched(w13, w14, w6, w11)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w13 + 0xd5a79147u32)
+    w14 = sha256_sched(w14, w15, w7, w12)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w14 + 0x06ca6351u32)
+    w15 = sha256_sched(w15, w0, w8, w13)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w15 + 0x14292967u32)
+
+    // Rounds 32..47
+    w0 = sha256_sched(w0, w1, w9, w14)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w0 + 0x27b70a85u32)
+    w1 = sha256_sched(w1, w2, w10, w15)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w1 + 0x2e1b2138u32)
+    w2 = sha256_sched(w2, w3, w11, w0)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w2 + 0x4d2c6dfcu32)
+    w3 = sha256_sched(w3, w4, w12, w1)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w3 + 0x53380d13u32)
+    w4 = sha256_sched(w4, w5, w13, w2)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w4 + 0x650a7354u32)
+    w5 = sha256_sched(w5, w6, w14, w3)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w5 + 0x766a0abbu32)
+    w6 = sha256_sched(w6, w7, w15, w4)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w6 + 0x81c2c92eu32)
+    w7 = sha256_sched(w7, w8, w0, w5)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w7 + 0x92722c85u32)
+    w8 = sha256_sched(w8, w9, w1, w6)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w8 + 0xa2bfe8a1u32)
+    w9 = sha256_sched(w9, w10, w2, w7)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w9 + 0xa81a664bu32)
+    w10 = sha256_sched(w10, w11, w3, w8)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w10 + 0xc24b8b70u32)
+    w11 = sha256_sched(w11, w12, w4, w9)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w11 + 0xc76c51a3u32)
+    w12 = sha256_sched(w12, w13, w5, w10)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w12 + 0xd192e819u32)
+    w13 = sha256_sched(w13, w14, w6, w11)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w13 + 0xd6990624u32)
+    w14 = sha256_sched(w14, w15, w7, w12)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w14 + 0xf40e3585u32)
+    w15 = sha256_sched(w15, w0, w8, w13)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w15 + 0x106aa070u32)
+
+    // Rounds 48..63
+    w0 = sha256_sched(w0, w1, w9, w14)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w0 + 0x19a4c116u32)
+    w1 = sha256_sched(w1, w2, w10, w15)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w1 + 0x1e376c08u32)
+    w2 = sha256_sched(w2, w3, w11, w0)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w2 + 0x2748774cu32)
+    w3 = sha256_sched(w3, w4, w12, w1)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w3 + 0x34b0bcb5u32)
+    w4 = sha256_sched(w4, w5, w13, w2)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w4 + 0x391c0cb3u32)
+    w5 = sha256_sched(w5, w6, w14, w3)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w5 + 0x4ed8aa4au32)
+    w6 = sha256_sched(w6, w7, w15, w4)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w6 + 0x5b9cca4fu32)
+    w7 = sha256_sched(w7, w8, w0, w5)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w7 + 0x682e6ff3u32)
+    w8 = sha256_sched(w8, w9, w1, w6)
+    sha256_round(a, b, c, mut d, e, f, g, mut h, w8 + 0x748f82eeu32)
+    w9 = sha256_sched(w9, w10, w2, w7)
+    sha256_round(h, a, b, mut c, d, e, f, mut g, w9 + 0x78a5636fu32)
+    w10 = sha256_sched(w10, w11, w3, w8)
+    sha256_round(g, h, a, mut b, c, d, e, mut f, w10 + 0x84c87814u32)
+    w11 = sha256_sched(w11, w12, w4, w9)
+    sha256_round(f, g, h, mut a, b, c, d, mut e, w11 + 0x8cc70208u32)
+    w12 = sha256_sched(w12, w13, w5, w10)
+    sha256_round(e, f, g, mut h, a, b, c, mut d, w12 + 0x90befffau32)
+    w13 = sha256_sched(w13, w14, w6, w11)
+    sha256_round(d, e, f, mut g, h, a, b, mut c, w13 + 0xa4506cebu32)
+    w14 = sha256_sched(w14, w15, w7, w12)
+    sha256_round(c, d, e, mut f, g, h, a, mut b, w14 + 0xbef9a3f7u32)
+    w15 = sha256_sched(w15, w0, w8, w13)
+    sha256_round(b, c, d, mut e, f, g, h, mut a, w15 + 0xc67178f2u32)
+
+    state[0] = state[0] + a
+    state[1] = state[1] + b
+    state[2] = state[2] + c
+    state[3] = state[3] + d
+    state[4] = state[4] + e
+    state[5] = state[5] + f
+    state[6] = state[6] + g
+    state[7] = state[7] + h
+}
+
+@overflow(wrap)
+priv fn Sha256State.update(mut st: Sha256State, data: [u8]) {
+    let n = data.len()
+    if n == 0u64 {
+        return
     }
-    for i in 16..64u64 {
-        let s0 = rotr(w[i - 15u64], 7u32) ^ rotr(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
-        let s1 = rotr(w[i - 2u64], 17u32) ^ rotr(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
-        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+    st.total_len += n
+    let bl = st.buf_len
+    if bl < 64u64 && n < 64u64 - bl {
+        let k = 0u64
+        while k < n {
+            st.buf[bl + k] = data[k]
+            k += 1u64
+        }
+        st.buf_len = bl + n
+        return
     }
-    let a = h[0]
-    let b = h[1]
-    let c = h[2]
-    let d = h[3]
-    let e = h[4]
-    let f = h[5]
-    let g = h[6]
-    let hh = h[7]
-    for i in 0..64u64 {
-        let big_s1 = rotr(e, 6u32) ^ rotr(e, 11u32) ^ rotr(e, 25u32)
-        let ch = (e & f) ^ ((e ^ 0xffffffffu32) & g)
-        let t1 = hh + big_s1 + ch + K256[i] + w[i]
-        let big_s0 = rotr(a, 2u32) ^ rotr(a, 13u32) ^ rotr(a, 22u32)
-        let maj = (a & b) ^ (a & c) ^ (b & c)
-        let t2 = big_s0 + maj
-        hh = g
-        g = f
-        f = e
-        e = d + t1
-        d = c
-        c = b
-        b = a
-        a = t1 + t2
+    let off = 0u64
+    if bl > 0u64 && bl < 64u64 {
+        let need = 64u64 - bl
+        let k = 0u64
+        while k < need {
+            st.buf[bl + k] = data[k]
+            k += 1u64
+        }
+        compress_block(mut st.h, st.buf, 0u64)
+        st.buf_len = 0u64
+        off = need
     }
-    let out: [u32; 8] = [
-        h[0] + a, h[1] + b, h[2] + c, h[3] + d,
-        h[4] + e, h[5] + f, h[6] + g, h[7] + hh,
-    ]
-    out
+    while n - off >= 64u64 {
+        compress_block(mut st.h, data, off)
+        off += 64u64
+    }
+    if off < n {
+        let rem = n - off
+        let k = 0u64
+        while k < rem {
+            st.buf[k] = data[off + k]
+            k += 1u64
+        }
+        st.buf_len = rem
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Sha256State.update_byte(mut st: Sha256State, b: u8) {
+    st.total_len += 1u64
+    let bl = st.buf_len
+    if bl < 64u64 {
+        st.buf[bl] = b
+    }
+    let nbl = bl + 1u64
+    if nbl == 64u64 {
+        compress_block(mut st.h, st.buf, 0u64)
+        st.buf_len = 0u64
+    } else {
+        st.buf_len = nbl
+    }
+}
+
+@overflow(wrap)
+priv fn Sha256State.finish_words(mut st: Sha256State) -> [u32; 8] {
+    let bit_len = st.total_len * 8u64
+    let bl = st.buf_len
+    if bl < 64u64 {
+        st.buf[bl] = 0x80u8
+        bl += 1u64
+    }
+    if bl > 56u64 {
+        while bl < 64u64 {
+            st.buf[bl] = 0u8
+            bl += 1u64
+        }
+        compress_block(mut st.h, st.buf, 0u64)
+        bl = 0u64
+    }
+    while bl < 56u64 {
+        st.buf[bl] = 0u8
+        bl += 1u64
+    }
+    st.buf[56] = (bit_len >> 56u64).to_u8()
+    st.buf[57] = (bit_len >> 48u64).to_u8()
+    st.buf[58] = (bit_len >> 40u64).to_u8()
+    st.buf[59] = (bit_len >> 32u64).to_u8()
+    st.buf[60] = (bit_len >> 24u64).to_u8()
+    st.buf[61] = (bit_len >> 16u64).to_u8()
+    st.buf[62] = (bit_len >> 8u64).to_u8()
+    st.buf[63] = bit_len.to_u8()
+    compress_block(mut st.h, st.buf, 0u64)
+    st.buf_len = 0u64
+    st.h
+}
+
+priv fn Sha256State.finish(mut st: Sha256State) -> [u8; 32] {
+    let h = st.finish_words()
+    let bytes: [u8; 32] = [0u8; 32]
+    let i = 0u64
+    while i < 8u64 {
+        let base = i * 4u64
+        let w = h[i]
+        bytes[base] = (w >> 24u32).to_u8()
+        bytes[base + 1u64] = (w >> 16u32).to_u8()
+        bytes[base + 2u64] = (w >> 8u32).to_u8()
+        bytes[base + 3u64] = w.to_u8()
+        i += 1u64
+    }
+    bytes
+}
+
+priv fn hex16_from_words(h: [u32; 8]) -> str {
+    let buf: [u8; 16] = [0u8; 16]
+    let w0 = h[0]
+    buf[0] = HEX_DIGITS[((w0 >> 28u32) & 0x0Fu32).to_u64()]
+    buf[1] = HEX_DIGITS[((w0 >> 24u32) & 0x0Fu32).to_u64()]
+    buf[2] = HEX_DIGITS[((w0 >> 20u32) & 0x0Fu32).to_u64()]
+    buf[3] = HEX_DIGITS[((w0 >> 16u32) & 0x0Fu32).to_u64()]
+    buf[4] = HEX_DIGITS[((w0 >> 12u32) & 0x0Fu32).to_u64()]
+    buf[5] = HEX_DIGITS[((w0 >> 8u32) & 0x0Fu32).to_u64()]
+    buf[6] = HEX_DIGITS[((w0 >> 4u32) & 0x0Fu32).to_u64()]
+    buf[7] = HEX_DIGITS[(w0 & 0x0Fu32).to_u64()]
+    let w1 = h[1]
+    buf[8] = HEX_DIGITS[((w1 >> 28u32) & 0x0Fu32).to_u64()]
+    buf[9] = HEX_DIGITS[((w1 >> 24u32) & 0x0Fu32).to_u64()]
+    buf[10] = HEX_DIGITS[((w1 >> 20u32) & 0x0Fu32).to_u64()]
+    buf[11] = HEX_DIGITS[((w1 >> 16u32) & 0x0Fu32).to_u64()]
+    buf[12] = HEX_DIGITS[((w1 >> 12u32) & 0x0Fu32).to_u64()]
+    buf[13] = HEX_DIGITS[((w1 >> 8u32) & 0x0Fu32).to_u64()]
+    buf[14] = HEX_DIGITS[((w1 >> 4u32) & 0x0Fu32).to_u64()]
+    buf[15] = HEX_DIGITS[(w1 & 0x0Fu32).to_u64()]
+    std.text.from_utf8_lossy(buf)
 }
 
 pub fn sha256(data: [u8]) -> [u8; 32] {
-    let len = data.len()
-    let padded_cap = ((len + 9u64 + 63u64) / 64u64) * 64u64
-    let padded = Vec.with_capacity<u8>(padded_cap)
-    for i in 0..len {
-        padded.push(data[i])
-    }
-    padded.push(0x80u8)
-    while padded.len() % 64u64 != 56u64 {
-        padded.push(0u8)
-    }
-    let bit_len = len * 8u64
-    for i in 0..8u64 {
-        let shift = (7u64 - i) * 8u64
-        padded.push((bit_len >> shift).to_u8())
-    }
-    let h: [u32; 8] = [
-        0x6a09e667u32, 0xbb67ae85u32, 0x3c6ef372u32, 0xa54ff53au32,
-        0x510e527fu32, 0x9b05688cu32, 0x1f83d9abu32, 0x5be0cd19u32,
-    ]
-    let total = padded.len()
-    let off = 0u64
-    while off < total {
-        h = compress_block(h, padded.view_of(), off)
-        off += 64u64
-    }
-    let bytes: [u8; 32] = [0u8; 32]
-    for i in 0..8u64 {
-        let base = i * 4u64
-        bytes[base] = (h[i] >> 24u32).to_u8()
-        bytes[base + 1u64] = (h[i] >> 16u32).to_u8()
-        bytes[base + 2u64] = (h[i] >> 8u32).to_u8()
-        bytes[base + 3u64] = h[i].to_u8()
-    }
-    bytes
+    let st = Sha256State.new()
+    st.update(data)
+    st.finish()
 }
 
 pub fn sha256_hex(data: [u8]) -> str {
@@ -118,48 +370,224 @@ pub fn sha256_hex(data: [u8]) -> str {
 }
 
 pub fn sha256_hex16(data: [u8]) -> str {
-    let full = sha256_hex(data)
-    let out: str = full[0u64..16u64].clone()
-    out
+    let st = Sha256State.new()
+    st.update(data)
+    hex16_from_words(st.finish_words())
 }
 
-priv fn relations_fingerprint(base: Vec<str>, cte: Vec<str>, root_node_type: str) -> str {
-    let chosen: Vec<str> = []
+// ---------------------------------------------------------------------------
+// Zero-allocation virtual entry comparators (exact parity with string concat)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn cmp_u8(a: u8, b: u8) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@inline(always)
+priv fn cmp_u64_len(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+@inline(always)
+priv fn vbyte2(r: [u8], a: [u8], idx: u64) -> u8 {
+    let rl = r.len()
+    if idx < rl {
+        r[idx]
+    } else if idx == rl {
+        ':'
+    } else {
+        a[idx - rl - 1u64]
+    }
+}
+
+@inline(always)
+priv fn vbyte3(s: [u8], r: [u8], a: [u8], idx: u64) -> u8 {
+    let sl = s.len()
+    if idx < sl {
+        s[idx]
+    } else if idx == sl {
+        '.'
+    } else {
+        let i1 = idx - sl - 1u64
+        let rl = r.len()
+        if i1 < rl {
+            r[i1]
+        } else if i1 == rl {
+            ':'
+        } else {
+            a[i1 - rl - 1u64]
+        }
+    }
+}
+
+priv fn cmp_joined2_from(r1: [u8], a1: [u8], r2: [u8], a2: [u8], start: u64) -> Ordering {
+    let len1 = r1.len() + 1u64 + a1.len()
+    let len2 = r2.len() + 1u64 + a2.len()
+    let lim = if len1 < len2 { len1 } else { len2 }
+    let i = start
+    while i < lim {
+        let b1 = vbyte2(r1, a1, i)
+        let b2 = vbyte2(r2, a2, i)
+        if b1 != b2 {
+            return cmp_u8(b1, b2)
+        }
+        i += 1u64
+    }
+    cmp_u64_len(len1, len2)
+}
+
+@inline(always)
+priv fn cmp_joined2(r1: [u8], a1: [u8], r2: [u8], a2: [u8]) -> Ordering {
+    let m = if r1.len() < r2.len() { r1.len() } else { r2.len() }
+    let cpl = std.bytes.common_prefix_len(r1, r2)
+    if cpl < m {
+        return cmp_u8(r1[cpl], r2[cpl])
+    }
+    if r1.len() == r2.len() {
+        return std.bytes.cmp(a1, a2)
+    }
+    cmp_joined2_from(r1, a1, r2, a2, cpl)
+}
+
+priv fn cmp_joined3_slow(s1: [u8], r1: [u8], a1: [u8], s2: [u8], r2: [u8], a2: [u8]) -> Ordering {
+    let len1 = s1.len() + 1u64 + r1.len() + 1u64 + a1.len()
+    let len2 = s2.len() + 1u64 + r2.len() + 1u64 + a2.len()
+    let lim = if len1 < len2 { len1 } else { len2 }
+    let i = 0u64
+    while i < lim {
+        let b1 = vbyte3(s1, r1, a1, i)
+        let b2 = vbyte3(s2, r2, a2, i)
+        if b1 != b2 {
+            return cmp_u8(b1, b2)
+        }
+        i += 1u64
+    }
+    cmp_u64_len(len1, len2)
+}
+
+@inline(always)
+priv fn cmp_virtual_base(s1: [u8], r1: [u8], a1: [u8], s2: [u8], r2: [u8], a2: [u8]) -> Ordering {
+    if std.bytes.eq(s1, s2) {
+        cmp_joined2(r1, a1, r2, a2)
+    } else {
+        cmp_joined3_slow(s1, r1, a1, s2, r2, a2)
+    }
+}
+
+priv fn cmp_node_base(nodes: [pgclot_core.model.PlanNode], ia: u32, ib: u32) -> Ordering {
+    let na = nodes[ia.to_u64()]
+    let nb = nodes[ib.to_u64()]
+    let s1: [u8] = if na.schema is .Some(s) { s } else { "" }
+    let r1: [u8] = if na.relation is .Some(r) { r } else { "" }
+    let a1: [u8] = if na.alias is .Some(a) { a } else { "" }
+    let s2: [u8] = if nb.schema is .Some(s) { s } else { "" }
+    let r2: [u8] = if nb.relation is .Some(r) { r } else { "" }
+    let a2: [u8] = if nb.alias is .Some(a) { a } else { "" }
+    cmp_virtual_base(s1, r1, a1, s2, r2, a2)
+}
+
+priv fn cmp_node_cte(nodes: [pgclot_core.model.PlanNode], ia: u32, ib: u32) -> Ordering {
+    let na = nodes[ia.to_u64()]
+    let nb = nodes[ib.to_u64()]
+    let c1: [u8] = if na.details is .Some(db) {
+        if db.view().cte_name is .Some(c) { c } else { "" }
+    } else { "" }
+    let a1: [u8] = if na.alias is .Some(a) { a } else { "" }
+    let c2: [u8] = if nb.details is .Some(db) {
+        if db.view().cte_name is .Some(c) { c } else { "" }
+    } else { "" }
+    let a2: [u8] = if nb.alias is .Some(a) { a } else { "" }
+    cmp_joined2(c1, a1, c2, a2)
+}
+
+priv fn stream_node_base(mut st: Sha256State, nd: pgclot_core.model.PlanNode) {
+    if nd.schema is .Some(sc) {
+        st.update(sc)
+    }
+    st.update_byte('.')
+    if nd.relation is .Some(rel) {
+        st.update(rel)
+    }
+    st.update_byte(':')
+    if nd.alias is .Some(al) {
+        st.update(al)
+    }
+    st.update_byte('\n')
+}
+
+priv fn stream_node_cte(mut st: Sha256State, nd: pgclot_core.model.PlanNode) {
+    st.update("cte:")
+    if nd.details is .Some(db) {
+        if db.view().cte_name is .Some(cn) {
+            st.update(cn)
+        }
+    }
+    st.update_byte(':')
+    if nd.alias is .Some(al) {
+        st.update(al)
+    }
+    st.update_byte('\n')
+}
+
+priv fn relations_fingerprint(move base: Vec<str>, move cte: Vec<str>, root_node_type: str) -> str {
+    let st = Sha256State.new()
     if base.len() > 0u64 {
-        for s in base {
-            chosen.push(s.clone())
+        base.sort_by { a, b => std.text.cmp(a, b) }
+        let i = 0u64
+        let n = base.len()
+        while i < n {
+            if i == 0u64 || base[i] != base[i - 1u64] {
+                let bs: [u8] = base[i]
+                st.update(bs)
+                st.update_byte('\n')
+            }
+            i += 1u64
         }
     } else if cte.len() > 0u64 {
-        for s in cte {
-            chosen.push(s.clone())
+        cte.sort_by { a, b => std.text.cmp(a, b) }
+        let i = 0u64
+        let n = cte.len()
+        while i < n {
+            if i == 0u64 || cte[i] != cte[i - 1u64] {
+                let bs: [u8] = cte[i]
+                st.update(bs)
+                st.update_byte('\n')
+            }
+            i += 1u64
         }
     } else {
-        let node_entry: str = "node:"
-        node_entry.push(root_node_type)
-        chosen.push(node_entry)
+        st.update("node:")
+        let rt: [u8] = root_node_type
+        st.update(rt)
+        st.update_byte('\n')
     }
-    chosen.sort_by { a, b => std.text.cmp(a, b) }
-    let canonical: str = ""
-    let prev: str = ""
-    let first = true
-    for s in chosen {
-        if first || s != prev {
-            canonical.push(s)
-            canonical.push("\n")
-            prev = s.clone()
-            first = false
-        }
-    }
-    sha256_hex16(canonical)
+    hex16_from_words(st.finish_words())
 }
 
 priv fn relation_entry(schema: Option<str>, relation: str, alias: Option<str>) -> str {
     let out: str = ""
-    out.push(schema ?? "")
+    if schema is .Some(sc) {
+        out.push(sc)
+    }
     out.push(".")
     out.push(relation)
     out.push(":")
-    out.push(alias ?? "")
+    if alias is .Some(al) {
+        out.push(al)
+    }
     out
 }
 
@@ -167,17 +595,17 @@ priv fn cte_entry(cte_name: str, alias: Option<str>) -> str {
     let out: str = "cte:"
     out.push(cte_name)
     out.push(":")
-    out.push(alias ?? "")
+    if alias is .Some(al) {
+        out.push(al)
+    }
     out
 }
 
 priv fn collect_raw(n: pgclot_core.model.RawNode, mut base: Vec<str>, mut cte: Vec<str>) {
-    let rel = n.relation_name ?? ""
-    if rel.len() > 0u64 {
+    if n.relation_name is .Some(rel) && rel.len() > 0u64 {
         base.push(relation_entry(n.schema, rel, n.alias))
     } else if n.node_type == "CTE Scan" {
-        let cn = n.cte_name ?? ""
-        if cn.len() > 0u64 {
+        if n.cte_name is .Some(cn) && cn.len() > 0u64 {
             cte.push(cte_entry(cn, n.alias))
         }
     }
@@ -207,7 +635,93 @@ pub fn compute_query_fingerprint(
     let cte: Vec<str> = []
     collect_raw(root.plan, mut base, mut cte)
     FingerprintResult {
-        fingerprint: relations_fingerprint(base, cte, root.plan.node_type),
+        fingerprint: relations_fingerprint(move base, move cte, root.plan.node_type),
+        fp_source: .Relations,
+    }
+}
+
+pub fn compute_query_fingerprint_from_nodes(
+    sql: Option<str>,
+    nodes: Vec<pgclot_core.model.PlanNode>,
+) -> FingerprintResult {
+    if sql_branch(sql) is .Some(fp) {
+        return FingerprintResult { fingerprint: fp, fp_source: .Sql }
+    }
+    let n = nodes.len()
+    let base_cnt = 0u64
+    let cte_cnt = 0u64
+    let i = 0u64
+    while i < n {
+        let nd = nodes[i]
+        if nd.relation is .Some(rel) && rel.len() > 0u64 {
+            base_cnt += 1u64
+        } else if base_cnt == 0u64 && nd.node_type == "CTE Scan" {
+            if nd.details is .Some(db) {
+                if db.view().cte_name is .Some(cn) && cn.len() > 0u64 {
+                    cte_cnt += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let st = Sha256State.new()
+    if base_cnt > 0u64 {
+        let idxs: Vec<u32> = std.Vec.with_capacity(base_cnt)
+        let j = 0u64
+        while j < n {
+            if nodes[j].relation is .Some(rel) && rel.len() > 0u64 {
+                idxs.push(j.to_u32())
+            }
+            j += 1u64
+        }
+        let nslice: [pgclot_core.model.PlanNode] = nodes
+        idxs.sort_by { a, b => cmp_node_base(nslice, a, b) }
+        let m = idxs.len()
+        let k = 0u64
+        while k < m {
+            let cur = idxs[k]
+            if k == 0u64 || cmp_node_base(nslice, idxs[k - 1u64], cur) != .Equal {
+                stream_node_base(mut st, nodes[cur.to_u64()])
+            }
+            k += 1u64
+        }
+    } else if cte_cnt > 0u64 {
+        let idxs: Vec<u32> = std.Vec.with_capacity(cte_cnt)
+        let j = 0u64
+        while j < n {
+            let nd = nodes[j]
+            if !(nd.relation is .Some(rel) && rel.len() > 0u64) && nd.node_type == "CTE Scan" {
+                if nd.details is .Some(db) {
+                    if db.view().cte_name is .Some(cn) && cn.len() > 0u64 {
+                        idxs.push(j.to_u32())
+                    }
+                }
+            }
+            j += 1u64
+        }
+        let nslice: [pgclot_core.model.PlanNode] = nodes
+        idxs.sort_by { a, b => cmp_node_cte(nslice, a, b) }
+        let m = idxs.len()
+        let k = 0u64
+        while k < m {
+            let cur = idxs[k]
+            if k == 0u64 || cmp_node_cte(nslice, idxs[k - 1u64], cur) != .Equal {
+                stream_node_cte(mut st, nodes[cur.to_u64()])
+            }
+            k += 1u64
+        }
+    } else {
+        st.update("node:")
+        if n > 0u64 {
+            let rt: [u8] = nodes[0u64].node_type
+            st.update(rt)
+        }
+        st.update_byte('\n')
+    }
+
+    FingerprintResult {
+        fingerprint: hex16_from_words(st.finish_words()),
         fp_source: .Relations,
     }
 }
@@ -216,30 +730,5 @@ pub fn compute_query_fingerprint_for_plan(
     sql: Option<str>,
     plan: pgclot_core.model.AnalysisResult,
 ) -> FingerprintResult {
-    if sql_branch(sql) is .Some(fp) {
-        return FingerprintResult { fingerprint: fp, fp_source: .Sql }
-    }
-    let base: Vec<str> = []
-    let cte: Vec<str> = []
-    let root_type: str = ""
-    let idx = 0u64
-    for n in plan.nodes {
-        if idx == 0u64 {
-            root_type = n.node_type.clone()
-        }
-        let rel = n.relation ?? ""
-        if rel.len() > 0u64 {
-            base.push(relation_entry(n.schema, rel, n.alias))
-        } else if n.node_type == "CTE Scan" {
-            let cn = n.cte_name ?? ""
-            if cn.len() > 0u64 {
-                cte.push(cte_entry(cn, n.alias))
-            }
-        }
-        idx += 1u64
-    }
-    FingerprintResult {
-        fingerprint: relations_fingerprint(base, cte, root_type),
-        fp_source: .Relations,
-    }
+    compute_query_fingerprint_from_nodes(sql, plan.nodes)
 }

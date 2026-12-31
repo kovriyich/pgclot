@@ -6,11 +6,104 @@ pub struct ParseOptions {
 }
 
 @derive(Copy)
-priv struct ParseState {
+priv struct JState {
+    pos: u64,
+    depth: u32,
+    containers: u64,
+    values: u64,
     node_count: u32,
     has_buffers: bool,
     has_io_timing: bool,
+    has_actual: bool,
 }
+
+pub struct FlatParsedPlan {
+    pub input_format: str,
+    pub nodes: Vec<pgclot_core.model.PlanNode>,
+    pub child_pool: Vec<u32>,
+    pub child_start: Vec<u32>,
+    pub child_len: Vec<u32>,
+    pub has_actual: bool,
+    pub planning_time_ms: Option<f64>,
+    pub execution_time_ms: Option<f64>,
+    pub query_identifier: Option<str>,
+    pub planning_memory_used_kb: Option<f64>,
+    pub planning_memory_allocated_kb: Option<f64>,
+    pub serialization: Option<pgclot_core.model.SerializationSummary>,
+    pub triggers: Vec<pgclot_core.model.TriggerInfo>,
+    pub jit: Option<pgclot_core.model.JitInfo>,
+    pub settings: Vec<(str, str)>,
+    pub has_buffers: bool,
+    pub has_io_timing: bool,
+}
+
+priv struct FlatBuildCtx {
+    nodes: Vec<pgclot_core.model.PlanNode>,
+    child_pool: Vec<u32>,
+    child_start: Vec<u32>,
+    child_len: Vec<u32>,
+    kids_scratch: Vec<u32>,
+    cold_states: Vec<ColdNodeState>,
+    want_raw: bool,
+    plan_widths: Vec<u64>,
+    node_flags: Vec<u8>,
+}
+
+priv struct ColdNodeState {
+    io: IoAcc,
+    direct_sort_method: Option<str>,
+    direct_sort_space_type: Option<str>,
+    direct_sort_space_kb: Option<u64>,
+    full_sort_grp: Option<IncSortGroupParsed>,
+    pre_sort_grp: Option<IncSortGroupParsed>,
+    worker_sorts: Vec<WorkerSortCapture>,
+}
+
+priv fn empty_cold_node_state() -> ColdNodeState {
+    let worker_sorts: Vec<WorkerSortCapture> = []
+    ColdNodeState {
+        io: IoAcc.zero(),
+        direct_sort_method: .None,
+        direct_sort_space_type: .None,
+        direct_sort_space_kb: .None,
+        full_sort_grp: .None,
+        pre_sort_grp: .None,
+        worker_sorts,
+    }
+}
+
+// Bit flags in `node_flags` when `want_raw == true` (for lossless RawPlanRoot reconstruction).
+priv const FLAG_HAS_ACTUAL_STARTUP: u8 = 1u8
+priv const FLAG_HAS_ACTUAL_TOTAL: u8 = 2u8
+priv const FLAG_HAS_ACTUAL_ROWS: u8 = 4u8
+priv const FLAG_HAS_ACTUAL_LOOPS: u8 = 8u8
+priv const FLAG_HAS_PARENT_REL: u8 = 16u8
+
+priv const POW10_F64: [f64; 23] = [
+    1.0,
+    1.0e1,
+    1.0e2,
+    1.0e3,
+    1.0e4,
+    1.0e5,
+    1.0e6,
+    1.0e7,
+    1.0e8,
+    1.0e9,
+    1.0e10,
+    1.0e11,
+    1.0e12,
+    1.0e13,
+    1.0e14,
+    1.0e15,
+    1.0e16,
+    1.0e17,
+    1.0e18,
+    1.0e19,
+    1.0e20,
+    1.0e21,
+    1.0e22,
+]
 
 pub fn effective_limit(limit: u64) -> u64 {
     if limit == 0 {
@@ -22,63 +115,54 @@ pub fn effective_limit(limit: u64) -> u64 {
     }
 }
 
+@inline(always)
 priv fn is_json_ws(c: u8) -> bool {
-    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+    c <= ' ' && (c == ' ' || c == '\n' || c == '\r' || c == '\t')
 }
 
-priv fn first_non_space(s: str) -> Option<u64> {
-    let i = 0u64
-    while i < s.len() {
-        if !is_json_ws(s.byte(i)) {
+priv fn first_non_space_bytes(b: [u8], start: u64) -> Option<u64> {
+    let n = b.len()
+    let i = start
+    while i < n {
+        if !is_json_ws(b[i]) {
             return .Some(i)
         }
-        i += 1
+        i += 1u64
     }
     .None
 }
 
-priv fn strip_bom(input: str) -> str {
-    if input.len() >= 3 && input.byte(0) == 0xEF && input.byte(1) == 0xBB && input.byte(2) == 0xBF {
-        let out: str = input[3..].clone()
-        out
+priv fn strip_bom_offset(b: [u8]) -> u64 {
+    if b.len() >= 3u64 && b[0] == 0xEFu8 && b[1] == 0xBBu8 && b[2] == 0xBFu8 {
+        3u64
     } else {
-        input.clone()
+        0u64
     }
 }
 
-priv fn ends_with_utf8_3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
-    let n = s.len()
-    n >= 3u64 && s.byte(n - 3u64) == b0 && s.byte(n - 2u64) == b1 && s.byte(n - 1u64) == b2
-}
-
-priv fn starts_with_utf8_3(s: str, b0: u8, b1: u8, b2: u8) -> bool {
-    s.len() >= 3u64 && s.byte(0u64) == b0 && s.byte(1u64) == b1 && s.byte(2u64) == b2
-}
-
-priv fn is_unicode_box_char_at(t: str, i: u64) -> bool {
-    if i + 3u64 > t.len() {
+priv fn is_unicode_box_char_bytes(b: [u8], i: u64, end: u64) -> bool {
+    if i + 3u64 > end {
         return false
     }
-    let b0 = t.byte(i)
-    let b1 = t.byte(i + 1u64)
-    let b2 = t.byte(i + 2u64)
-    // Box Drawings block U+2500..U+257F: E2 94 80..BF, E2 95 80..BF
+    let b0 = b[i]
+    let b1 = b[i + 1u64]
+    let b2 = b[i + 2u64]
     b0 == 0xE2u8 && (b1 == 0x94u8 || b1 == 0x95u8) && b2 >= 0x80u8 && b2 <= 0xBFu8
 }
 
-priv fn is_separator_line(t: str) -> bool {
+priv fn is_separator_line_bytes(b: [u8], start: u64, end: u64) -> bool {
     let has_marker = false
-    let i = 0u64
-    while i < t.len() {
-        let c = t.byte(i)
+    let i = start
+    while i < end {
+        let c = b[i]
         if c == '-' || c == '+' || c == '=' {
             has_marker = true
-            i += 1
+            i += 1u64
         } else if c == '|' || c == ' ' || c == '\t' {
-            i += 1
-        } else if is_unicode_box_char_at(t, i) {
+            i += 1u64
+        } else if is_unicode_box_char_bytes(b, i, end) {
             has_marker = true
-            i += 3
+            i += 3u64
         } else {
             return false
         }
@@ -86,43 +170,19 @@ priv fn is_separator_line(t: str) -> bool {
     has_marker
 }
 
-priv fn is_all_digits(s: str) -> bool {
-    if s.len() == 0 {
+@inline(always)
+priv fn bytes_eq_lit(b: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    end >= start && end <= b.len() && std.bytes.eq(b[start..end], lit)
+}
+
+priv fn bytes_starts_with(b: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if end < start || end - start < n {
         return false
     }
     let i = 0u64
-    while i < s.len() {
-        let c = s.byte(i)
-        if c < '0' || c > '9' {
-            return false
-        }
-        i += 1
-    }
-    true
-}
-
-priv fn is_row_count_footer(t: str) -> bool {
-    if t.len() < 2 || t.byte(0) != '(' || t.byte(t.len() - 1) != ')' {
-        return false
-    }
-    let inner: view str = t[1..(t.len() - 1)]
-    if inner == "1 row" {
-        return true
-    }
-    if inner.ends_with(" rows") && inner.len() > 5 {
-        let num: view str = inner[0..(inner.len() - 5)]
-        return is_all_digits(num)
-    }
-    false
-}
-
-priv fn eq_at(s: str, pos: u64, lit: str) -> bool {
-    if pos + lit.len() > s.len() {
-        return false
-    }
-    let i = 0u64
-    while i < lit.len() {
-        if s.byte(pos + i) != lit.byte(i) {
+    while i < n {
+        if b[start + i] != lit[i] {
             return false
         }
         i += 1u64
@@ -130,17 +190,19 @@ priv fn eq_at(s: str, pos: u64, lit: str) -> bool {
     true
 }
 
-priv fn find_sub(s: str, start: u64, needle: str) -> Option<u64> {
-    if needle.len() == 0u64 {
+priv fn bytes_find_sub(b: [u8], start: u64, end: u64, needle: [u8]) -> Option<u64> {
+    let nlen = needle.len()
+    if nlen == 0u64 {
         return .Some(start)
     }
-    if start + needle.len() > s.len() {
+    if end < start || end - start < nlen {
         return .None
     }
-    let limit = s.len() - needle.len()
+    let first = needle[0]
+    let limit = end - nlen
     let i = start
     while i <= limit {
-        if eq_at(s, i, needle) {
+        if b[i] == first && bytes_starts_with(b, i, end, needle) {
             return .Some(i)
         }
         i += 1u64
@@ -148,10 +210,34 @@ priv fn find_sub(s: str, start: u64, needle: str) -> Option<u64> {
     .None
 }
 
-priv fn is_auto_explain_header(t: str) -> bool {
-    if find_sub(t, 0u64, "LOG:") is .Some(lp) {
-        if find_sub(t, lp + 4u64, "duration:") is .Some(dp) {
-            if find_sub(t, dp + 9u64, "plan:") is .Some(_) {
+priv fn is_row_count_footer_bytes(b: [u8], start: u64, end: u64) -> bool {
+    if end < start + 2u64 || b[start] != '(' || b[end - 1u64] != ')' {
+        return false
+    }
+    let s = start + 1u64
+    let e = end - 1u64
+    if bytes_eq_lit(b, s, e, "1 row") {
+        return true
+    }
+    if e > s + 5u64 && bytes_eq_lit(b, e - 5u64, e, " rows") {
+        let i = s
+        let stop = e - 5u64
+        while i < stop {
+            let c = b[i]
+            if c < '0' || c > '9' {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_auto_explain_header_bytes(b: [u8], start: u64, end: u64) -> bool {
+    if bytes_find_sub(b, start, end, "LOG:") is .Some(lp) {
+        if bytes_find_sub(b, lp + 4u64, end, "duration:") is .Some(dp) {
+            if bytes_find_sub(b, dp + 9u64, end, "plan:") is .Some(_) {
                 return true
             }
         }
@@ -159,147 +245,134 @@ priv fn is_auto_explain_header(t: str) -> bool {
     false
 }
 
-priv fn looks_like_complete_json(s: str) -> bool {
-    let first_i = 0u64
-    let fi_opt = first_non_space(s)
-    let .Some(fi) = fi_opt else { return false }
-    first_i = fi
-    let n = s.len()
+priv fn looks_like_complete_json_bytes(b: [u8], start: u64) -> bool {
+    let .Some(fi) = first_non_space_bytes(b, start) else { return false }
+    let n = b.len()
     let last = n
-    while last > 0 {
-        let c = s.byte(last - 1)
-        if !is_json_ws(c) {
-            break
-        }
-        last -= 1
+    while last > start && is_json_ws(b[last - 1u64]) {
+        last -= 1u64
     }
-    if last <= first_i {
+    if last <= fi {
         return false
     }
-    let first_c = s.byte(first_i)
-    let last_c = s.byte(last - 1)
+    let first_c = b[fi]
+    let last_c = b[last - 1u64]
     let edges_ok = (first_c == '[' && last_c == ']') || (first_c == '{' && last_c == '}')
     if !edges_ok {
         return false
     }
-    let p = 0u64
+    let p = start
     while p < n {
         let e = p
-        while e < n && s.byte(e) != '\n' {
-            e += 1
+        while e < n && b[e] != '\n' {
+            e += 1u64
         }
         let te = e
-        while te > p && (s.byte(te - 1) == ' ' || s.byte(te - 1) == '\t' || s.byte(te - 1) == '\r') {
-            te -= 1
+        while te > p && (b[te - 1u64] == ' ' || b[te - 1u64] == '\t' || b[te - 1u64] == '\r') {
+            te -= 1u64
         }
-        if te > p && s.byte(te - 1) == '+' {
-            return false
+        if te > p {
+            let last_b = b[te - 1u64]
+            if last_b == '+' {
+                return false
+            }
+            // U+21B5 (↵): E2 86 B5, U+2026 (…): E2 80 A6
+            if last_b == 0xB5u8 && te >= p + 3u64 && b[te - 3u64] == 0xE2u8 && b[te - 2u64] == 0x86u8 {
+                return false
+            }
+            if last_b == 0xA6u8 && te >= p + 3u64 && b[te - 3u64] == 0xE2u8 && b[te - 2u64] == 0x80u8 {
+                return false
+            }
         }
-        // U+21B5 (↵): E2 86 B5
-        if te >= p + 3u64
-            && s.byte(te - 3u64) == 0xE2u8
-            && s.byte(te - 2u64) == 0x86u8
-            && s.byte(te - 1u64) == 0xB5u8
-        {
-            return false
-        }
-        // U+2026 (…): E2 80 A6
-        if te >= p + 3u64
-            && s.byte(te - 3u64) == 0xE2u8
-            && s.byte(te - 2u64) == 0x80u8
-            && s.byte(te - 1u64) == 0xA6u8
-        {
-            return false
-        }
-        p = if e < n { e + 1 } else { n }
+        p = if e < n { e + 1u64 } else { n }
     }
     true
 }
 
-pub fn strip_psql_wrapper(input: str, max_input_bytes: u64) -> str fails { pgclot_core.model.CoreError } {
-    let limit = effective_limit(max_input_bytes)
-    let input_len = input.len()
-    if input_len > limit {
-        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: input_len, limit_bytes: limit }
-    }
-    let text0 = strip_bom(input)
-    if looks_like_complete_json(text0) {
-        return text0
-    }
-    let out = std.text.Builder.new()
+priv fn strip_psql_wrapper_slow(input: str, bom_start: u64) -> str fails { pgclot_core.model.CoreError } {
+    let b: [u8] = input
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n - bom_start)
     let pending_glue = false
     let pending_ellipsis = false
     let awaiting_auto_explain_json = false
     let saw_auto_explain_non_json = false
     let in_json_string = false
     let escaped = false
-    let n = text0.len()
-    let p = 0u64
+    let p = bom_start
     while p < n {
         let e = p
-        while e < n && text0.byte(e) != '\n' {
-            e += 1
+        while e < n && b[e] != '\n' {
+            e += 1u64
         }
-        let line_end = if e > p && text0.byte(e - 1) == '\r' { e - 1 } else { e }
-        let raw: view str = text0[p..line_end]
-        p = if e < n { e + 1 } else { n }
-        let s0 = 0u64
-        let s1 = raw.len()
-        if s1 > s0 && raw.byte(s0) == '|' {
-            s0 += 1
-            if s1 > s0 && raw.byte(s0) == ' ' {
-                s0 += 1
+        let line_end = if e > p && b[e - 1u64] == '\r' { e - 1u64 } else { e }
+        let s0 = p
+        let s1 = line_end
+        p = if e < n { e + 1u64 } else { n }
+
+        if s1 > s0 && b[s0] == '|' {
+            s0 += 1u64
+            if s1 > s0 && b[s0] == ' ' {
+                s0 += 1u64
             }
         } else if s1 >= s0 + 3u64
-            && raw.byte(s0) == 0xE2u8
-            && raw.byte(s0 + 1u64) == 0x94u8
-            && raw.byte(s0 + 2u64) == 0x82u8
+            && b[s0] == 0xE2u8
+            && b[s0 + 1u64] == 0x94u8
+            && b[s0 + 2u64] == 0x82u8
         {
-            s0 += 3
-            if s1 > s0 && raw.byte(s0) == ' ' {
-                s0 += 1
+            s0 += 3u64
+            if s1 > s0 && b[s0] == ' ' {
+                s0 += 1u64
             }
         }
-        if s1 > s0 && raw.byte(s1 - 1) == '|' {
-            s1 -= 1
-            if s1 > s0 && raw.byte(s1 - 1) == ' ' {
-                s1 -= 1
+        if s1 > s0 && b[s1 - 1u64] == '|' {
+            s1 -= 1u64
+            if s1 > s0 && b[s1 - 1u64] == ' ' {
+                s1 -= 1u64
             }
         } else if s1 >= s0 + 3u64
-            && raw.byte(s1 - 3u64) == 0xE2u8
-            && raw.byte(s1 - 2u64) == 0x94u8
-            && raw.byte(s1 - 1u64) == 0x82u8
+            && b[s1 - 3u64] == 0xE2u8
+            && b[s1 - 2u64] == 0x94u8
+            && b[s1 - 1u64] == 0x82u8
         {
-            s1 -= 3
-            if s1 > s0 && raw.byte(s1 - 1) == ' ' {
-                s1 -= 1
+            s1 -= 3u64
+            if s1 > s0 && b[s1 - 1u64] == ' ' {
+                s1 -= 1u64
             }
         }
-        let content: view str = raw[s0..s1]
-        let trimmed = content.trim()
-        if trimmed.len() == 0 {
+
+        // Trim whitespace on [s0..s1] without allocating.
+        let t0 = s0
+        while t0 < s1 && is_json_ws(b[t0]) {
+            t0 += 1u64
+        }
+        let t1 = s1
+        while t1 > t0 && is_json_ws(b[t1 - 1u64]) {
+            t1 -= 1u64
+        }
+        if t0 == t1 {
             continue
         }
-        if trimmed == "QUERY PLAN" {
+        if bytes_eq_lit(b, t0, t1, "QUERY PLAN") {
             continue
         }
-        if is_separator_line(trimmed) {
+        if is_separator_line_bytes(b, t0, t1) {
             continue
         }
-        if is_row_count_footer(trimmed) {
+        if is_row_count_footer_bytes(b, t0, t1) {
             continue
         }
-        if trimmed.starts_with("Time:") {
+        if bytes_starts_with(b, t0, t1, "Time:") {
             continue
         }
-        if is_auto_explain_header(trimmed) {
+        if is_auto_explain_header_bytes(b, t0, t1) {
             awaiting_auto_explain_json = true
             pending_glue = false
             pending_ellipsis = false
             continue
         }
         if awaiting_auto_explain_json {
-            let fc = trimmed.byte(0u64)
+            let fc = b[t0]
             if fc == '{' || fc == '[' {
                 awaiting_auto_explain_json = false
             } else {
@@ -307,50 +380,53 @@ pub fn strip_psql_wrapper(input: str, max_input_bytes: u64) -> str fails { pgclo
                 continue
             }
         }
+        // Fast-reject plain-text EXPLAIN on the very first non-header content line (O(1) instead of O(lines)).
+        if out.len() == 0u64 && b[t0] != '[' && b[t0] != '{' {
+            fail pgclot_core.model.CoreError.PlainTextUnsupported
+        }
+
         // Strip leading U+2026 (…) when continuing a soft-wrapped line.
-        let piece_start = 0u64
+        let piece_start = s0
         let glue_from_ellipsis = false
         if pending_ellipsis {
-            let ls = 0u64
-            while ls < content.len() && (content.byte(ls) == ' ' || content.byte(ls) == '\t') {
+            let ls = s0
+            while ls < s1 && (b[ls] == ' ' || b[ls] == '\t') {
                 ls += 1u64
             }
-            let after_ls: view str = content[ls..content.len()]
-            if starts_with_utf8_3(after_ls, 0xE2u8, 0x80u8, 0xA6u8) {
+            if s1 >= ls + 3u64 && b[ls] == 0xE2u8 && b[ls + 1u64] == 0x80u8 && b[ls + 2u64] == 0xA6u8 {
                 piece_start = ls + 3u64
                 glue_from_ellipsis = true
             }
             pending_ellipsis = false
         }
-        let body: view str = content[piece_start..content.len()]
-        let cend = body.len()
-        // Check trailing U+2026 (…) soft-wrap marker (ignoring trailing padding spaces).
-        let rtrim_end = cend
-        while rtrim_end > 0u64
-            && (body.byte(rtrim_end - 1u64) == ' ' || body.byte(rtrim_end - 1u64) == '\t')
-        {
+
+        let rtrim_end = s1
+        while rtrim_end > piece_start && (b[rtrim_end - 1u64] == ' ' || b[rtrim_end - 1u64] == '\t') {
             rtrim_end -= 1u64
         }
-        let rtrimmed: view str = body[0u64..rtrim_end]
-        let has_ellipsis_end = ends_with_utf8_3(rtrimmed, 0xE2u8, 0x80u8, 0xA6u8)
-        let plus_ascii = !has_ellipsis_end && rtrim_end > 0u64 && body.byte(rtrim_end - 1u64) == '+'
+        let has_ellipsis_end = rtrim_end >= piece_start + 3u64
+            && b[rtrim_end - 3u64] == 0xE2u8
+            && b[rtrim_end - 2u64] == 0x80u8
+            && b[rtrim_end - 1u64] == 0xA6u8
+        let plus_ascii = !has_ellipsis_end && rtrim_end > piece_start && b[rtrim_end - 1u64] == '+'
         let plus_utf8 = !has_ellipsis_end && !plus_ascii
-            && rtrim_end >= 3u64
-            && body.byte(rtrim_end - 3u64) == 0xE2u8
-            && body.byte(rtrim_end - 2u64) == 0x86u8
-            && body.byte(rtrim_end - 1u64) == 0xB5u8
+            && rtrim_end >= piece_start + 3u64
+            && b[rtrim_end - 3u64] == 0xE2u8
+            && b[rtrim_end - 2u64] == 0x86u8
+            && b[rtrim_end - 1u64] == 0xB5u8
         let plus = plus_ascii || plus_utf8
         let cont_len = if plus_utf8 { 3u64 } else { 1u64 }
-        let piece_end = cend
+        let piece_end = s1
         if has_ellipsis_end {
             piece_end = rtrim_end - 3u64
         } else if plus {
             piece_end = rtrim_end - cont_len
             let line_in = in_json_string
             let line_esc = escaped
-            let z = 0u64
-            while z < rtrim_end - cont_len {
-                let zb = body.byte(z)
+            let z = piece_start
+            let zstop = rtrim_end - cont_len
+            while z < zstop {
+                let zb = b[z]
                 if line_in {
                     if line_esc {
                         line_esc = false
@@ -362,146 +438,146 @@ pub fn strip_psql_wrapper(input: str, max_input_bytes: u64) -> str fails { pgclo
                 } else if zb == '"' {
                     line_in = true
                 }
-                z += 1
+                z += 1u64
             }
             if !line_in {
-                while piece_end > 0
-                    && (body.byte(piece_end - 1) == ' ' || body.byte(piece_end - 1) == '\t')
+                while piece_end > piece_start
+                    && (b[piece_end - 1u64] == ' ' || b[piece_end - 1u64] == '\t')
                 {
-                    piece_end -= 1
+                    piece_end -= 1u64
                 }
             }
         }
-        let piece: view str = body[0..piece_end]
         if glue_from_ellipsis {
             pending_glue = false
         } else if pending_glue {
             pending_glue = false
-        } else if out.len() > 0 {
-            out.push_str("\n")
+        } else if out.len() > 0u64 {
+            out.push_byte('\n')
         }
-        let q = 0u64
-        while q < piece.len() {
-            let b = piece.byte(q)
+        let q = piece_start
+        while q < piece_end {
+            let ch = b[q]
             if in_json_string {
                 if escaped {
                     escaped = false
-                } else if b == '\\' {
+                } else if ch == '\\' {
                     escaped = true
-                } else if b == '"' {
+                } else if ch == '"' {
                     in_json_string = false
                 }
-            } else {
-                if b == '"' {
-                    in_json_string = true
-                }
+            } else if ch == '"' {
+                in_json_string = true
             }
-            q += 1
+            q += 1u64
         }
-        out.push_str(piece)
+        out.push_bytes(b[piece_start..piece_end])
         if has_ellipsis_end {
             pending_ellipsis = true
         } else if plus {
             pending_glue = true
         }
     }
-    let cleaned = out.finish()
-    if first_non_space(cleaned) is .None {
+    let out_view = out.view_of()
+    let .Some(fc) = first_non_space_bytes(out_view, 0u64) else {
         if saw_auto_explain_non_json {
             fail pgclot_core.model.CoreError.PlainTextUnsupported
         }
         fail pgclot_core.model.CoreError.EmptyInput
     }
-    let fc_opt = first_non_space(cleaned)
-    if fc_opt is .Some(fc) {
-        let ch = cleaned.byte(fc)
-        if ch != '[' && ch != '{' {
-            fail pgclot_core.model.CoreError.PlainTextUnsupported
-        }
+    let ch = out_view[fc]
+    if ch != '[' && ch != '{' {
+        fail pgclot_core.model.CoreError.PlainTextUnsupported
     }
-    cleaned
+    out.into_str_lossy()
 }
 
-priv fn str_eq_range(json: str, start: u64, end: u64, lit: str) -> bool {
-    if end < start || end - start != lit.len() {
-        return false
+pub fn strip_psql_wrapper(input: str, max_input_bytes: u64) -> str fails { pgclot_core.model.CoreError } {
+    let limit = effective_limit(max_input_bytes)
+    let input_len = input.len()
+    if input_len > limit {
+        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: input_len, limit_bytes: limit }
     }
-    let i = 0u64
-    while i < lit.len() {
-        if json.byte(start + i) != lit.byte(i) {
-            return false
+    let b: [u8] = input
+    let bom = strip_bom_offset(b)
+    if looks_like_complete_json_bytes(b, bom) {
+        if bom == 0u64 {
+            return input.clone()
         }
-        i += 1
+        return input[3u64..input_len].clone()
     }
-    true
+    strip_psql_wrapper_slow(input, bom)?
 }
 
-priv fn extract_qid_value(json: str, colon_pos: u64) -> Option<str> {
-    let n = json.len()
-    let mut_k = colon_pos + 1
-    while mut_k < n && is_json_ws(json.byte(mut_k)) {
-        mut_k += 1
+priv fn extract_qid_value_bytes(json: str, b: [u8], colon_pos: u64) -> Option<str> {
+    let n = b.len()
+    let k = colon_pos + 1u64
+    while k < n && is_json_ws(b[k]) {
+        k += 1u64
     }
-    if mut_k >= n {
+    if k >= n {
         return .None
     }
-    let c = json.byte(mut_k)
+    let c = b[k]
     if c == '"' {
-        let q = mut_k + 1
+        let q = k + 1u64
+        let has_esc = false
         let esc = false
         while q < n {
-            let b = json.byte(q)
+            let ch = b[q]
             if esc {
                 esc = false
-                q += 1
-            } else if b == '\\' {
+                q += 1u64
+            } else if ch == '\\' {
+                has_esc = true
                 esc = true
-                q += 1
-            } else if b == '"' {
-                let raw_tok: view str = json[mut_k..(q + 1)]
-                let decoded = try {
-                    let d = std.json.Doc.parse(raw_tok)?
-                    d.root().as_str()
+                q += 1u64
+            } else if ch == '"' {
+                if !has_esc {
+                    return .Some(json[(k + 1u64)..q].clone())
+                }
+                let at = k
+                let decoded: Option<str> = try {
+                    .Some(std.json.get_str(b, mut at)?)
                 } catch {
                     std.json.Bad { .. } => .None,
                 }
                 return decoded
             } else {
-                q += 1
+                q += 1u64
             }
         }
         return .None
     }
     if c == '-' || (c >= '0' && c <= '9') {
-        let start = mut_k
-        let q = mut_k
-        if q < n && json.byte(q) == '-' {
-            q += 1
+        let start = k
+        let q = k
+        if q < n && b[q] == '-' {
+            q += 1u64
         }
         let digits_start = q
-        while q < n && json.byte(q) >= '0' && json.byte(q) <= '9' {
-            q += 1
+        while q < n && b[q] >= '0' && b[q] <= '9' {
+            q += 1u64
         }
         if q == digits_start {
             return .None
         }
-        // Reject float/scientific or malformed numeric tokens instead of truncating.
         if q < n {
-            let next_b = json.byte(q)
+            let next_b = b[q]
             if !(is_json_ws(next_b) || next_b == ',' || next_b == '}' || next_b == ']') {
                 return .None
             }
         }
-        let out: str = json[start..q].clone()
-        return .Some(out)
+        return .Some(json[start..q].clone())
     }
     .None
 }
 
 pub fn prescan_json_limits(json: str) -> Option<str> fails { pgclot_core.model.CoreError } {
-    let n = json.len()
-    let root_depth: u32 = if first_non_space(json) is .Some(fi) {
-        let c = json.byte(fi)
+    let b: [u8] = json
+    let n = b.len()
+    let root_depth: u32 = if first_non_space_bytes(b, 0u64) is .Some(fi) {
+        let c = b[fi]
         if c == '{' {
             1u32
         } else if c == '[' {
@@ -524,112 +600,519 @@ pub fn prescan_json_limits(json: str) -> Option<str> fails { pgclot_core.model.C
     let root_seen = false
     let qid: Option<str> = .None
     while pos < n {
-        let b = json.byte(pos)
+        let ch = b[pos]
         if in_string {
             if escaped {
                 escaped = false
-                pos += 1
-            } else if b == '\\' {
+                pos += 1u64
+            } else if ch == '\\' {
                 escaped = true
-                pos += 1
-            } else if b == '"' {
+                pos += 1u64
+            } else if ch == '"' {
                 in_string = false
-                if qid is .None && root_depth > 0 && root_active && depth == root_depth {
-                    if str_eq_range(json, str_start, pos, "Query Identifier") {
-                        let k = pos + 1
-                        let ck = k
-                        while ck < n && is_json_ws(json.byte(ck)) {
-                            ck += 1
+                if qid is .None && root_depth > 0u32 && root_active && depth == root_depth {
+                    if bytes_eq_lit(b, str_start, pos, "Query Identifier") {
+                        let ck = pos + 1u64
+                        while ck < n && is_json_ws(b[ck]) {
+                            ck += 1u64
                         }
-                        if ck < n && json.byte(ck) == ':' {
-                            let v = extract_qid_value(json, ck)
-                            if v is .Some(vs) {
+                        if ck < n && b[ck] == ':' {
+                            if extract_qid_value_bytes(json, b, ck) is .Some(vs) {
                                 qid = .Some(vs)
                             }
                         }
                     }
                 }
-                pos += 1
+                pos += 1u64
             } else {
-                if b == '\n' {
-                    line += 1
+                if ch == '\n' {
+                    line += 1u32
                 }
-                pos += 1
+                pos += 1u64
             }
-        } else if b == '"' {
+        } else if ch == '"' {
             in_string = true
             escaped = false
-            str_start = pos + 1
-            pos += 1
-        } else if b == '{' || b == '[' {
-            let nd = depth + 1
+            str_start = pos + 1u64
+            pos += 1u64
+        } else if ch == '{' || ch == '[' {
+            let nd = depth + 1u32
             if nd > pgclot_core.model.MAX_JSON_DEPTH {
                 fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_JSON_DEPTH }
             }
             depth = nd
-            container_count += 1
-            value_count += 1
+            container_count += 1u64
+            value_count += 1u64
             if container_count > pgclot_core.model.MAX_JSON_CONTAINERS
                 || value_count > pgclot_core.model.MAX_JSON_VALUES
             {
                 fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
             }
-            if b == '{' && root_depth > 0 && depth == root_depth && !root_seen {
+            if ch == '{' && root_depth > 0u32 && depth == root_depth && !root_seen {
                 root_active = true
                 root_seen = true
             }
-            pos += 1
-        } else if b == '}' || b == ']' {
-            if depth == 0 {
+            pos += 1u64
+        } else if ch == '}' || ch == ']' {
+            if depth == 0u32 {
                 fail pgclot_core.model.CoreError.InvalidJson {
                     line,
                     byte: pos,
                     message: "unexpected closing bracket",
                 }
             }
-            depth -= 1
-            if root_depth > 0 && depth < root_depth {
+            depth -= 1u32
+            if root_depth > 0u32 && depth < root_depth {
                 root_active = false
             }
-            pos += 1
-        } else if b == ',' {
-            value_count += 1
+            pos += 1u64
+        } else if ch == ',' {
+            value_count += 1u64
             if value_count > pgclot_core.model.MAX_JSON_VALUES {
                 fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
             }
-            pos += 1
+            pos += 1u64
         } else {
-            if b == '\n' {
-                line += 1
+            if ch == '\n' {
+                line += 1u32
             }
-            pos += 1
+            pos += 1u64
         }
     }
     qid
 }
 
+// ---------------------------------------------------------------------------
+// Single-pass streaming RFC 8259 JSON parser over [u8]
+// ---------------------------------------------------------------------------
+
 priv fn invalid_msg(message: str) -> pgclot_core.model.CoreError {
     pgclot_core.model.CoreError.InvalidJson { line: 0u32, byte: 0u64, message: message.clone() }
 }
 
-priv fn field_str(v: Option<std.json.DocNode>) -> Option<str> {
-    let .Some(n) = v else { return .None }
-    if n.is_null() {
-        return .None
+@cold
+priv fn error_at(src: [u8], pos: u64, message: str) -> pgclot_core.model.CoreError {
+    let stop = if pos < src.len() { pos } else { src.len() }
+    let line = 1u32
+    let i = 0u64
+    while i < stop {
+        if src[i] == '\n' {
+            line += 1u32
+        }
+        i += 1u64
     }
-    n.as_str()
+    pgclot_core.model.CoreError.InvalidJson { line, byte: pos, message: message.clone() }
 }
 
-priv fn opt_str(n: std.json.DocNode, key: str) -> Option<str> {
-    field_str(n.get(key))
+@inline(always)
+priv fn skip_ws(src: [u8], mut st: JState) {
+    let n = src.len()
+    let p = st.pos
+    while p < n && is_json_ws(src[p]) {
+        p += 1u64
+    }
+    st.pos = p
 }
 
-priv fn field_f64(v: Option<std.json.DocNode>) -> Option<f64> {
-    let .Some(n) = v else { return .None }
-    if n.is_null() {
-        return .None
+@inline(always)
+priv fn enter_container(src: [u8], mut st: JState, open: u8) fails { pgclot_core.model.CoreError } {
+    if st.pos >= src.len() || src[st.pos] != open {
+        fail error_at(src, st.pos, "unexpected token")
     }
-    match n.as_f64() {
+    let nd = st.depth + 1u32
+    if nd > pgclot_core.model.MAX_JSON_DEPTH {
+        fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_JSON_DEPTH }
+    }
+    st.depth = nd
+    st.containers += 1u64
+    st.values += 1u64
+    if st.containers > pgclot_core.model.MAX_JSON_CONTAINERS
+        || st.values > pgclot_core.model.MAX_JSON_VALUES
+    {
+        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+    }
+    st.pos += 1u64
+}
+
+@inline(always)
+priv fn count_comma(mut st: JState) fails { pgclot_core.model.CoreError } {
+    st.values += 1u64
+    if st.values > pgclot_core.model.MAX_JSON_VALUES {
+        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+    }
+}
+
+@inline(always)
+priv fn expect_colon(src: [u8], mut st: JState) fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let p = st.pos
+    if p < n && src[p] == ':' {
+        let p1 = p + 1u64
+        if p1 < n && src[p1] > ' ' {
+            st.pos = p1
+            return
+        }
+        st.pos = p1
+        skip_ws(src, mut st)
+        return
+    }
+    expect_colon_slow(src, mut st)?
+}
+
+@cold
+priv fn expect_colon_slow(src: [u8], mut st: JState) fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    if st.pos >= src.len() || src[st.pos] != ':' {
+        fail error_at(src, st.pos, "expected ':'")
+    }
+    st.pos += 1u64
+    skip_ws(src, mut st)
+}
+
+// 8-byte SWAR scan for the first `"`, `\`, or ASCII control byte (< 0x20) in `src[from..]`.
+@inline(always)
+@overflow(wrap)
+priv fn scan_plain_str_end(src: [u8], from: u64) -> u64 {
+    let n = src.len()
+    let i = from
+    while i + 8u64 <= n {
+        let w = std.bytes.load_u64_le(src, i)
+        let xq = w ^ 0x2222222222222222u64
+        let xb = w ^ 0x5c5c5c5c5c5c5c5cu64
+        let mq = (xq - 0x0101010101010101u64) & (xq ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+        let mb = (xb - 0x0101010101010101u64) & (xb ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+        let mc = (w - 0x2020202020202020u64) & (w ^ 0xffffffffffffffffu64) & 0x8080808080808080u64
+        let m = mq | mb | mc
+        if m != 0u64 {
+            return i + (std.u64.trailing_zeros(m) >> 3u64)
+        }
+        i += 8u64
+    }
+    while i < n {
+        let ch = src[i]
+        if ch == '"' || ch == '\\' || ch < 0x20u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+@cold
+priv fn decode_escaped_str(src: [u8], start: u64, mut st: JState) -> str fails { pgclot_core.model.CoreError } {
+    let at = start
+    let decoded = try {
+        std.json.get_str(src, mut at)?
+    } catch {
+        e => {
+            let loc = e.location(src)
+            fail pgclot_core.model.CoreError.InvalidJson {
+                line: loc.line.to_u32(),
+                byte: loc.offset,
+                message: e.format(),
+            }
+        },
+    }
+    st.pos = at
+    decoded
+}
+
+priv fn read_str_val(text: str, src: [u8], mut st: JState) -> str fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let start = st.pos
+    if start >= n || src[start] != '"' {
+        fail error_at(src, start, "expected string")
+    }
+    let body = start + 1u64
+    let i = scan_plain_str_end(src, body)
+    if i < n {
+        let ch = src[i]
+        if ch == '"' {
+            st.pos = i + 1u64
+            return text[body..i].clone()
+        }
+        if ch == '\\' {
+            return decode_escaped_str(src, start, mut st)?
+        }
+        fail error_at(src, i, "unescaped control character in string")
+    }
+    fail error_at(src, start, "unterminated string")
+}
+
+// Reads an object key; returns `(is_raw_slice, k0, k1)`.
+// If `is_raw_slice` is true, key bytes are `src[k0..k1]`; else key bytes are `scratch` as `[u8]`.
+@inline(always)
+priv fn read_key_span(
+    src: [u8],
+    mut st: JState,
+    mut scratch: str,
+) -> (bool, u64, u64) fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let start = st.pos
+    if start >= n || src[start] != '"' {
+        fail error_at(src, start, "expected object key string")
+    }
+    let body = start + 1u64
+    let i = scan_plain_str_end(src, body)
+    if i < n && src[i] == '"' {
+        st.pos = i + 1u64
+        return (true, body, i)
+    }
+    read_key_span_slow(src, start, i, mut st, mut scratch)?
+}
+
+@cold
+priv fn read_key_span_slow(
+    src: [u8],
+    start: u64,
+    stop: u64,
+    mut st: JState,
+    mut scratch: str,
+) -> (bool, u64, u64) fails { pgclot_core.model.CoreError } {
+    if stop >= src.len() {
+        fail error_at(src, start, "unterminated string")
+    }
+    if src[stop] == '\\' {
+        scratch = decode_escaped_str(src, start, mut st)?
+        return (false, 0u64, scratch.len())
+    }
+    fail error_at(src, stop, "unescaped control character in string")
+}
+
+priv fn skip_string(src: [u8], mut st: JState) fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let start = st.pos
+    let i = scan_plain_str_end(src, start + 1u64)
+    if i < n {
+        let ch = src[i]
+        if ch == '"' {
+            st.pos = i + 1u64
+            return
+        }
+        if ch == '\\' {
+            let _ = decode_escaped_str(src, start, mut st)?
+            return
+        }
+        fail error_at(src, i, "unescaped control character in string")
+    }
+    fail error_at(src, start, "unterminated string")
+}
+
+priv fn skip_number(src: [u8], mut st: JState) fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let i = st.pos
+    if i < n && src[i] == '-' {
+        i += 1u64
+    }
+    if i >= n {
+        fail error_at(src, st.pos, "invalid number")
+    }
+    if src[i] == '0' {
+        i += 1u64
+        if i < n && src[i] >= '0' && src[i] <= '9' {
+            fail error_at(src, i, "leading zero in number")
+        }
+    } else if src[i] >= '1' && src[i] <= '9' {
+        i += 1u64
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            i += 1u64
+        }
+    } else {
+        fail error_at(src, i, "invalid number")
+    }
+    if i < n && src[i] == '.' {
+        i += 1u64
+        let fstart = i
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            i += 1u64
+        }
+        if i == fstart {
+            fail error_at(src, i, "invalid fractional number")
+        }
+    }
+    if i < n && (src[i] == 'e' || src[i] == 'E') {
+        i += 1u64
+        if i < n && (src[i] == '+' || src[i] == '-') {
+            i += 1u64
+        }
+        let estart = i
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            i += 1u64
+        }
+        if i == estart {
+            fail error_at(src, i, "invalid exponent in number")
+        }
+    }
+    st.pos = i
+}
+
+priv fn skip_literal(src: [u8], mut st: JState) fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let p = st.pos
+    if p + 4u64 <= n && src[p] == 't' && src[p + 1u64] == 'r' && src[p + 2u64] == 'u' && src[p + 3u64] == 'e' {
+        st.pos = p + 4u64
+        return
+    }
+    if p + 5u64 <= n && src[p] == 'f' && src[p + 1u64] == 'a' && src[p + 2u64] == 'l' && src[p + 3u64] == 's' && src[p + 4u64] == 'e' {
+        st.pos = p + 5u64
+        return
+    }
+    if p + 4u64 <= n && src[p] == 'n' && src[p + 1u64] == 'u' && src[p + 2u64] == 'l' && src[p + 3u64] == 'l' {
+        st.pos = p + 4u64
+        return
+    }
+    fail error_at(src, p, "invalid JSON literal")
+}
+
+// Iterative RFC 8259 value skipper (never overflows stack, enforces depth/container/value limits).
+priv fn skip_value(src: [u8], mut st: JState) fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n {
+        fail error_at(src, st.pos, "unexpected end of JSON")
+    }
+    let b0 = src[st.pos]
+    // Fast scalar path (no Vec allocation for strings/numbers/bools/null).
+    if b0 == '"' {
+        skip_string(src, mut st)?
+        return
+    }
+    if b0 == '-' || (b0 >= '0' && b0 <= '9') {
+        skip_number(src, mut st)?
+        return
+    }
+    if b0 == 't' || b0 == 'f' || b0 == 'n' {
+        skip_literal(src, mut st)?
+        return
+    }
+    // Container stack: 0 = array, 1 = object.
+    let stack: Vec<u8> = std.Vec.with_capacity(16u64)
+    let expect_value = true
+    while true {
+        if expect_value {
+            skip_ws(src, mut st)
+            if st.pos >= n {
+                fail error_at(src, st.pos, "unexpected end of JSON")
+            }
+            let c = src[st.pos]
+            if c == '{' {
+                enter_container(src, mut st, '{')?
+                skip_ws(src, mut st)
+                if st.pos < n && src[st.pos] == '}' {
+                    st.pos += 1u64
+                    st.depth -= 1u32
+                    expect_value = false
+                } else {
+                    stack.push(1u8)
+                    if st.pos >= n || src[st.pos] != '"' {
+                        fail error_at(src, st.pos, "expected object key")
+                    }
+                    skip_string(src, mut st)?
+                    expect_colon(src, mut st)?
+                    expect_value = true
+                }
+            } else if c == '[' {
+                enter_container(src, mut st, '[')?
+                skip_ws(src, mut st)
+                if st.pos < n && src[st.pos] == ']' {
+                    st.pos += 1u64
+                    st.depth -= 1u32
+                    expect_value = false
+                } else {
+                    stack.push(0u8)
+                    expect_value = true
+                }
+            } else if c == '"' {
+                skip_string(src, mut st)?
+                expect_value = false
+            } else if c == '-' || (c >= '0' && c <= '9') {
+                skip_number(src, mut st)?
+                expect_value = false
+            } else if c == 't' || c == 'f' || c == 'n' {
+                skip_literal(src, mut st)?
+                expect_value = false
+            } else {
+                fail error_at(src, st.pos, "unexpected character in JSON")
+            }
+        } else {
+            if stack.len() == 0u64 {
+                return
+            }
+            skip_ws(src, mut st)
+            if st.pos >= n {
+                fail error_at(src, st.pos, "unterminated container")
+            }
+            let kind = stack[stack.len() - 1u64]
+            let c = src[st.pos]
+            if kind == 0u8 {
+                if c == ']' {
+                    st.pos += 1u64
+                    st.depth -= 1u32
+                    let _ = stack.pop() ?? 0u8
+                } else if c == ',' {
+                    st.pos += 1u64
+                    count_comma(mut st)?
+                    expect_value = true
+                } else {
+                    fail error_at(src, st.pos, "expected ',' or ']'")
+                }
+            } else {
+                if c == '}' {
+                    st.pos += 1u64
+                    st.depth -= 1u32
+                    let _ = stack.pop() ?? 0u8
+                } else if c == ',' {
+                    st.pos += 1u64
+                    count_comma(mut st)?
+                    skip_ws(src, mut st)
+                    if st.pos >= n || src[st.pos] != '"' {
+                        fail error_at(src, st.pos, "expected object key")
+                    }
+                    skip_string(src, mut st)?
+                    expect_colon(src, mut st)?
+                    expect_value = true
+                } else {
+                    fail error_at(src, st.pos, "expected ',' or '}'")
+                }
+            }
+        }
+    }
+}
+
+priv fn read_opt_str(text: str, src: [u8], mut st: JState) -> Option<str> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    if st.pos < src.len() && src[st.pos] == '"' {
+        return .Some(read_str_val(text, src, mut st)?)
+    }
+    skip_value(src, mut st)?
+    .None
+}
+
+priv fn read_opt_bool(src: [u8], mut st: JState) -> Option<bool> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    let p = st.pos
+    if p + 4u64 <= n && src[p] == 't' && src[p + 1u64] == 'r' && src[p + 2u64] == 'u' && src[p + 3u64] == 'e' {
+        st.pos = p + 4u64
+        return .Some(true)
+    }
+    if p + 5u64 <= n && src[p] == 'f' && src[p + 1u64] == 'a' && src[p + 2u64] == 'l' && src[p + 3u64] == 's' && src[p + 4u64] == 'e' {
+        st.pos = p + 5u64
+        return .Some(false)
+    }
+    skip_value(src, mut st)?
+    .None
+}
+
+@cold
+priv fn parse_f64_slow(text: str, start: u64, end: u64) -> Option<f64> {
+    let tok: view str = text[start..end]
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(tok)?)
+    } catch {
+        std.Malformed => .None,
+    }
+    match parsed {
         .Some(f) => {
             if !f.is_finite() {
                 .None
@@ -643,39 +1126,288 @@ priv fn field_f64(v: Option<std.json.DocNode>) -> Option<f64> {
     }
 }
 
-priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
-    field_f64(n.get(key))
+@cold
+priv fn parse_u64_slow(text: str, start: u64, end: u64) -> Option<u64> {
+    let tok: view str = text[start..end]
+    let parsed: Option<f64> = try {
+        .Some(std.num.parse_f64(tok)?)
+    } catch {
+        std.Malformed => .None,
+    }
+    match parsed {
+        .Some(f) => {
+            if f.is_finite() && f >= 0.0 && f == f.trunc() && f < 18446744073709551616.0 {
+                .Some(f.to_u64())
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
 }
 
-priv fn field_u64(v: Option<std.json.DocNode>) -> Option<u64> {
-    let .Some(n) = v else { return .None }
-    if n.is_null() {
+// Reads a non-negative finite f64 (negative values clamped to 0.0; non-number/null -> .None).
+// Uses exact IEEE-754 Clinger fast-path for mantissa < 2^53 and frac <= 22 without exponents.
+@overflow(wrap)
+priv fn read_opt_f64(text: str, src: [u8], mut st: JState) -> Option<f64> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    let start = st.pos
+    if start >= n {
+        fail error_at(src, start, "unexpected end of JSON")
+    }
+    let b0 = src[start]
+    if b0 != '-' && (b0 - '0') > 9u8 {
+        skip_value(src, mut st)?
         return .None
     }
-    match n.as_u64() {
-        .Some(x) => .Some(x),
-        .None => match n.as_i64() {
-            .Some(i) => if i >= 0 { .Some(i.to_u64()) } else { .None },
-            .None => match n.as_f64() {
-                .Some(f) => {
-                    if f.is_finite() && f >= 0.0 && f == f.trunc() && f < 18446744073709551616.0 {
-                        .Some(f.to_u64())
-                    } else {
-                        .None
-                    }
-                },
-                .None => .None,
-            },
-        },
+    let i = start
+    let neg = false
+    if b0 == '-' {
+        neg = true
+        i += 1u64
+        if i >= n {
+            fail error_at(src, start, "invalid number")
+        }
     }
+    let mant = 0u64
+    let overflow_sig = false
+    let c0 = src[i]
+    if c0 == '0' {
+        i += 1u64
+        if i < n {
+            let nxt = src[i]
+            if nxt != '.' && (nxt - '0') > 9u8 && (nxt | 0x20u8) != 'e' {
+                st.pos = i
+                return .Some(0.0)
+            }
+            if (nxt - '0') <= 9u8 {
+                fail error_at(src, i, "leading zero in number")
+            }
+        } else {
+            st.pos = i
+            return .Some(0.0)
+        }
+    } else if (c0 - '1') <= 8u8 {
+        mant = (c0 - '0').to_u64()
+        i += 1u64
+        while i < n {
+            let d = src[i] - '0'
+            if d > 9u8 {
+                break
+            }
+            if mant < 900_719_925_474_099u64 {
+                mant = mant * 10u64 + d.to_u64()
+            } else {
+                overflow_sig = true
+            }
+            i += 1u64
+        }
+    } else {
+        fail error_at(src, i, "invalid number")
+    }
+    let frac_digits = 0u32
+    if i < n && src[i] == '.' {
+        i += 1u64
+        let fstart = i
+        while i < n {
+            let d = src[i] - '0'
+            if d > 9u8 {
+                break
+            }
+            if mant < 900_719_925_474_099u64 {
+                mant = mant * 10u64 + d.to_u64()
+            } else {
+                overflow_sig = true
+            }
+            frac_digits += 1u32
+            i += 1u64
+        }
+        if i == fstart {
+            fail error_at(src, i, "invalid fractional number")
+        }
+    }
+    let has_exp = false
+    if i < n && (src[i] | 0x20u8) == 'e' {
+        has_exp = true
+        i += 1u64
+        if i < n && (src[i] == '+' || src[i] == '-') {
+            i += 1u64
+        }
+        let estart = i
+        while i < n && (src[i] - '0') <= 9u8 {
+            i += 1u64
+        }
+        if i == estart {
+            fail error_at(src, i, "invalid exponent in number")
+        }
+    }
+    st.pos = i
+    if !has_exp && !overflow_sig && frac_digits <= 22u32 {
+        if neg || mant == 0u64 {
+            return .Some(0.0)
+        }
+        if frac_digits == 0u32 {
+            return .Some(mant.to_f64())
+        }
+        return .Some(mant.to_f64() / POW10_F64[frac_digits.to_u64()])
+    }
+    parse_f64_slow(text, start, i)
 }
 
-priv fn opt_u64(n: std.json.DocNode, key: str) -> Option<u64> {
-    field_u64(n.get(key))
+@overflow(wrap)
+priv fn read_opt_u64(text: str, src: [u8], mut st: JState) -> Option<u64> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    let start = st.pos
+    if start >= n {
+        fail error_at(src, start, "unexpected end of JSON")
+    }
+    let b0 = src[start]
+    if b0 == '0' {
+        let i1 = start + 1u64
+        if i1 < n {
+            let nxt = src[i1]
+            if nxt != '.' && (nxt - '0') > 9u8 && (nxt | 0x20u8) != 'e' {
+                st.pos = i1
+                return .Some(0u64)
+            }
+            if (nxt - '0') <= 9u8 {
+                fail error_at(src, i1, "leading zero in number")
+            }
+        } else {
+            st.pos = i1
+            return .Some(0u64)
+        }
+    } else if (b0 - '1') <= 8u8 {
+        let acc = (b0 - '0').to_u64()
+        let overflow = false
+        let i = start + 1u64
+        while i < n {
+            let d = src[i] - '0'
+            if d > 9u8 {
+                break
+            }
+            let du = d.to_u64()
+            if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && du > 5u64) {
+                overflow = true
+            } else {
+                acc = acc * 10u64 + du
+            }
+            i += 1u64
+        }
+        if !overflow && (i >= n || (src[i] != '.' && (src[i] | 0x20u8) != 'e')) {
+            st.pos = i
+            return .Some(acc)
+        }
+        return read_opt_u64_tail(text, src, mut st, start, i, false, acc, overflow)?
+    } else if b0 != '-' {
+        skip_value(src, mut st)?
+        return .None
+    }
+    read_opt_u64_general(text, src, mut st, start)?
 }
 
-priv fn field_u32(v: Option<std.json.DocNode>) -> Option<u32> {
-    match field_u64(v) {
+@cold
+@overflow(wrap)
+priv fn read_opt_u64_tail(
+    text: str,
+    src: [u8],
+    mut st: JState,
+    start: u64,
+    start_i: u64,
+    neg: bool,
+    acc: u64,
+    overflow: bool,
+) -> Option<u64> fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let i = start_i
+    let has_frac_or_exp = false
+    if i < n && src[i] == '.' {
+        has_frac_or_exp = true
+        i += 1u64
+        let fstart = i
+        while i < n && (src[i] - '0') <= 9u8 {
+            i += 1u64
+        }
+        if i == fstart {
+            fail error_at(src, i, "invalid fractional number")
+        }
+    }
+    if i < n && (src[i] | 0x20u8) == 'e' {
+        has_frac_or_exp = true
+        i += 1u64
+        if i < n && (src[i] == '+' || src[i] == '-') {
+            i += 1u64
+        }
+        let estart = i
+        while i < n && (src[i] - '0') <= 9u8 {
+            i += 1u64
+        }
+        if i == estart {
+            fail error_at(src, i, "invalid exponent in number")
+        }
+    }
+    st.pos = i
+    if !neg && !has_frac_or_exp && !overflow {
+        return .Some(acc)
+    }
+    if neg {
+        return .None
+    }
+    parse_u64_slow(text, start, i)
+}
+
+@cold
+@overflow(wrap)
+priv fn read_opt_u64_general(
+    text: str,
+    src: [u8],
+    mut st: JState,
+    start: u64,
+) -> Option<u64> fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let i = start
+    let neg = false
+    if src[i] == '-' {
+        neg = true
+        i += 1u64
+        if i >= n {
+            fail error_at(src, start, "invalid number")
+        }
+    }
+    let acc = 0u64
+    let overflow = false
+    let c0 = src[i]
+    if c0 == '0' {
+        i += 1u64
+        if i < n && (src[i] - '0') <= 9u8 {
+            fail error_at(src, i, "leading zero in number")
+        }
+    } else if (c0 - '1') <= 8u8 {
+        acc = (c0 - '0').to_u64()
+        i += 1u64
+        while i < n {
+            let d = src[i] - '0'
+            if d > 9u8 {
+                break
+            }
+            let du = d.to_u64()
+            if acc > 1844674407370955161u64 || (acc == 1844674407370955161u64 && du > 5u64) {
+                overflow = true
+            } else {
+                acc = acc * 10u64 + du
+            }
+            i += 1u64
+        }
+    } else {
+        fail error_at(src, i, "invalid number")
+    }
+    read_opt_u64_tail(text, src, mut st, start, i, neg, acc, overflow)?
+}
+
+priv fn read_opt_u32(text: str, src: [u8], mut st: JState) -> Option<u32> fails { pgclot_core.model.CoreError } {
+    match read_opt_u64(text, src, mut st)? {
         .Some(x) => {
             let max32 = std.u32.MAX.to_u64()
             if x > max32 { .Some(std.u32.MAX) } else { .Some(x.to_u32()) }
@@ -684,212 +1416,376 @@ priv fn field_u32(v: Option<std.json.DocNode>) -> Option<u32> {
     }
 }
 
-
-priv fn field_bool(v: Option<std.json.DocNode>) -> Option<bool> {
-    let .Some(n) = v else { return .None }
-    if n.is_null() {
+priv fn read_opt_str_array(text: str, src: [u8], mut st: JState) -> Option<Vec<str>> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '[' {
+        skip_value(src, mut st)?
         return .None
     }
-    n.as_bool()
-}
-
-priv fn opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
-    field_bool(n.get(key))
-}
-
-priv fn req_field_str(v: Option<std.json.DocNode>) -> str fails { pgclot_core.model.CoreError } {
-    let .Some(n) = v else {
-        fail invalid_msg("missing required field")
-    }
-    if n.is_null() {
-        fail invalid_msg("required field is not a string")
-    }
-    let .Some(s) = n.as_str() else {
-        fail invalid_msg("required field is not a string")
-    }
-    s
-}
-
-
-priv fn field_str_array(v: Option<std.json.DocNode>) -> Option<Vec<str>> {
-    let .Some(n) = v else { return .None }
-    if n.is_null() || !n.is_array() {
-        return .None
-    }
+    enter_container(src, mut st, '[')?
     let out: Vec<str> = []
-    let it = n.elems()
-    while it.next(n) is .Some(e) {
-        out.push(e.as_str() ?? "")
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == ']' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return .Some(out)
+    }
+    while true {
+        let s = read_opt_str(text, src, mut st)? ?? ""
+        out.push(s)
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated array")
+        }
+        if src[st.pos] == ']' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            return .Some(out)
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or ']'")
+        }
     }
     .Some(out)
 }
 
-priv fn opt_str_array(n: std.json.DocNode, key: str) -> Option<Vec<str>> {
-    field_str_array(n.get(key))
+priv fn read_opt_qid(text: str, src: [u8], mut st: JState) -> Option<str> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    let start = st.pos
+    if start >= n {
+        fail error_at(src, start, "unexpected end of JSON")
+    }
+    let b0 = src[start]
+    if b0 == '"' {
+        return .Some(read_str_val(text, src, mut st)?)
+    }
+    if b0 == '-' || (b0 >= '0' && b0 <= '9') {
+        skip_number(src, mut st)?
+        let end = st.pos
+        // Reject float/scientific values (e.g. 123.45) to preserve lossless integer QID semantics.
+        let i = start
+        while i < end {
+            let c = src[i]
+            if c == '.' || c == 'e' || c == 'E' {
+                return .None
+            }
+            i += 1u64
+        }
+        return .Some(text[start..end].clone())
+    }
+    skip_value(src, mut st)?
+    .None
 }
 
-priv fn has_value(v: Option<std.json.DocNode>) -> bool {
-    match v {
-        .Some(n) => !n.is_null(),
-        .None => false,
+// ---------------------------------------------------------------------------
+// Sort & Incremental Sort helpers
+// ---------------------------------------------------------------------------
+
+priv struct SortState {
+    method: Option<str>,
+    space_type: Option<str>,
+    space_kb: Option<u64>,
+}
+
+priv struct IncSortGroupParsed {
+    has_disk: bool,
+    disk_kb: u64,
+    has_mem: bool,
+    mem_kb: u64,
+    flat_space_type: Option<str>,
+    flat_space_used: Option<u64>,
+    methods: Option<Vec<str>>,
+}
+
+priv fn empty_inc_sort_group() -> IncSortGroupParsed {
+    IncSortGroupParsed {
+        has_disk: false,
+        disk_kb: 0u64,
+        has_mem: false,
+        mem_kb: 0u64,
+        flat_space_type: .None,
+        flat_space_used: .None,
+        methods: .None,
     }
 }
 
-priv fn has_non_null_key(n: std.json.DocNode, key: str) -> bool {
-    has_value(n.get(key))
-}
-
-priv fn has_buffer_keys(n: std.json.DocNode) -> bool {
-    has_non_null_key(n, "Shared Hit Blocks") || has_non_null_key(n, "Shared Read Blocks")
-        || has_non_null_key(n, "Shared Dirtied Blocks") || has_non_null_key(n, "Shared Written Blocks")
-        || has_non_null_key(n, "Local Hit Blocks") || has_non_null_key(n, "Local Read Blocks")
-        || has_non_null_key(n, "Local Dirtied Blocks") || has_non_null_key(n, "Local Written Blocks")
-        || has_non_null_key(n, "Temp Read Blocks") || has_non_null_key(n, "Temp Written Blocks")
-}
-
-priv fn has_io_keys(n: std.json.DocNode) -> bool {
-    has_non_null_key(n, "Shared I/O Read Time") || has_non_null_key(n, "Shared I/O Write Time")
-        || has_non_null_key(n, "Local I/O Read Time") || has_non_null_key(n, "Local I/O Write Time")
-        || has_non_null_key(n, "I/O Read Time") || has_non_null_key(n, "I/O Write Time")
-        || has_non_null_key(n, "Temp I/O Read Time") || has_non_null_key(n, "Temp I/O Write Time")
-}
-
-priv fn has_wal_keys(n: std.json.DocNode) -> bool {
-    has_non_null_key(n, "WAL Records") || has_non_null_key(n, "WAL FPI")
-        || has_non_null_key(n, "WAL Bytes")
-}
-
-priv fn parse_wal(n: std.json.DocNode) -> pgclot_core.model.WalStats {
-    pgclot_core.model.WalStats {
-        records: opt_u64(n, "WAL Records") ?? 0,
-        fpi: opt_u64(n, "WAL FPI") ?? 0,
-        bytes: opt_u64(n, "WAL Bytes") ?? 0,
+priv fn parse_sort_space_subobj(text: str, src: [u8], mut st: JState) -> Option<u64> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        skip_value(src, mut st)?
+        return .None
+    }
+    enter_container(src, mut st, '{')?
+    let peak: Option<u64> = .None
+    let avg: Option<u64> = .None
+    let scratch: str = ""
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return .Some(0u64)
+    }
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        expect_colon(src, mut st)?
+        if bytes_eq_lit(kb, 0u64, kb.len(), "Peak Sort Space Used") {
+            peak = read_opt_u64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Average Sort Space Used") {
+            avg = read_opt_u64(text, src, mut st)?
+        } else {
+            skip_value(src, mut st)?
+        }
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
+    }
+    match peak {
+        .Some(v) => .Some(v),
+        .None => .Some(avg ?? 0u64),
     }
 }
 
-priv struct NodeFields {
-    node_type: Option<std.json.DocNode>,
-    parent_relationship: Option<std.json.DocNode>,
-    subplan_name: Option<std.json.DocNode>,
-    cte_name: Option<std.json.DocNode>,
-    relation_name: Option<std.json.DocNode>,
-    schema: Option<std.json.DocNode>,
-    alias: Option<std.json.DocNode>,
-    index_name: Option<std.json.DocNode>,
-    parallel_aware: Option<std.json.DocNode>,
-    single_copy: Option<std.json.DocNode>,
-    startup_cost: Option<std.json.DocNode>,
-    total_cost: Option<std.json.DocNode>,
-    plan_rows: Option<std.json.DocNode>,
-    plan_width: Option<std.json.DocNode>,
-    actual_startup_time: Option<std.json.DocNode>,
-    actual_total_time: Option<std.json.DocNode>,
-    actual_rows: Option<std.json.DocNode>,
-    actual_loops: Option<std.json.DocNode>,
-    workers_planned: Option<std.json.DocNode>,
-    workers_launched: Option<std.json.DocNode>,
-    workers: Option<std.json.DocNode>,
-    plans: Option<std.json.DocNode>,
-    worker_number: Option<std.json.DocNode>,
-    shared_hit: Option<std.json.DocNode>,
-    shared_read: Option<std.json.DocNode>,
-    shared_dirtied: Option<std.json.DocNode>,
-    shared_written: Option<std.json.DocNode>,
-    local_hit: Option<std.json.DocNode>,
-    local_read: Option<std.json.DocNode>,
-    local_dirtied: Option<std.json.DocNode>,
-    local_written: Option<std.json.DocNode>,
-    temp_read: Option<std.json.DocNode>,
-    temp_written: Option<std.json.DocNode>,
-    shared_io_read: Option<std.json.DocNode>,
-    shared_io_write: Option<std.json.DocNode>,
-    local_io_read: Option<std.json.DocNode>,
-    local_io_write: Option<std.json.DocNode>,
-    io_read: Option<std.json.DocNode>,
-    io_write: Option<std.json.DocNode>,
-    temp_io_read: Option<std.json.DocNode>,
-    temp_io_write: Option<std.json.DocNode>,
-    wal_records: Option<std.json.DocNode>,
-    wal_fpi: Option<std.json.DocNode>,
-    wal_bytes: Option<std.json.DocNode>,
-    filter: Option<std.json.DocNode>,
-    index_cond: Option<std.json.DocNode>,
-    hash_cond: Option<std.json.DocNode>,
-    merge_cond: Option<std.json.DocNode>,
-    join_filter: Option<std.json.DocNode>,
-    recheck_cond: Option<std.json.DocNode>,
-    one_time_filter: Option<std.json.DocNode>,
-    sort_key: Option<std.json.DocNode>,
-    group_key: Option<std.json.DocNode>,
-    cache_key: Option<std.json.DocNode>,
-    function_call: Option<std.json.DocNode>,
-    output: Option<std.json.DocNode>,
-    rows_removed_by_filter: Option<std.json.DocNode>,
-    rows_removed_by_join_filter: Option<std.json.DocNode>,
-    rows_removed_by_index_recheck: Option<std.json.DocNode>,
-    sort_method: Option<std.json.DocNode>,
-    sort_space_type: Option<std.json.DocNode>,
-    sort_space_used: Option<std.json.DocNode>,
-    full_sort_groups: Option<std.json.DocNode>,
-    pre_sorted_groups: Option<std.json.DocNode>,
-    hash_batches: Option<std.json.DocNode>,
-    lossy_heap_blocks: Option<std.json.DocNode>,
-    heap_fetches: Option<std.json.DocNode>,
-    subplans_removed: Option<std.json.DocNode>,
-    join_type: Option<std.json.DocNode>,
-    strategy: Option<std.json.DocNode>,
-    scan_direction: Option<std.json.DocNode>,
-    partial_mode: Option<std.json.DocNode>,
-    has_buffers: bool,
-    has_io: bool,
+priv fn parse_inc_sort_group_obj(
+    text: str,
+    src: [u8],
+    mut st: JState,
+) -> Option<IncSortGroupParsed> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        skip_value(src, mut st)?
+        return .None
+    }
+    enter_container(src, mut st, '{')?
+    let g = empty_inc_sort_group()
+    let scratch: str = ""
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return .Some(g)
+    }
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        expect_colon(src, mut st)?
+        if bytes_eq_lit(kb, 0u64, kb.len(), "Sort Space Disk") {
+            if parse_sort_space_subobj(text, src, mut st)? is .Some(kb_val) {
+                g.has_disk = true
+                g.disk_kb = kb_val
+            }
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Sort Space Memory") {
+            if parse_sort_space_subobj(text, src, mut st)? is .Some(kb_val) {
+                g.has_mem = true
+                g.mem_kb = kb_val
+            }
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Sort Space Type") {
+            g.flat_space_type = read_opt_str(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Sort Space Used") {
+            g.flat_space_used = read_opt_u64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Sort Methods Used") {
+            g.methods = read_opt_str_array(text, src, mut st)?
+        } else {
+            skip_value(src, mut st)?
+        }
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
+    }
+    .Some(g)
 }
 
-priv fn collect_node_fields(n: std.json.DocNode) -> NodeFields {
-    let out = NodeFields {
-        node_type: .None,
-        parent_relationship: .None,
-        subplan_name: .None,
-        cte_name: .None,
-        relation_name: .None,
-        schema: .None,
-        alias: .None,
-        index_name: .None,
-        parallel_aware: .None,
-        single_copy: .None,
-        startup_cost: .None,
-        total_cost: .None,
-        plan_rows: .None,
-        plan_width: .None,
-        actual_startup_time: .None,
-        actual_total_time: .None,
-        actual_rows: .None,
-        actual_loops: .None,
-        workers_planned: .None,
-        workers_launched: .None,
-        workers: .None,
-        plans: .None,
-        worker_number: .None,
-        shared_hit: .None,
-        shared_read: .None,
-        shared_dirtied: .None,
-        shared_written: .None,
-        local_hit: .None,
-        local_read: .None,
-        local_dirtied: .None,
-        local_written: .None,
-        temp_read: .None,
-        temp_written: .None,
-        shared_io_read: .None,
-        shared_io_write: .None,
-        local_io_read: .None,
-        local_io_write: .None,
-        io_read: .None,
-        io_write: .None,
-        temp_io_read: .None,
-        temp_io_write: .None,
-        wal_records: .None,
-        wal_fpi: .None,
-        wal_bytes: .None,
+priv fn apply_inc_sort_group(g: IncSortGroupParsed, mut sort: SortState) {
+    if g.has_disk {
+        if sort.space_type == .Some("Disk") {
+            let prev = sort.space_kb ?? 0u64
+            if g.disk_kb > prev {
+                sort.space_kb = .Some(g.disk_kb)
+            }
+        } else {
+            sort.space_type = .Some("Disk")
+            sort.space_kb = .Some(g.disk_kb)
+        }
+    } else if g.flat_space_type == .Some("Disk") {
+        let kb = g.flat_space_used ?? 0u64
+        if sort.space_type == .Some("Disk") {
+            let prev = sort.space_kb ?? 0u64
+            if kb > prev {
+                sort.space_kb = .Some(kb)
+            }
+        } else {
+            sort.space_type = .Some("Disk")
+            sort.space_kb = .Some(kb)
+        }
+    } else if sort.space_type != .Some("Disk") && g.has_mem {
+        let prev = sort.space_kb ?? 0u64
+        if sort.space_type is .None || g.mem_kb > prev {
+            sort.space_type = .Some("Memory")
+            sort.space_kb = .Some(g.mem_kb)
+        }
+    }
+    if g.methods is .Some(methods) {
+        for m in methods {
+            if m.starts_with("external") {
+                sort.method = .Some(m.clone())
+                return
+            }
+        }
+        if sort.method is .None && methods.len() > 0u64 {
+            sort.method = .Some(methods[0u64].clone())
+        }
+    }
+}
+
+priv struct WorkerSortCapture {
+    full_sort: Option<IncSortGroupParsed>,
+    pre_sort: Option<IncSortGroupParsed>,
+    sort_method: Option<str>,
+    sort_space_type: Option<str>,
+    sort_space_used: Option<u64>,
+}
+
+priv fn apply_worker_sort_capture(ws: WorkerSortCapture, mut sort: SortState) {
+    if ws.full_sort is .Some(fg) {
+        apply_inc_sort_group(fg, mut sort)
+    }
+    if ws.pre_sort is .Some(pg) {
+        apply_inc_sort_group(pg, mut sort)
+    }
+    if ws.sort_space_type == .Some("Disk") {
+        let kb = ws.sort_space_used ?? 0u64
+        if sort.space_type == .Some("Disk") {
+            let prev = sort.space_kb ?? 0u64
+            if kb > prev {
+                sort.space_kb = .Some(kb)
+            }
+        } else {
+            sort.space_type = .Some("Disk")
+            sort.space_kb = .Some(kb)
+        }
+        if ws.sort_method is .Some(wm) {
+            if wm.starts_with("external") || sort.method is .None {
+                sort.method = .Some(wm.clone())
+            }
+        }
+    } else if sort.method is .None && sort.space_type is .None {
+        if ws.sort_method is .Some(wm) {
+            sort.method = .Some(wm.clone())
+            sort.space_type = ws.sort_space_type.clone()
+            sort.space_kb = ws.sort_space_used
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IO timing accumulation helper
+// ---------------------------------------------------------------------------
+
+priv struct IoAcc {
+    shared_read: f64,
+    shared_write: f64,
+    local_read: f64,
+    local_write: f64,
+    io_read: f64,
+    io_write: f64,
+    temp_read: f64,
+    temp_write: f64,
+    has_modern: bool,
+    has_legacy: bool,
+    has_temp: bool,
+}
+
+priv fn IoAcc.zero() -> IoAcc {
+    IoAcc {
+        shared_read: 0.0,
+        shared_write: 0.0,
+        local_read: 0.0,
+        local_write: 0.0,
+        io_read: 0.0,
+        io_write: 0.0,
+        temp_read: 0.0,
+        temp_write: 0.0,
+        has_modern: false,
+        has_legacy: false,
+        has_temp: false,
+    }
+}
+
+priv fn IoAcc.finish(a: IoAcc) -> pgclot_core.model.IoTiming {
+    if a.has_modern {
+        pgclot_core.model.IoTiming {
+            shared_read: a.shared_read,
+            shared_write: a.shared_write,
+            local_read: a.local_read,
+            local_write: a.local_write,
+            temp_read: a.temp_read,
+            temp_write: a.temp_write,
+            io_legacy_combined: false,
+        }
+    } else if a.has_legacy {
+        pgclot_core.model.IoTiming {
+            shared_read: a.io_read,
+            shared_write: a.io_write,
+            local_read: 0.0,
+            local_write: 0.0,
+            temp_read: a.temp_read,
+            temp_write: a.temp_write,
+            io_legacy_combined: true,
+        }
+    } else if a.has_temp {
+        pgclot_core.model.IoTiming {
+            shared_read: 0.0,
+            shared_write: 0.0,
+            local_read: 0.0,
+            local_write: 0.0,
+            temp_read: a.temp_read,
+            temp_write: a.temp_write,
+            io_legacy_combined: false,
+        }
+    } else {
+        pgclot_core.model.IoTiming.zero(false)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Empty PlanNode template
+// ---------------------------------------------------------------------------
+
+priv fn empty_details() -> pgclot_core.model.NodeDetails {
+    pgclot_core.model.NodeDetails {
         filter: .None,
         index_cond: .None,
         hash_cond: .None,
@@ -907,9 +1803,7 @@ priv fn collect_node_fields(n: std.json.DocNode) -> NodeFields {
         rows_removed_by_index_recheck: .None,
         sort_method: .None,
         sort_space_type: .None,
-        sort_space_used: .None,
-        full_sort_groups: .None,
-        pre_sorted_groups: .None,
+        sort_space_kb: .None,
         hash_batches: .None,
         lossy_heap_blocks: .None,
         heap_fetches: .None,
@@ -918,621 +1812,2396 @@ priv fn collect_node_fields(n: std.json.DocNode) -> NodeFields {
         strategy: .None,
         scan_direction: .None,
         partial_mode: .None,
-        has_buffers: false,
-        has_io: false,
-    }
-    let it = n.fields()
-    while it.next(n) is .Some(f) {
-        if f.key_eq("Node Type") { out.node_type = .Some(f.value) }
-        else if f.key_eq("Parent Relationship") { out.parent_relationship = .Some(f.value) }
-        else if f.key_eq("Subplan Name") { out.subplan_name = .Some(f.value) }
-        else if f.key_eq("CTE Name") { out.cte_name = .Some(f.value) }
-        else if f.key_eq("Relation Name") { out.relation_name = .Some(f.value) }
-        else if f.key_eq("Schema") { out.schema = .Some(f.value) }
-        else if f.key_eq("Alias") { out.alias = .Some(f.value) }
-        else if f.key_eq("Index Name") { out.index_name = .Some(f.value) }
-        else if f.key_eq("Parallel Aware") { out.parallel_aware = .Some(f.value) }
-        else if f.key_eq("Single Copy") { out.single_copy = .Some(f.value) }
-        else if f.key_eq("Startup Cost") { out.startup_cost = .Some(f.value) }
-        else if f.key_eq("Total Cost") { out.total_cost = .Some(f.value) }
-        else if f.key_eq("Plan Rows") { out.plan_rows = .Some(f.value) }
-        else if f.key_eq("Plan Width") { out.plan_width = .Some(f.value) }
-        else if f.key_eq("Actual Startup Time") { out.actual_startup_time = .Some(f.value) }
-        else if f.key_eq("Actual Total Time") { out.actual_total_time = .Some(f.value) }
-        else if f.key_eq("Actual Rows") { out.actual_rows = .Some(f.value) }
-        else if f.key_eq("Actual Loops") { out.actual_loops = .Some(f.value) }
-        else if f.key_eq("Workers Planned") { out.workers_planned = .Some(f.value) }
-        else if f.key_eq("Workers Launched") { out.workers_launched = .Some(f.value) }
-        else if f.key_eq("Workers") { out.workers = .Some(f.value) }
-        else if f.key_eq("Plans") { out.plans = .Some(f.value) }
-        else if f.key_eq("Worker Number") { out.worker_number = .Some(f.value) }
-        else if f.key_eq("Shared Hit Blocks") { out.shared_hit = .Some(f.value) }
-        else if f.key_eq("Shared Read Blocks") { out.shared_read = .Some(f.value) }
-        else if f.key_eq("Shared Dirtied Blocks") { out.shared_dirtied = .Some(f.value) }
-        else if f.key_eq("Shared Written Blocks") { out.shared_written = .Some(f.value) }
-        else if f.key_eq("Local Hit Blocks") { out.local_hit = .Some(f.value) }
-        else if f.key_eq("Local Read Blocks") { out.local_read = .Some(f.value) }
-        else if f.key_eq("Local Dirtied Blocks") { out.local_dirtied = .Some(f.value) }
-        else if f.key_eq("Local Written Blocks") { out.local_written = .Some(f.value) }
-        else if f.key_eq("Temp Read Blocks") { out.temp_read = .Some(f.value) }
-        else if f.key_eq("Temp Written Blocks") { out.temp_written = .Some(f.value) }
-        else if f.key_eq("Shared I/O Read Time") { out.shared_io_read = .Some(f.value) }
-        else if f.key_eq("Shared I/O Write Time") { out.shared_io_write = .Some(f.value) }
-        else if f.key_eq("Local I/O Read Time") { out.local_io_read = .Some(f.value) }
-        else if f.key_eq("Local I/O Write Time") { out.local_io_write = .Some(f.value) }
-        else if f.key_eq("I/O Read Time") { out.io_read = .Some(f.value) }
-        else if f.key_eq("I/O Write Time") { out.io_write = .Some(f.value) }
-        else if f.key_eq("Temp I/O Read Time") { out.temp_io_read = .Some(f.value) }
-        else if f.key_eq("Temp I/O Write Time") { out.temp_io_write = .Some(f.value) }
-        else if f.key_eq("WAL Records") { out.wal_records = .Some(f.value) }
-        else if f.key_eq("WAL FPI") { out.wal_fpi = .Some(f.value) }
-        else if f.key_eq("WAL Bytes") { out.wal_bytes = .Some(f.value) }
-        else if f.key_eq("Filter") { out.filter = .Some(f.value) }
-        else if f.key_eq("Index Cond") { out.index_cond = .Some(f.value) }
-        else if f.key_eq("Hash Cond") { out.hash_cond = .Some(f.value) }
-        else if f.key_eq("Merge Cond") { out.merge_cond = .Some(f.value) }
-        else if f.key_eq("Join Filter") { out.join_filter = .Some(f.value) }
-        else if f.key_eq("Recheck Cond") { out.recheck_cond = .Some(f.value) }
-        else if f.key_eq("One-Time Filter") { out.one_time_filter = .Some(f.value) }
-        else if f.key_eq("Sort Key") { out.sort_key = .Some(f.value) }
-        else if f.key_eq("Group Key") { out.group_key = .Some(f.value) }
-        else if f.key_eq("Cache Key") { out.cache_key = .Some(f.value) }
-        else if f.key_eq("Function Call") { out.function_call = .Some(f.value) }
-        else if f.key_eq("Output") { out.output = .Some(f.value) }
-        else if f.key_eq("Rows Removed by Filter") { out.rows_removed_by_filter = .Some(f.value) }
-        else if f.key_eq("Rows Removed by Join Filter") { out.rows_removed_by_join_filter = .Some(f.value) }
-        else if f.key_eq("Rows Removed by Index Recheck") { out.rows_removed_by_index_recheck = .Some(f.value) }
-        else if f.key_eq("Sort Method") { out.sort_method = .Some(f.value) }
-        else if f.key_eq("Sort Space Type") { out.sort_space_type = .Some(f.value) }
-        else if f.key_eq("Sort Space Used") { out.sort_space_used = .Some(f.value) }
-        else if f.key_eq("Full-sort Groups") { out.full_sort_groups = .Some(f.value) }
-        else if f.key_eq("Pre-sorted Groups") { out.pre_sorted_groups = .Some(f.value) }
-        else if f.key_eq("Hash Batches") { out.hash_batches = .Some(f.value) }
-        else if f.key_eq("Lossy Heap Blocks") { out.lossy_heap_blocks = .Some(f.value) }
-        else if f.key_eq("Heap Fetches") { out.heap_fetches = .Some(f.value) }
-        else if f.key_eq("Subplans Removed") { out.subplans_removed = .Some(f.value) }
-        else if f.key_eq("Join Type") { out.join_type = .Some(f.value) }
-        else if f.key_eq("Strategy") { out.strategy = .Some(f.value) }
-        else if f.key_eq("Scan Direction") { out.scan_direction = .Some(f.value) }
-        else if f.key_eq("Partial Mode") { out.partial_mode = .Some(f.value) }
-    }
-    out.has_buffers = has_value(out.shared_hit) || has_value(out.shared_read)
-        || has_value(out.shared_dirtied) || has_value(out.shared_written)
-        || has_value(out.local_hit) || has_value(out.local_read)
-        || has_value(out.local_dirtied) || has_value(out.local_written)
-        || has_value(out.temp_read) || has_value(out.temp_written)
-    out.has_io = has_value(out.shared_io_read) || has_value(out.shared_io_write)
-        || has_value(out.local_io_read) || has_value(out.local_io_write)
-        || has_value(out.io_read) || has_value(out.io_write)
-        || has_value(out.temp_io_read) || has_value(out.temp_io_write)
-    out
-}
-
-priv fn parse_wal_fields(nf: NodeFields) -> pgclot_core.model.WalStats {
-    pgclot_core.model.WalStats {
-        records: field_u64(nf.wal_records) ?? 0,
-        fpi: field_u64(nf.wal_fpi) ?? 0,
-        bytes: field_u64(nf.wal_bytes) ?? 0,
     }
 }
 
-priv fn parse_buffers_fields(nf: NodeFields, mut st: ParseState) -> pgclot_core.model.Buffers {
-    if nf.has_buffers {
-        st.has_buffers = true
-    }
-    pgclot_core.model.Buffers {
-        shared_hit: field_u64(nf.shared_hit) ?? 0,
-        shared_read: field_u64(nf.shared_read) ?? 0,
-        shared_dirtied: field_u64(nf.shared_dirtied) ?? 0,
-        shared_written: field_u64(nf.shared_written) ?? 0,
-        local_hit: field_u64(nf.local_hit) ?? 0,
-        local_read: field_u64(nf.local_read) ?? 0,
-        local_dirtied: field_u64(nf.local_dirtied) ?? 0,
-        local_written: field_u64(nf.local_written) ?? 0,
-        temp_read: field_u64(nf.temp_read) ?? 0,
-        temp_written: field_u64(nf.temp_written) ?? 0,
-    }
-}
-
-priv fn parse_io_timing_fields(nf: NodeFields, mut st: ParseState) -> pgclot_core.model.IoTiming {
-    let has_modern = has_value(nf.shared_io_read)
-        || has_value(nf.shared_io_write)
-        || has_value(nf.local_io_read)
-        || has_value(nf.local_io_write)
-    let has_legacy = has_value(nf.io_read) || has_value(nf.io_write)
-    let has_temp = has_value(nf.temp_io_read) || has_value(nf.temp_io_write)
-    if nf.has_io {
-        st.has_io_timing = true
-    }
-    if has_modern {
-        pgclot_core.model.IoTiming {
-            shared_read: field_f64(nf.shared_io_read) ?? 0.0,
-            shared_write: field_f64(nf.shared_io_write) ?? 0.0,
-            local_read: field_f64(nf.local_io_read) ?? 0.0,
-            local_write: field_f64(nf.local_io_write) ?? 0.0,
-            temp_read: field_f64(nf.temp_io_read) ?? 0.0,
-            temp_write: field_f64(nf.temp_io_write) ?? 0.0,
-            io_legacy_combined: false,
-        }
-    } else if has_legacy {
-        pgclot_core.model.IoTiming {
-            shared_read: field_f64(nf.io_read) ?? 0.0,
-            shared_write: field_f64(nf.io_write) ?? 0.0,
-            local_read: 0.0,
-            local_write: 0.0,
-            temp_read: field_f64(nf.temp_io_read) ?? 0.0,
-            temp_write: field_f64(nf.temp_io_write) ?? 0.0,
-            io_legacy_combined: true,
-        }
-    } else if has_temp {
-        pgclot_core.model.IoTiming {
-            shared_read: 0.0,
-            shared_write: 0.0,
-            local_read: 0.0,
-            local_write: 0.0,
-            temp_read: field_f64(nf.temp_io_read) ?? 0.0,
-            temp_write: field_f64(nf.temp_io_write) ?? 0.0,
-            io_legacy_combined: false,
-        }
-    } else {
-        pgclot_core.model.IoTiming.zero(false)
+priv fn empty_plan_node(id: u32, parent_id: Option<u32>, depth: u32) -> pgclot_core.model.PlanNode {
+    pgclot_core.model.PlanNode {
+        id,
+        depth,
+        omitted_children: 0u32,
+        parent_id,
+        parallel_aware: false,
+        single_copy: false,
+        attribution: .None,
+        parent_rel: "",
+        node_type: "",
+        relation: .None,
+        schema: .None,
+        alias: .None,
+        logical_path: "",
+        filter: .None,
+        rows_removed_by_filter: .None,
+        cost: pgclot_core.model.NodeCost { startup: 0.0, total: 0.0 },
+        rows: pgclot_core.model.NodeRows {
+            planned: 0.0,
+            actual_per_loop: 0.0,
+            loops: 0u64,
+            actual_total: 0.0,
+            skew_factor: .None,
+            skew_dir: .None,
+        },
+        time: pgclot_core.model.NodeTime {
+            startup_ms: 0.0,
+            total_per_loop_ms: 0.0,
+            inclusive_ms: 0.0,
+            exclusive_ms: 0.0,
+            worker_cpu_ms: 0.0,
+            time_pct: 0.0,
+            inclusive_time_pct: 0.0,
+            timing_clamped: false,
+        },
+        shared_hit_incl: 0u64,
+        shared_read_incl: 0u64,
+        shared_hit_excl: 0u64,
+        shared_read_excl: 0u64,
+        details: .None,
+        io_wal: .None,
+        parallel: .None,
     }
 }
 
-priv fn parse_inc_sort_group(
-    grp: std.json.DocNode,
-    mut sort_method: Option<str>,
-    mut sort_space_type: Option<str>,
-    mut sort_space_kb: Option<u64>,
-) {
-    if grp.is_null() || !grp.is_object() {
-        return
+// ---------------------------------------------------------------------------
+// Workers array streaming parser
+// ---------------------------------------------------------------------------
+
+priv fn is_null_value(src: [u8], pos: u64) -> bool {
+    pos + 4u64 <= src.len()
+        && src[pos] == 'n'
+        && src[pos + 1u64] == 'u'
+        && src[pos + 2u64] == 'l'
+        && src[pos + 3u64] == 'l'
+}
+
+priv fn parse_worker_obj(
+    text: str,
+    src: [u8],
+    mut st: JState,
+    mut worker_sorts: Vec<WorkerSortCapture>,
+) -> pgclot_core.model.WorkerStats fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        fail invalid_msg("worker entry is not an object")
     }
-    if grp.get("Sort Space Disk") is .Some(disk) && !disk.is_null() && disk.is_object() {
-        let kb = match opt_u64(disk, "Peak Sort Space Used") {
-            .Some(v) => v,
-            .None => opt_u64(disk, "Average Sort Space Used") ?? 0u64,
+    enter_container(src, mut st, '{')?
+    let worker_number = 0u32
+    let actual_startup_time: Option<f64> = .None
+    let actual_total_time: Option<f64> = .None
+    let actual_rows: Option<f64> = .None
+    let actual_loops: Option<u64> = .None
+    let bufs = pgclot_core.model.Buffers.zero()
+    let io = IoAcc.zero()
+    let ws = WorkerSortCapture {
+        full_sort: .None,
+        pre_sort: .None,
+        sort_method: .None,
+        sort_space_type: .None,
+        sort_space_used: .None,
+    }
+    let has_ws_sort = false
+    let scratch: str = ""
+
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return pgclot_core.model.WorkerStats {
+            worker_number,
+            actual_startup_time,
+            actual_total_time,
+            actual_rows,
+            actual_loops,
+            buffers: bufs,
+            io_timing: io.finish(),
         }
-        if sort_space_type == .Some("Disk") {
-            let prev = sort_space_kb ?? 0u64
-            if kb > prev {
-                sort_space_kb = .Some(kb)
+    }
+
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        let klen = kb.len()
+        expect_colon(src, mut st)?
+        let non_null = !is_null_value(src, st.pos)
+
+        if klen == 11u64 {
+            if kb[0] == 'A' && bytes_eq_lit(kb, 0u64, 11u64, "Actual Rows") {
+                actual_rows = read_opt_f64(text, src, mut st)?
+            } else if kb[0] == 'S' && bytes_eq_lit(kb, 0u64, 11u64, "Sort Method") {
+                ws.sort_method = read_opt_str(text, src, mut st)?
+                if ws.sort_method.is_some() { has_ws_sort = true }
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 12u64 {
+            if kb[0] == 'A' && bytes_eq_lit(kb, 0u64, 12u64, "Actual Loops") {
+                actual_loops = read_opt_u64(text, src, mut st)?
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 13u64 {
+            if kb[0] == 'W' && bytes_eq_lit(kb, 0u64, 13u64, "Worker Number") {
+                worker_number = read_opt_u32(text, src, mut st)? ?? 0u32
+            } else if kb[0] == 'I' && bytes_eq_lit(kb, 0u64, 13u64, "I/O Read Time") {
+                if non_null { st.has_io_timing = true; io.has_legacy = true }
+                io.io_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 14u64 {
+            if kb[0] == 'I' && bytes_eq_lit(kb, 0u64, 14u64, "I/O Write Time") {
+                if non_null { st.has_io_timing = true; io.has_legacy = true }
+                io.io_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 15u64 {
+            if kb[0] == 'S' && kb[11] == 'T' && bytes_eq_lit(kb, 0u64, 15u64, "Sort Space Type") {
+                ws.sort_space_type = read_opt_str(text, src, mut st)?
+                if ws.sort_space_type.is_some() { has_ws_sort = true }
+            } else if kb[0] == 'S' && kb[11] == 'U' && bytes_eq_lit(kb, 0u64, 15u64, "Sort Space Used") {
+                ws.sort_space_used = read_opt_u64(text, src, mut st)?
+                if ws.sort_space_used.is_some() { has_ws_sort = true }
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 16u64 {
+            if kb[0] == 'L' && bytes_eq_lit(kb, 0u64, 16u64, "Local Hit Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.local_hit = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'T' && bytes_eq_lit(kb, 0u64, 16u64, "Temp Read Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.temp_read = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'F' && bytes_eq_lit(kb, 0u64, 16u64, "Full-sort Groups") {
+                ws.full_sort = parse_inc_sort_group_obj(text, src, mut st)?
+                if ws.full_sort.is_some() { has_ws_sort = true }
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 17u64 {
+            if kb[0] == 'A' && bytes_eq_lit(kb, 0u64, 17u64, "Actual Total Time") {
+                actual_total_time = read_opt_f64(text, src, mut st)?
+            } else if kb[0] == 'S' && bytes_eq_lit(kb, 0u64, 17u64, "Shared Hit Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.shared_hit = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'L' && bytes_eq_lit(kb, 0u64, 17u64, "Local Read Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.local_read = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'P' && bytes_eq_lit(kb, 0u64, 17u64, "Pre-sorted Groups") {
+                ws.pre_sort = parse_inc_sort_group_obj(text, src, mut st)?
+                if ws.pre_sort.is_some() { has_ws_sort = true }
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 18u64 {
+            if kb[0] == 'S' && bytes_eq_lit(kb, 0u64, 18u64, "Shared Read Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.shared_read = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'T' && bytes_eq_lit(kb, 0u64, 18u64, "Temp I/O Read Time") {
+                if non_null { st.has_io_timing = true; io.has_temp = true }
+                io.temp_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 19u64 {
+            if kb[0] == 'A' && bytes_eq_lit(kb, 0u64, 19u64, "Actual Startup Time") {
+                actual_startup_time = read_opt_f64(text, src, mut st)?
+            } else if kb[0] == 'T' && kb[5] == 'W' && bytes_eq_lit(kb, 0u64, 19u64, "Temp Written Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.temp_written = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'T' && kb[5] == 'I' && bytes_eq_lit(kb, 0u64, 19u64, "Temp I/O Write Time") {
+                if non_null { st.has_io_timing = true; io.has_temp = true }
+                io.temp_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else if kb[0] == 'L' && bytes_eq_lit(kb, 0u64, 19u64, "Local I/O Read Time") {
+                if non_null { st.has_io_timing = true; io.has_modern = true }
+                io.local_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 20u64 {
+            if kb[0] == 'S' && bytes_eq_lit(kb, 0u64, 20u64, "Shared I/O Read Time") {
+                if non_null { st.has_io_timing = true; io.has_modern = true }
+                io.shared_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else if kb[0] == 'L' && kb[6] == 'D' && bytes_eq_lit(kb, 0u64, 20u64, "Local Dirtied Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.local_dirtied = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'L' && kb[6] == 'W' && bytes_eq_lit(kb, 0u64, 20u64, "Local Written Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.local_written = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'L' && kb[6] == 'I' && bytes_eq_lit(kb, 0u64, 20u64, "Local I/O Write Time") {
+                if non_null { st.has_io_timing = true; io.has_modern = true }
+                io.local_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else {
+                skip_value(src, mut st)?
+            }
+        } else if klen == 21u64 {
+            if kb[0] == 'S' && kb[7] == 'D' && bytes_eq_lit(kb, 0u64, 21u64, "Shared Dirtied Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.shared_dirtied = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'S' && kb[7] == 'W' && bytes_eq_lit(kb, 0u64, 21u64, "Shared Written Blocks") {
+                if non_null { st.has_buffers = true }
+                bufs.shared_written = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if kb[0] == 'S' && kb[7] == 'I' && bytes_eq_lit(kb, 0u64, 21u64, "Shared I/O Write Time") {
+                if non_null { st.has_io_timing = true; io.has_modern = true }
+                io.shared_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            } else {
+                skip_value(src, mut st)?
             }
         } else {
-            sort_space_type = .Some("Disk")
-            sort_space_kb = .Some(kb)
+            skip_value(src, mut st)?
         }
-    } else if opt_str(grp, "Sort Space Type") == .Some("Disk") {
-        let kb = opt_u64(grp, "Sort Space Used") ?? 0u64
-        if sort_space_type == .Some("Disk") {
-            let prev = sort_space_kb ?? 0u64
-            if kb > prev {
-                sort_space_kb = .Some(kb)
-            }
+
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated worker object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
         } else {
-            sort_space_type = .Some("Disk")
-            sort_space_kb = .Some(kb)
-        }
-    } else if sort_space_type != .Some("Disk") {
-        if grp.get("Sort Space Memory") is .Some(mem) && !mem.is_null() && mem.is_object() {
-            let kb = match opt_u64(mem, "Peak Sort Space Used") {
-                .Some(v) => v,
-                .None => opt_u64(mem, "Average Sort Space Used") ?? 0u64,
-            }
-            let prev = sort_space_kb ?? 0u64
-            if sort_space_type is .None || kb > prev {
-                sort_space_type = .Some("Memory")
-                sort_space_kb = .Some(kb)
-            }
+            fail error_at(src, st.pos, "expected ',' or '}'")
         }
     }
-    if opt_str_array(grp, "Sort Methods Used") is .Some(methods) {
-        for m in methods {
-            if m.starts_with("external") {
-                sort_method = .Some(m.clone())
-                return
-            }
-        }
-        if sort_method is .None && methods.len() > 0u64 {
-            sort_method = .Some(methods[0u64].clone())
-        }
-    }
-}
 
-priv struct SortState {
-    method: Option<str>,
-    space_type: Option<str>,
-    space_kb: Option<u64>,
-}
-
-priv fn node_sort_state(nf: NodeFields) -> SortState {
-    let sort = SortState {
-        method: field_str(nf.sort_method),
-        space_type: field_str(nf.sort_space_type),
-        space_kb: field_u64(nf.sort_space_used),
+    if has_ws_sort {
+        worker_sorts.push(ws)
     }
-    if sort.space_type is .None {
-        if nf.full_sort_groups is .Some(fg) {
-            parse_inc_sort_group(fg, mut sort.method, mut sort.space_type, mut sort.space_kb)
-        }
-        if nf.pre_sorted_groups is .Some(pg) {
-            parse_inc_sort_group(pg, mut sort.method, mut sort.space_type, mut sort.space_kb)
-        }
-    }
-    sort
-}
-
-priv fn apply_worker_sort(wnf: NodeFields, mut sort: SortState) {
-    if wnf.full_sort_groups is .Some(fg) {
-        parse_inc_sort_group(fg, mut sort.method, mut sort.space_type, mut sort.space_kb)
-    }
-    if wnf.pre_sorted_groups is .Some(pg) {
-        parse_inc_sort_group(pg, mut sort.method, mut sort.space_type, mut sort.space_kb)
-    }
-    if field_str(wnf.sort_space_type) == .Some("Disk") {
-        let kb = field_u64(wnf.sort_space_used) ?? 0u64
-        if sort.space_type == .Some("Disk") {
-            let prev = sort.space_kb ?? 0u64
-            if kb > prev {
-                sort.space_kb = .Some(kb)
-            }
-        } else {
-            sort.space_type = .Some("Disk")
-            sort.space_kb = .Some(kb)
-        }
-        if field_str(wnf.sort_method) is .Some(wm) {
-            if wm.starts_with("external") || sort.method is .None {
-                sort.method = .Some(wm)
-            }
-        }
-    } else if sort.method is .None && sort.space_type is .None {
-        if field_str(wnf.sort_method) is .Some(wm) {
-            sort.method = .Some(wm)
-            sort.space_type = field_str(wnf.sort_space_type)
-            sort.space_kb = field_u64(wnf.sort_space_used)
-        }
-    }
-}
-
-priv fn details_from(nf: NodeFields, move sort: SortState) -> pgclot_core.model.NodeDetails {
-    pgclot_core.model.NodeDetails {
-        filter: field_str(nf.filter),
-        index_cond: field_str(nf.index_cond),
-        hash_cond: field_str(nf.hash_cond),
-        merge_cond: field_str(nf.merge_cond),
-        join_filter: field_str(nf.join_filter),
-        recheck_cond: field_str(nf.recheck_cond),
-        one_time_filter: field_str(nf.one_time_filter),
-        sort_key: field_str_array(nf.sort_key),
-        group_key: field_str_array(nf.group_key),
-        cache_key: field_str(nf.cache_key),
-        function_call: field_str(nf.function_call),
-        output: field_str_array(nf.output),
-        rows_removed_by_filter: field_f64(nf.rows_removed_by_filter),
-        rows_removed_by_join_filter: field_f64(nf.rows_removed_by_join_filter),
-        rows_removed_by_index_recheck: field_f64(nf.rows_removed_by_index_recheck),
-        sort_method: sort.method,
-        sort_space_type: sort.space_type,
-        sort_space_kb: sort.space_kb,
-        hash_batches: field_u64(nf.hash_batches),
-        lossy_heap_blocks: field_u64(nf.lossy_heap_blocks),
-        heap_fetches: field_u64(nf.heap_fetches),
-        subplans_removed: field_u64(nf.subplans_removed),
-        join_type: field_str(nf.join_type),
-        strategy: field_str(nf.strategy),
-        scan_direction: field_str(nf.scan_direction),
-        partial_mode: field_str(nf.partial_mode),
-    }
-}
-
-priv fn parse_worker(wnf: NodeFields, mut st: ParseState) -> pgclot_core.model.WorkerStats {
-    let buffers = parse_buffers_fields(wnf, mut st)
-    let io_timing = parse_io_timing_fields(wnf, mut st)
     pgclot_core.model.WorkerStats {
-        worker_number: field_u32(wnf.worker_number) ?? 0,
-        actual_startup_time: field_f64(wnf.actual_startup_time),
-        actual_total_time: field_f64(wnf.actual_total_time),
-        actual_rows: field_f64(wnf.actual_rows),
-        actual_loops: field_u64(wnf.actual_loops),
-        buffers,
-        io_timing,
-    }
-}
-
-priv fn parse_workers(
-    workers_node: Option<std.json.DocNode>,
-    mut st: ParseState,
-    mut sort: SortState,
-) -> Vec<pgclot_core.model.WorkerStats> fails { pgclot_core.model.CoreError } {
-    let out: Vec<pgclot_core.model.WorkerStats> = []
-    let .Some(v) = workers_node else { return out }
-    if v.is_null() || !v.is_array() {
-        return out
-    }
-    let it = v.elems()
-    while it.next(v) is .Some(wn) {
-        if !wn.is_object() {
-            fail invalid_msg("worker entry is not an object")
-        }
-        let wnf = collect_node_fields(wn)
-        apply_worker_sort(wnf, mut sort)
-        out.push(parse_worker(wnf, mut st))
-    }
-    out
-}
-
-priv fn parse_node_self(
-    node: std.json.DocNode,
-    mut st: ParseState,
-) -> (pgclot_core.model.RawNode, Option<std.json.DocNode>) fails { pgclot_core.model.CoreError } {
-    let nf = collect_node_fields(node)
-    let raw_node_type = req_field_str(nf.node_type)?
-    let parent_relationship = field_str(nf.parent_relationship)
-    let subplan_name = field_str(nf.subplan_name)
-    let cte_name = field_str(nf.cte_name)
-    let relation_name = field_str(nf.relation_name)
-    let schema = field_str(nf.schema)
-    let alias = field_str(nf.alias)
-    let index_name = field_str(nf.index_name)
-    let parallel_aware = field_bool(nf.parallel_aware) ?? false
-    let node_type = if raw_node_type.starts_with("Parallel ") {
-        parallel_aware = true
-        let stripped: str = raw_node_type[9u64..raw_node_type.len()].clone()
-        stripped
-    } else {
-        raw_node_type
-    }
-    let single_copy = field_bool(nf.single_copy) ?? false
-    let startup_cost = field_f64(nf.startup_cost) ?? 0.0
-    let total_cost = field_f64(nf.total_cost) ?? 0.0
-    let plan_rows = field_f64(nf.plan_rows) ?? 0.0
-    let plan_width = field_u64(nf.plan_width) ?? 0
-    let actual_startup_time = field_f64(nf.actual_startup_time)
-    let actual_total_time = field_f64(nf.actual_total_time)
-    let actual_rows = field_f64(nf.actual_rows)
-    let actual_loops = field_u64(nf.actual_loops)
-    let buffers = parse_buffers_fields(nf, mut st)
-    let io_timing = parse_io_timing_fields(nf, mut st)
-    let wal = parse_wal_fields(nf)
-    let sort_state = node_sort_state(nf)
-    let workers_planned = field_u32(nf.workers_planned) ?? 0
-    let workers_launched = field_u32(nf.workers_launched) ?? 0
-    let workers = parse_workers(nf.workers, mut st, mut sort_state)?
-    let plans_opt = nf.plans
-    let details = details_from(nf, move sort_state)
-    let children: Vec<pgclot_core.model.RawNode> = []
-    let raw = pgclot_core.model.RawNode {
-        node_type,
-        parent_relationship,
-        subplan_name,
-        cte_name,
-        relation_name,
-        schema,
-        alias,
-        index_name,
-        parallel_aware,
-        single_copy,
-        startup_cost,
-        total_cost,
-        plan_rows,
-        plan_width,
+        worker_number,
         actual_startup_time,
         actual_total_time,
         actual_rows,
         actual_loops,
-        buffers,
-        io_timing,
-        wal,
-        details,
-        workers_planned,
-        workers_launched,
-        workers,
-        plans: children,
+        buffers: bufs,
+        io_timing: io.finish(),
     }
-    (raw, plans_opt)
 }
 
-priv fn parse_node_seed(
-    node: std.json.DocNode,
-    depth: u32,
-    mut st: ParseState,
-) -> (std.Box<pgclot_core.model.RawNode>, Option<std.json.DocNode>) fails { pgclot_core.model.CoreError } {
-    if depth >= pgclot_core.model.MAX_PLAN_DEPTH {
+priv fn parse_workers_array(
+    text: str,
+    src: [u8],
+    mut st: JState,
+    mut worker_sorts: Vec<WorkerSortCapture>,
+) -> Vec<pgclot_core.model.WorkerStats> fails { pgclot_core.model.CoreError } {
+    let out: Vec<pgclot_core.model.WorkerStats> = []
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '[' {
+        skip_value(src, mut st)?
+        return out
+    }
+    enter_container(src, mut st, '[')?
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == ']' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return out
+    }
+    while true {
+        let w = parse_worker_obj(text, src, mut st, mut worker_sorts)?
+        out.push(w)
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated workers array")
+        }
+        if src[st.pos] == ']' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            return out
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or ']'")
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Single-pass PlanNode streaming parser (decomposed: tiny recursive frame,
+// zero-bounds-check node body, fast buffer helper, @cold rare-key handler)
+// ---------------------------------------------------------------------------
+
+@inline(never)
+priv fn push_empty_plan_node(
+    mut ctx: FlatBuildCtx,
+    id: u32,
+    parent_id: Option<u32>,
+    plan_depth: u32,
+) {
+    ctx.nodes.push(empty_plan_node(id, parent_id, plan_depth))
+    ctx.child_start.push(0u32)
+    ctx.child_len.push(0u32)
+    if ctx.want_raw {
+        ctx.plan_widths.push(0u64)
+        ctx.node_flags.push(0u8)
+    }
+}
+
+@inline(never)
+priv fn parse_buffer_key(
+    kb: [u8],
+    text: str,
+    src: [u8],
+    mut st: JState,
+    mut node: pgclot_core.model.PlanNode,
+    non_null: bool,
+) -> bool fails { pgclot_core.model.CoreError } {
+    match kb.len() {
+        16u64 => {
+            if std.bytes.eq(kb, "Local Hit Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.local_hit = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else if std.bytes.eq(kb, "Temp Read Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.temp_read = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else {
+                false
+            }
+        },
+        17u64 => {
+            if std.bytes.eq(kb, "Shared Hit Blocks") {
+                if non_null { st.has_buffers = true }
+                node.shared_hit_incl = read_opt_u64(text, src, mut st)? ?? 0u64
+                true
+            } else if std.bytes.eq(kb, "Local Read Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.local_read = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else {
+                false
+            }
+        },
+        18u64 => {
+            if std.bytes.eq(kb, "Shared Read Blocks") {
+                if non_null { st.has_buffers = true }
+                node.shared_read_incl = read_opt_u64(text, src, mut st)? ?? 0u64
+                true
+            } else {
+                false
+            }
+        },
+        19u64 => {
+            if std.bytes.eq(kb, "Temp Written Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.temp_written = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else {
+                false
+            }
+        },
+        20u64 => {
+            if std.bytes.eq(kb, "Local Dirtied Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.local_dirtied = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else if std.bytes.eq(kb, "Local Written Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.local_written = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else {
+                false
+            }
+        },
+        21u64 => {
+            if std.bytes.eq(kb, "Shared Dirtied Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.shared_dirtied = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else if std.bytes.eq(kb, "Shared Written Blocks") {
+                if non_null { st.has_buffers = true }
+                let v = read_opt_u64(text, src, mut st)? ?? 0u64
+                if v != 0u64 || node.io_wal.is_some() {
+                    let bx = node.take_or_init_io_wal()
+                    let sl = bx.view_of_mut()
+                    sl[0u64].extra_buf_incl.shared_written = v
+                    node.io_wal = .Some(move bx)
+                }
+                true
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn ensure_cold_state(mut cold_states: Vec<ColdNodeState>, mut has_cold: bool) -> u64 {
+    if !has_cold {
+        cold_states.push(empty_cold_node_state())
+        has_cold = true
+    }
+    cold_states.len() - 1u64
+}
+
+@cold
+priv fn parse_cold_node_key(
+    kb: [u8],
+    text: str,
+    src: [u8],
+    id: u32,
+    mut st: JState,
+    mut node: pgclot_core.model.PlanNode,
+    mut cold_states: Vec<ColdNodeState>,
+    mut has_cold: bool,
+    mut plan_has_wal: bool,
+    non_null: bool,
+) fails { pgclot_core.model.CoreError } {
+    let klen = kb.len()
+    if klen == 6u64 {
+        if std.bytes.eq(kb, "Output") {
+            let v = read_opt_str_array(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].output = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 7u64 {
+        if std.bytes.eq(kb, "Workers") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            let ws = parse_workers_array(text, src, mut st, mut cold_states[ci].worker_sorts)?
+            if ws.len() > 0u64 || node.parallel.is_some() {
+                let bx = node.take_or_init_parallel()
+                let sl = bx.view_of_mut()
+                sl[0u64].workers = ws
+                node.parallel = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "WAL FPI") {
+            if non_null && id == 0u32 { plan_has_wal = true }
+            let v = read_opt_u64(text, src, mut st)? ?? 0u64
+            if v != 0u64 || node.io_wal.is_some() {
+                let bx = node.take_or_init_io_wal()
+                let sl = bx.view_of_mut()
+                sl[0u64].wal.fpi = v
+                node.io_wal = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 8u64 {
+        if std.bytes.eq(kb, "CTE Name") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].cte_name = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Sort Key") {
+            let v = read_opt_str_array(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].sort_key = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Strategy") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].strategy = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 9u64 {
+        if std.bytes.eq(kb, "Hash Cond") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].hash_cond = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Group Key") {
+            let v = read_opt_str_array(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].group_key = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Cache Key") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].cache_key = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Join Type") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].join_type = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "WAL Bytes") {
+            if non_null && id == 0u32 { plan_has_wal = true }
+            let v = read_opt_u64(text, src, mut st)? ?? 0u64
+            if v != 0u64 || node.io_wal.is_some() {
+                let bx = node.take_or_init_io_wal()
+                let sl = bx.view_of_mut()
+                sl[0u64].wal.bytes = v
+                node.io_wal = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 10u64 {
+        if std.bytes.eq(kb, "Merge Cond") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].merge_cond = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 11u64 {
+        if std.bytes.eq(kb, "Single Copy") {
+            node.single_copy = read_opt_bool(src, mut st)? ?? false
+            return
+        }
+        if std.bytes.eq(kb, "Sort Method") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            cold_states[ci].direct_sort_method = read_opt_str(text, src, mut st)?
+            return
+        }
+        if std.bytes.eq(kb, "Join Filter") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].join_filter = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "WAL Records") {
+            if non_null && id == 0u32 { plan_has_wal = true }
+            let v = read_opt_u64(text, src, mut st)? ?? 0u64
+            if v != 0u64 || node.io_wal.is_some() {
+                let bx = node.take_or_init_io_wal()
+                let sl = bx.view_of_mut()
+                sl[0u64].wal.records = v
+                node.io_wal = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 12u64 {
+        if std.bytes.eq(kb, "Subplan Name") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].subplan_name = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Recheck Cond") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].recheck_cond = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Hash Batches") {
+            let v = read_opt_u64(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].hash_batches = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Heap Fetches") {
+            let v = read_opt_u64(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].heap_fetches = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Partial Mode") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].partial_mode = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 13u64 {
+        if std.bytes.eq(kb, "I/O Read Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_legacy = true }
+            cold_states[ci].io.io_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+        if std.bytes.eq(kb, "Function Call") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].function_call = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 14u64 {
+        if std.bytes.eq(kb, "I/O Write Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_legacy = true }
+            cold_states[ci].io.io_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+        if std.bytes.eq(kb, "Scan Direction") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].scan_direction = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 15u64 {
+        if std.bytes.eq(kb, "Workers Planned") {
+            let v = read_opt_u32(text, src, mut st)? ?? 0u32
+            if v != 0u32 || node.parallel.is_some() {
+                let bx = node.take_or_init_parallel()
+                let sl = bx.view_of_mut()
+                sl[0u64].workers_planned = v
+                node.parallel = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "One-Time Filter") {
+            let v = read_opt_str(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].one_time_filter = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Sort Space Type") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            cold_states[ci].direct_sort_space_type = read_opt_str(text, src, mut st)?
+            return
+        }
+        if std.bytes.eq(kb, "Sort Space Used") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            cold_states[ci].direct_sort_space_kb = read_opt_u64(text, src, mut st)?
+            return
+        }
+    } else if klen == 16u64 {
+        if std.bytes.eq(kb, "Workers Launched") {
+            let v = read_opt_u32(text, src, mut st)? ?? 0u32
+            if v != 0u32 || node.parallel.is_some() {
+                let bx = node.take_or_init_parallel()
+                let sl = bx.view_of_mut()
+                sl[0u64].workers_launched = v
+                node.parallel = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Full-sort Groups") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            cold_states[ci].full_sort_grp = parse_inc_sort_group_obj(text, src, mut st)?
+            return
+        }
+        if std.bytes.eq(kb, "Subplans Removed") {
+            let v = read_opt_u64(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].subplans_removed = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 17u64 {
+        if std.bytes.eq(kb, "Lossy Heap Blocks") {
+            let v = read_opt_u64(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].lossy_heap_blocks = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+        if std.bytes.eq(kb, "Pre-sorted Groups") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            cold_states[ci].pre_sort_grp = parse_inc_sort_group_obj(text, src, mut st)?
+            return
+        }
+    } else if klen == 18u64 {
+        if std.bytes.eq(kb, "Temp I/O Read Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_temp = true }
+            cold_states[ci].io.temp_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+    } else if klen == 19u64 {
+        if std.bytes.eq(kb, "Temp I/O Write Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_temp = true }
+            cold_states[ci].io.temp_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+        if std.bytes.eq(kb, "Local I/O Read Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_modern = true }
+            cold_states[ci].io.local_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+    } else if klen == 20u64 {
+        if std.bytes.eq(kb, "Shared I/O Read Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_modern = true }
+            cold_states[ci].io.shared_read = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+        if std.bytes.eq(kb, "Local I/O Write Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_modern = true }
+            cold_states[ci].io.local_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+    } else if klen == 21u64 {
+        if std.bytes.eq(kb, "Shared I/O Write Time") {
+            let ci = ensure_cold_state(mut cold_states, mut has_cold)
+            if non_null { st.has_io_timing = true; cold_states[ci].io.has_modern = true }
+            cold_states[ci].io.shared_write = read_opt_f64(text, src, mut st)? ?? 0.0
+            return
+        }
+    } else if klen == 27u64 {
+        if std.bytes.eq(kb, "Rows Removed by Join Filter") {
+            let v = read_opt_f64(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].rows_removed_by_join_filter = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    } else if klen == 29u64 {
+        if std.bytes.eq(kb, "Rows Removed by Index Recheck") {
+            let v = read_opt_f64(text, src, mut st)?
+            if v.is_some() || node.details.is_some() {
+                let bx = node.take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].rows_removed_by_index_recheck = v
+                node.details = .Some(move bx)
+            }
+            return
+        }
+    }
+    skip_value(src, mut st)?
+}
+
+@cold
+priv fn finalize_cold_node_state(
+    mut cold_states: Vec<ColdNodeState>,
+    mut node: pgclot_core.model.PlanNode,
+) {
+    let cs = cold_states.pop() ?? empty_cold_node_state()
+    let io_fin = cs.io.finish()
+    if io_fin.has_any() || io_fin.io_legacy_combined || node.io_wal.is_some() {
+        let bx = node.take_or_init_io_wal()
+        let sl = bx.view_of_mut()
+        sl[0u64].io_timing_inclusive_ms = io_fin
+        sl[0u64].io_timing_exclusive_ms = pgclot_core.model.IoTiming.zero(io_fin.io_legacy_combined)
+        node.io_wal = .Some(move bx)
+    }
+    let sort = SortState {
+        method: cs.direct_sort_method,
+        space_type: cs.direct_sort_space_type,
+        space_kb: cs.direct_sort_space_kb,
+    }
+    if sort.space_type is .None {
+        if cs.full_sort_grp is .Some(fg) {
+            apply_inc_sort_group(fg, mut sort)
+        }
+        if cs.pre_sort_grp is .Some(pg) {
+            apply_inc_sort_group(pg, mut sort)
+        }
+    }
+    for ws in cs.worker_sorts {
+        apply_worker_sort_capture(ws, mut sort)
+    }
+    if sort.method.is_some() || sort.space_type.is_some() || sort.space_kb.is_some() || node.details.is_some() {
+        let bx = node.take_or_init_details()
+        let sl = bx.view_of_mut()
+        sl[0u64].sort_method = sort.method
+        sl[0u64].sort_space_type = sort.space_type
+        sl[0u64].sort_space_kb = sort.space_kb
+        node.details = .Some(move bx)
+    }
+}
+
+@inline(never)
+priv fn parse_plans_array(
+    text: str,
+    src: [u8],
+    parent_id: u32,
+    child_depth: u32,
+    mut st: JState,
+    mut ctx: FlatBuildCtx,
+) fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    let id_u = parent_id.to_u64()
+    if st.pos < n && src[st.pos] == '[' {
+        enter_container(src, mut st, '[')?
+        let base = ctx.kids_scratch.len()
+        skip_ws(src, mut st)
+        if st.pos < n && src[st.pos] == ']' {
+            st.pos += 1u64
+            st.depth -= 1u32
+        } else {
+            while true {
+                skip_ws(src, mut st)
+                if st.pos >= n || src[st.pos] != '{' {
+                    fail invalid_msg("Plan element is not an object")
+                }
+                let dummy_wal = false
+                let cid = parse_plan_node_streaming(
+                    text,
+                    src,
+                    .Some(parent_id),
+                    child_depth,
+                    mut st,
+                    mut ctx,
+                    mut dummy_wal,
+                )?
+                ctx.kids_scratch.push(cid)
+                skip_ws(src, mut st)
+                if st.pos >= n {
+                    fail error_at(src, st.pos, "unterminated Plans array")
+                }
+                if src[st.pos] == ']' {
+                    st.pos += 1u64
+                    st.depth -= 1u32
+                    break
+                }
+                if src[st.pos] == ',' {
+                    st.pos += 1u64
+                    count_comma(mut st)?
+                } else {
+                    fail error_at(src, st.pos, "expected ',' or ']'")
+                }
+            }
+        }
+        let cstart = ctx.child_pool.len().to_u32()
+        let end = ctx.kids_scratch.len()
+        let clen = (end - base).to_u32()
+        if clen > 0u32 {
+            let kids_view: [u32] = ctx.kids_scratch[base..end]
+            for kcid in kids_view {
+                ctx.child_pool.push(kcid)
+            }
+        }
+        ctx.kids_scratch.truncate(base)
+        ctx.child_start[id_u] = cstart
+        ctx.child_len[id_u] = clen
+    } else if is_null_value(src, st.pos) {
+        skip_literal(src, mut st)?
+        ctx.child_start[id_u] = 0u32
+        ctx.child_len[id_u] = 0u32
+    } else {
+        fail invalid_msg("Plans is not an array")
+    }
+}
+
+// Parses consecutive fields of one PlanNode while holding a direct `mut node` borrow
+// (zero `ctx.nodes[id_u]` bounds checks). Returns `true` if `"Plans":` was encountered
+// so the caller can recurse safely, or `false` when the closing `}` was consumed.
+@inline(never)
+priv fn parse_node_body_until_plans(
+    text: str,
+    src: [u8],
+    id: u32,
+    mut st: JState,
+    mut node: pgclot_core.model.PlanNode,
+    mut cold_states: Vec<ColdNodeState>,
+    mut has_cold: bool,
+    mut has_node_type: bool,
+    mut node_type_is_str: bool,
+    mut plan_width: u64,
+    mut node_flags: u8,
+    mut plan_has_wal: bool,
+    mut scratch: str,
+) -> bool fails { pgclot_core.model.CoreError } {
+    let n = src.len()
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        let klen = kb.len()
+        expect_colon(src, mut st)?
+
+        match klen {
+            5u64 => {
+                if std.bytes.eq(kb, "Plans") {
+                    return true
+                }
+                if std.bytes.eq(kb, "Alias") {
+                    node.alias = read_opt_str(text, src, mut st)?
+                } else {
+                    skip_value(src, mut st)?
+                }
+            },
+            6u64 => {
+                if std.bytes.eq(kb, "Schema") {
+                    node.schema = read_opt_str(text, src, mut st)?
+                } else if std.bytes.eq(kb, "Filter") {
+                    node.filter = read_opt_str(text, src, mut st)?
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            9u64 => {
+                if std.bytes.eq(kb, "Node Type") {
+                    has_node_type = true
+                    if st.pos < n && src[st.pos] == '"' {
+                        let raw_nt = read_str_val(text, src, mut st)?
+                        node_type_is_str = true
+                        if raw_nt.starts_with("Parallel ") {
+                            node.parallel_aware = true
+                            node.node_type = raw_nt[9u64..raw_nt.len()].clone()
+                        } else {
+                            node.node_type = raw_nt
+                        }
+                    } else {
+                        node_type_is_str = false
+                        skip_value(src, mut st)?
+                    }
+                } else if std.bytes.eq(kb, "Plan Rows") {
+                    node.rows.planned = read_opt_f64(text, src, mut st)? ?? 0.0
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            10u64 => {
+                if std.bytes.eq(kb, "Total Cost") {
+                    node.cost.total = read_opt_f64(text, src, mut st)? ?? 0.0
+                } else if std.bytes.eq(kb, "Plan Width") {
+                    plan_width = read_opt_u64(text, src, mut st)? ?? 0u64
+                } else if std.bytes.eq(kb, "Index Name") {
+                    let v = read_opt_str(text, src, mut st)?
+                    if v.is_some() || node.details.is_some() {
+                        let bx = node.take_or_init_details()
+                        let sl = bx.view_of_mut()
+                        sl[0u64].index_name = v
+                        node.details = .Some(move bx)
+                    }
+                } else if std.bytes.eq(kb, "Index Cond") {
+                    let v = read_opt_str(text, src, mut st)?
+                    if v.is_some() || node.details.is_some() {
+                        let bx = node.take_or_init_details()
+                        let sl = bx.view_of_mut()
+                        sl[0u64].index_cond = v
+                        node.details = .Some(move bx)
+                    }
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            11u64 => {
+                if std.bytes.eq(kb, "Actual Rows") {
+                    if read_opt_f64(text, src, mut st)? is .Some(v) {
+                        node.rows.actual_per_loop = v
+                        node_flags = node_flags | FLAG_HAS_ACTUAL_ROWS
+                    }
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            12u64 => {
+                if std.bytes.eq(kb, "Actual Loops") {
+                    if read_opt_u64(text, src, mut st)? is .Some(v) {
+                        node.rows.loops = v
+                        st.has_actual = true
+                        node_flags = node_flags | FLAG_HAS_ACTUAL_LOOPS
+                    }
+                } else if std.bytes.eq(kb, "Startup Cost") {
+                    node.cost.startup = read_opt_f64(text, src, mut st)? ?? 0.0
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            13u64 => {
+                if std.bytes.eq(kb, "Relation Name") {
+                    node.relation = read_opt_str(text, src, mut st)?
+                } else if std.bytes.eq(kb, "Async Capable") {
+                    skip_value(src, mut st)?
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            14u64 => {
+                if std.bytes.eq(kb, "Parallel Aware") {
+                    if read_opt_bool(src, mut st)? ?? false {
+                        node.parallel_aware = true
+                    }
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            16u64 => {
+                let non_null = !is_null_value(src, st.pos)
+                if kb[15u64] != 's' || !parse_buffer_key(kb, text, src, mut st, mut node, non_null)? {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, non_null)?
+                }
+            },
+            17u64 => {
+                if kb[16u64] == 's' {
+                    let non_null = !is_null_value(src, st.pos)
+                    if !parse_buffer_key(kb, text, src, mut st, mut node, non_null)? {
+                        parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, non_null)?
+                    }
+                } else if std.bytes.eq(kb, "Actual Total Time") {
+                    if read_opt_f64(text, src, mut st)? is .Some(v) {
+                        node.time.total_per_loop_ms = v
+                        st.has_actual = true
+                        node_flags = node_flags | FLAG_HAS_ACTUAL_TOTAL
+                    }
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            18u64 => {
+                let non_null = !is_null_value(src, st.pos)
+                if kb[17u64] != 's' || !parse_buffer_key(kb, text, src, mut st, mut node, non_null)? {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, non_null)?
+                }
+            },
+            19u64 => {
+                if kb[18u64] == 's' {
+                    let non_null = !is_null_value(src, st.pos)
+                    if !parse_buffer_key(kb, text, src, mut st, mut node, non_null)? {
+                        parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, non_null)?
+                    }
+                } else if std.bytes.eq(kb, "Parent Relationship") {
+                    if read_opt_str(text, src, mut st)? is .Some(pr) {
+                        node.parent_rel = pr
+                        node_flags = node_flags | FLAG_HAS_PARENT_REL
+                    }
+                } else if std.bytes.eq(kb, "Actual Startup Time") {
+                    if read_opt_f64(text, src, mut st)? is .Some(v) {
+                        node.time.startup_ms = v
+                        node_flags = node_flags | FLAG_HAS_ACTUAL_STARTUP
+                    }
+                } else {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+                }
+            },
+            20u64 => {
+                let non_null = !is_null_value(src, st.pos)
+                if kb[19u64] != 's' || !parse_buffer_key(kb, text, src, mut st, mut node, non_null)? {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, non_null)?
+                }
+            },
+            21u64 => {
+                let non_null = !is_null_value(src, st.pos)
+                if kb[20u64] != 's' || !parse_buffer_key(kb, text, src, mut st, mut node, non_null)? {
+                    parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, non_null)?
+                }
+            },
+            22u64 => {
+                if std.bytes.eq(kb, "Rows Removed by Filter") {
+                    node.rows_removed_by_filter = read_opt_f64(text, src, mut st)?
+                } else {
+                    skip_value(src, mut st)?
+                }
+            },
+            _ => {
+                parse_cold_node_key(kb, text, src, id, mut st, mut node, mut cold_states, mut has_cold, mut plan_has_wal, !is_null_value(src, st.pos))?
+            },
+        }
+
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated plan node object")
+        }
+        let delim = src[st.pos]
+        if delim == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            return false
+        }
+        if delim == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
+    }
+    false
+}
+
+priv fn parse_plan_node_streaming(
+    text: str,
+    src: [u8],
+    parent_id: Option<u32>,
+    plan_depth: u32,
+    mut st: JState,
+    mut ctx: FlatBuildCtx,
+    mut plan_has_wal: bool,
+) -> u32 fails { pgclot_core.model.CoreError } {
+    if plan_depth >= pgclot_core.model.MAX_PLAN_DEPTH {
         fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_PLAN_DEPTH }
     }
     if st.node_count >= pgclot_core.model.MAX_PLAN_NODES {
         fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
     }
-    st.node_count += 1
-    let pair = parse_node_self(node, mut st)?
-    (std.Box.new(pair.0), pair.1)
-}
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        fail invalid_msg("Plan element is not an object")
+    }
+    enter_container(src, mut st, '{')?
+    st.node_count += 1u32
 
-priv fn append_child_box(
-    mut parent: std.Box<pgclot_core.model.RawNode>,
-    mut child: std.Box<pgclot_core.model.RawNode>,
-) {
-    let child_val = std.Box.take(mut child)
-    let parent_view = std.Box.view_of_mut(mut parent)
-    parent_view[0u64].plans.push(child_val)
-}
+    let id = ctx.nodes.len().to_u32()
+    let id_u = id.to_u64()
+    push_empty_plan_node(mut ctx, id, parent_id, plan_depth)
 
-priv fn parse_node(
-    node: std.json.DocNode,
-    depth: u32,
-    mut st: ParseState,
-) -> std.Box<pgclot_core.model.RawNode> fails { pgclot_core.model.CoreError } {
-    let seed = parse_node_seed(node, depth, mut st)?
-    let raw_box = seed.0
-    let plans_opt = seed.1
-    if plans_opt is .Some(plans_node) {
-        if plans_node.is_array() {
-            let pit = plans_node.elems()
-            while pit.next(plans_node) is .Some(child) {
-                if !child.is_object() {
-                    fail invalid_msg("Plan element is not an object")
-                }
-                let child_box = parse_node(child, depth + 1u32, mut st)?
-                append_child_box(mut raw_box, mut child_box)
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        fail invalid_msg("missing required field")
+    }
+
+    let has_node_type = false
+    let node_type_is_str = false
+    let has_cold = false
+    let plan_width = 0u64
+    let node_flags = 0u8
+    let scratch: str = ""
+    let nodes_base = ctx.nodes.len()
+    let pool_base = ctx.child_pool.len()
+    let saw_plans_before = false
+    let outer_actual = st.has_actual
+    let outer_buffers = st.has_buffers
+    let outer_io = st.has_io_timing
+    st.has_actual = false
+    st.has_buffers = false
+    st.has_io_timing = false
+    let own_actual = false
+    let own_buffers = false
+    let own_io = false
+    let kids_actual = false
+    let kids_buffers = false
+    let kids_io = false
+
+    while true {
+        let saw_plans = parse_node_body_until_plans(
+            text,
+            src,
+            id,
+            mut st,
+            mut ctx.nodes[id_u],
+            mut ctx.cold_states,
+            mut has_cold,
+            mut has_node_type,
+            mut node_type_is_str,
+            mut plan_width,
+            mut node_flags,
+            mut plan_has_wal,
+            mut scratch,
+        )?
+        own_actual = own_actual || st.has_actual
+        own_buffers = own_buffers || st.has_buffers
+        own_io = own_io || st.has_io_timing
+        if !saw_plans {
+            break
+        }
+        if saw_plans_before {
+            ctx.nodes.truncate(nodes_base)
+            ctx.child_start.truncate(nodes_base)
+            ctx.child_len.truncate(nodes_base)
+            ctx.child_pool.truncate(pool_base)
+            if ctx.want_raw {
+                ctx.plan_widths.truncate(nodes_base)
+                ctx.node_flags.truncate(nodes_base)
             }
-        } else if !plans_node.is_null() {
-            fail invalid_msg("Plans is not an array")
+            ctx.child_start[id_u] = 0u32
+            ctx.child_len[id_u] = 0u32
+            st.node_count = nodes_base.to_u32()
+        }
+        saw_plans_before = true
+        st.has_actual = false
+        st.has_buffers = false
+        st.has_io_timing = false
+        parse_plans_array(text, src, id, plan_depth + 1u32, mut st, mut ctx)?
+        kids_actual = st.has_actual
+        kids_buffers = st.has_buffers
+        kids_io = st.has_io_timing
+        st.has_actual = false
+        st.has_buffers = false
+        st.has_io_timing = false
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated plan node object")
+        }
+        let delim = src[st.pos]
+        if delim == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if delim == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
         }
     }
-    raw_box
+
+    st.has_actual = outer_actual || own_actual || kids_actual
+    st.has_buffers = outer_buffers || own_buffers || kids_buffers
+    st.has_io_timing = outer_io || own_io || kids_io
+
+    if !has_node_type {
+        fail invalid_msg("missing required field")
+    }
+    if !node_type_is_str {
+        fail invalid_msg("required field is not a string")
+    }
+
+    if ctx.want_raw {
+        ctx.plan_widths[id_u] = plan_width
+        ctx.node_flags[id_u] = node_flags
+    }
+    if has_cold {
+        finalize_cold_node_state(mut ctx.cold_states, mut ctx.nodes[id_u])
+    }
+    id
 }
 
-priv fn parse_triggers(
-    root: std.json.DocNode,
+// ---------------------------------------------------------------------------
+// Root-level streaming helpers (Triggers, JIT, Settings, Planning, Serialization)
+// ---------------------------------------------------------------------------
+
+priv fn is_buffer_key_bytes(kb: [u8]) -> bool {
+    let klen = kb.len()
+    if klen == 16u64 {
+        bytes_eq_lit(kb, 0u64, 16u64, "Local Hit Blocks")
+            || bytes_eq_lit(kb, 0u64, 16u64, "Temp Read Blocks")
+    } else if klen == 17u64 {
+        bytes_eq_lit(kb, 0u64, 17u64, "Shared Hit Blocks")
+            || bytes_eq_lit(kb, 0u64, 17u64, "Local Read Blocks")
+    } else if klen == 18u64 {
+        bytes_eq_lit(kb, 0u64, 18u64, "Shared Read Blocks")
+    } else if klen == 19u64 {
+        bytes_eq_lit(kb, 0u64, 19u64, "Temp Written Blocks")
+    } else if klen == 20u64 {
+        bytes_eq_lit(kb, 0u64, 20u64, "Local Dirtied Blocks")
+            || bytes_eq_lit(kb, 0u64, 20u64, "Local Written Blocks")
+    } else if klen == 21u64 {
+        bytes_eq_lit(kb, 0u64, 21u64, "Shared Dirtied Blocks")
+            || bytes_eq_lit(kb, 0u64, 21u64, "Shared Written Blocks")
+    } else {
+        false
+    }
+}
+
+priv fn is_io_key_bytes(kb: [u8]) -> bool {
+    let klen = kb.len()
+    if klen == 13u64 {
+        bytes_eq_lit(kb, 0u64, 13u64, "I/O Read Time")
+    } else if klen == 14u64 {
+        bytes_eq_lit(kb, 0u64, 14u64, "I/O Write Time")
+    } else if klen == 18u64 {
+        bytes_eq_lit(kb, 0u64, 18u64, "Temp I/O Read Time")
+    } else if klen == 19u64 {
+        bytes_eq_lit(kb, 0u64, 19u64, "Local I/O Read Time")
+            || bytes_eq_lit(kb, 0u64, 19u64, "Temp I/O Write Time")
+    } else if klen == 20u64 {
+        bytes_eq_lit(kb, 0u64, 20u64, "Shared I/O Read Time")
+            || bytes_eq_lit(kb, 0u64, 20u64, "Local I/O Write Time")
+    } else if klen == 21u64 {
+        bytes_eq_lit(kb, 0u64, 21u64, "Shared I/O Write Time")
+    } else {
+        false
+    }
+}
+
+priv fn parse_triggers_streaming(
+    text: str,
+    src: [u8],
+    mut st: JState,
 ) -> Vec<pgclot_core.model.TriggerInfo> fails { pgclot_core.model.CoreError } {
     let out: Vec<pgclot_core.model.TriggerInfo> = []
-    let .Some(v) = root.get("Triggers") else { return out }
-    if v.is_null() || !v.is_array() {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '[' {
+        skip_value(src, mut st)?
         return out
     }
-    let it = v.elems()
-    while it.next(v) is .Some(tn) {
-        if !tn.is_object() {
+    enter_container(src, mut st, '[')?
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == ']' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return out
+    }
+    let scratch: str = ""
+    while true {
+        skip_ws(src, mut st)
+        if st.pos >= n || src[st.pos] != '{' {
             fail invalid_msg("Trigger entry is not an object")
         }
+        enter_container(src, mut st, '{')?
+        let trigger_name: str = ""
+        let relation: str = ""
+        let constraint_name: Option<str> = .None
+        let time_ms = 0.0
+        let called = 0u64
+        skip_ws(src, mut st)
+        if st.pos < n && src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+        } else {
+            while true {
+                skip_ws(src, mut st)
+                let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+                let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+                expect_colon(src, mut st)?
+                if bytes_eq_lit(kb, 0u64, kb.len(), "Trigger Name") {
+                    trigger_name = read_opt_str(text, src, mut st)? ?? ""
+                } else if bytes_eq_lit(kb, 0u64, kb.len(), "Relation") {
+                    relation = read_opt_str(text, src, mut st)? ?? ""
+                } else if bytes_eq_lit(kb, 0u64, kb.len(), "Constraint Name") {
+                    constraint_name = read_opt_str(text, src, mut st)?
+                } else if bytes_eq_lit(kb, 0u64, kb.len(), "Time") {
+                    time_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                } else if bytes_eq_lit(kb, 0u64, kb.len(), "Called") {
+                    called = read_opt_u64(text, src, mut st)? ?? 0u64
+                } else {
+                    skip_value(src, mut st)?
+                }
+                skip_ws(src, mut st)
+                if st.pos >= n {
+                    fail error_at(src, st.pos, "unterminated trigger object")
+                }
+                if src[st.pos] == '}' {
+                    st.pos += 1u64
+                    st.depth -= 1u32
+                    break
+                }
+                if src[st.pos] == ',' {
+                    st.pos += 1u64
+                    count_comma(mut st)?
+                } else {
+                    fail error_at(src, st.pos, "expected ',' or '}'")
+                }
+            }
+        }
         out.push(pgclot_core.model.TriggerInfo {
-            trigger_name: opt_str(tn, "Trigger Name") ?? "",
-            relation: opt_str(tn, "Relation") ?? "",
-            constraint_name: opt_str(tn, "Constraint Name"),
-            time_ms: opt_f64(tn, "Time") ?? 0.0,
-            called: opt_u64(tn, "Called") ?? 0,
+            trigger_name,
+            relation,
+            constraint_name,
+            time_ms,
+            called,
         })
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated Triggers array")
+        }
+        if src[st.pos] == ']' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            return out
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or ']'")
+        }
     }
     out
 }
 
-priv fn parse_jit(root: std.json.DocNode) -> Option<pgclot_core.model.JitInfo> {
-    let .Some(v) = root.get("JIT") else { return .None }
-    if v.is_null() || !v.is_object() {
+priv fn parse_jit_streaming(
+    text: str,
+    src: [u8],
+    mut st: JState,
+) -> Option<pgclot_core.model.JitInfo> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        skip_value(src, mut st)?
         return .None
     }
-    let functions = opt_u64(v, "Functions") ?? 0
-    let inlining = false
-    let optimization = false
-    let expressions = false
-    let deforming = false
-    let options_opt = v.get("Options")
-    if options_opt is .Some(opts_node) && opts_node.is_object() {
-        inlining = opt_bool(opts_node, "Inlining") ?? false
-        optimization = opt_bool(opts_node, "Optimization") ?? false
-        expressions = opt_bool(opts_node, "Expressions") ?? false
-        deforming = opt_bool(opts_node, "Deforming") ?? false
+    enter_container(src, mut st, '{')?
+    let jit = pgclot_core.model.JitInfo {
+        functions: 0u64,
+        inlining: false,
+        optimization: false,
+        expressions: false,
+        deforming: false,
+        timing_generation_ms: 0.0,
+        timing_inlining_ms: 0.0,
+        timing_optimization_ms: 0.0,
+        timing_emission_ms: 0.0,
+        timing_deform_ms: 0.0,
+        timing_total_ms: 0.0,
     }
-    let generation = 0.0
-    let inlining_ms = 0.0
-    let optimization_ms = 0.0
-    let emission_ms = 0.0
-    let deform_ms = 0.0
-    let total_ms = 0.0
-    let timing_opt = v.get("Timing")
-    if timing_opt is .Some(tm) && tm.is_object() {
-        generation = opt_f64(tm, "Generation") ?? 0.0
-        inlining_ms = opt_f64(tm, "Inlining") ?? 0.0
-        optimization_ms = opt_f64(tm, "Optimization") ?? 0.0
-        emission_ms = opt_f64(tm, "Emission") ?? 0.0
-        deform_ms = opt_f64(tm, "Deform") ?? 0.0
-        total_ms = opt_f64(tm, "Total") ?? 0.0
+    let scratch: str = ""
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return .Some(jit)
     }
-    .Some(pgclot_core.model.JitInfo {
-        functions,
-        inlining,
-        optimization,
-        expressions,
-        deforming,
-        timing_generation_ms: generation,
-        timing_inlining_ms: inlining_ms,
-        timing_optimization_ms: optimization_ms,
-        timing_emission_ms: emission_ms,
-        timing_deform_ms: deform_ms,
-        timing_total_ms: total_ms,
-    })
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        expect_colon(src, mut st)?
+        if bytes_eq_lit(kb, 0u64, kb.len(), "Functions") {
+            jit.functions = read_opt_u64(text, src, mut st)? ?? 0u64
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Options") && st.pos < n && src[st.pos] == '{' {
+            enter_container(src, mut st, '{')?
+            skip_ws(src, mut st)
+            if st.pos < n && src[st.pos] == '}' {
+                st.pos += 1u64
+                st.depth -= 1u32
+            } else {
+                while true {
+                    skip_ws(src, mut st)
+                    let (oraw, ok0, ok1) = read_key_span(src, mut st, mut scratch)?
+                    let okb: [u8] = if oraw { src[ok0..ok1] } else { scratch }
+                    expect_colon(src, mut st)?
+                    if bytes_eq_lit(okb, 0u64, okb.len(), "Inlining") {
+                        jit.inlining = read_opt_bool(src, mut st)? ?? false
+                    } else if bytes_eq_lit(okb, 0u64, okb.len(), "Optimization") {
+                        jit.optimization = read_opt_bool(src, mut st)? ?? false
+                    } else if bytes_eq_lit(okb, 0u64, okb.len(), "Expressions") {
+                        jit.expressions = read_opt_bool(src, mut st)? ?? false
+                    } else if bytes_eq_lit(okb, 0u64, okb.len(), "Deforming") {
+                        jit.deforming = read_opt_bool(src, mut st)? ?? false
+                    } else {
+                        skip_value(src, mut st)?
+                    }
+                    skip_ws(src, mut st)
+                    if st.pos >= n {
+                        fail error_at(src, st.pos, "unterminated JIT Options")
+                    }
+                    if src[st.pos] == '}' {
+                        st.pos += 1u64
+                        st.depth -= 1u32
+                        break
+                    }
+                    if src[st.pos] == ',' {
+                        st.pos += 1u64
+                        count_comma(mut st)?
+                    } else {
+                        fail error_at(src, st.pos, "expected ',' or '}'")
+                    }
+                }
+            }
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Timing") && st.pos < n && src[st.pos] == '{' {
+            enter_container(src, mut st, '{')?
+            skip_ws(src, mut st)
+            if st.pos < n && src[st.pos] == '}' {
+                st.pos += 1u64
+                st.depth -= 1u32
+            } else {
+                while true {
+                    skip_ws(src, mut st)
+                    let (traw, tk0, tk1) = read_key_span(src, mut st, mut scratch)?
+                    let tkb: [u8] = if traw { src[tk0..tk1] } else { scratch }
+                    expect_colon(src, mut st)?
+                    if bytes_eq_lit(tkb, 0u64, tkb.len(), "Generation") {
+                        jit.timing_generation_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                    } else if bytes_eq_lit(tkb, 0u64, tkb.len(), "Inlining") {
+                        jit.timing_inlining_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                    } else if bytes_eq_lit(tkb, 0u64, tkb.len(), "Optimization") {
+                        jit.timing_optimization_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                    } else if bytes_eq_lit(tkb, 0u64, tkb.len(), "Emission") {
+                        jit.timing_emission_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                    } else if bytes_eq_lit(tkb, 0u64, tkb.len(), "Deform") {
+                        jit.timing_deform_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                    } else if bytes_eq_lit(tkb, 0u64, tkb.len(), "Total") {
+                        jit.timing_total_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+                    } else {
+                        skip_value(src, mut st)?
+                    }
+                    skip_ws(src, mut st)
+                    if st.pos >= n {
+                        fail error_at(src, st.pos, "unterminated JIT Timing")
+                    }
+                    if src[st.pos] == '}' {
+                        st.pos += 1u64
+                        st.depth -= 1u32
+                        break
+                    }
+                    if src[st.pos] == ',' {
+                        st.pos += 1u64
+                        count_comma(mut st)?
+                    } else {
+                        fail error_at(src, st.pos, "expected ',' or '}'")
+                    }
+                }
+            }
+        } else {
+            skip_value(src, mut st)?
+        }
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated JIT object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
+    }
+    .Some(jit)
 }
 
-priv fn parse_settings(root: std.json.DocNode) -> Vec<(str, str)> {
+priv fn parse_settings_streaming(
+    text: str,
+    src: [u8],
+    mut st: JState,
+) -> Vec<(str, str)> fails { pgclot_core.model.CoreError } {
     let out: Vec<(str, str)> = []
-    let .Some(v) = root.get("Settings") else { return out }
-    if v.is_null() || !v.is_object() {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        skip_value(src, mut st)?
         return out
     }
-    let it = v.fields()
-    while it.next(v) is .Some(f) {
-        let key = f.key_str()
-        let val = f.value.as_str() ?? ""
+    enter_container(src, mut st, '{')?
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return out
+    }
+    while true {
+        skip_ws(src, mut st)
+        let key = read_str_val(text, src, mut st)?
+        expect_colon(src, mut st)?
+        let val = read_opt_str(text, src, mut st)? ?? ""
         out.push((key, val))
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated Settings object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
     }
     out.sort_by { a, b => std.text.cmp(a.0, b.0) }
     out
 }
 
-priv fn parse_planning_memory(
-    root: std.json.DocNode,
-    mut st: ParseState,
-) -> (Option<f64>, Option<f64>) {
-    let used: Option<f64> = .None
-    let allocated: Option<f64> = .None
-    let .Some(planning) = root.get("Planning") else { return (used, allocated) }
-    if planning.is_null() || !planning.is_object() {
-        return (used, allocated)
+priv fn parse_planning_mem_subobj(
+    text: str,
+    src: [u8],
+    mut st: JState,
+) -> (Option<f64>, Option<f64>) fails { pgclot_core.model.CoreError } {
+    enter_container(src, mut st, '{')?
+    let n = src.len()
+    let used_mem: Option<f64> = .None
+    let used_short: Option<f64> = .None
+    let alloc_mem: Option<f64> = .None
+    let alloc_short: Option<f64> = .None
+    let scratch: str = ""
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return (.None, .None)
     }
-    if has_buffer_keys(planning) {
-        st.has_buffers = true
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        expect_colon(src, mut st)?
+        if bytes_eq_lit(kb, 0u64, kb.len(), "Memory Used") {
+            used_mem = read_opt_f64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Used") {
+            used_short = read_opt_f64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Memory Allocated") {
+            alloc_mem = read_opt_f64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Allocated") {
+            alloc_short = read_opt_f64(text, src, mut st)?
+        } else {
+            skip_value(src, mut st)?
+        }
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated Memory object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
     }
-    if has_io_keys(planning) {
-        st.has_io_timing = true
-    }
-    let mem_opt = planning.get("Memory")
-    let mem_node = if mem_opt is .Some(m) && m.is_object() { m } else { planning }
-    let used_opt = opt_f64(mem_node, "Memory Used")
-    used = match used_opt {
-        .Some(x) => .Some(x),
-        .None => opt_f64(mem_node, "Used"),
-    }
-    let alloc_opt = opt_f64(mem_node, "Memory Allocated")
-    allocated = match alloc_opt {
-        .Some(x) => .Some(x),
-        .None => opt_f64(mem_node, "Allocated"),
-    }
-    (used, allocated)
+    let u: Option<f64> = match used_mem { .Some(v) => .Some(v), .None => used_short }
+    let a: Option<f64> = match alloc_mem { .Some(v) => .Some(v), .None => alloc_short }
+    (u, a)
 }
 
-priv fn parse_serialization(
-    root: std.json.DocNode,
-    mut st: ParseState,
-) -> Option<pgclot_core.model.SerializationSummary> {
-    let .Some(ser) = root.get("Serialization") else { return .None }
-    if ser.is_null() || !ser.is_object() {
-        return .None
+priv fn parse_planning_streaming(
+    text: str,
+    src: [u8],
+    mut st: JState,
+) -> (Option<f64>, Option<f64>) fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        skip_value(src, mut st)?
+        return (.None, .None)
     }
-    if has_buffer_keys(ser) {
-        st.has_buffers = true
+    enter_container(src, mut st, '{')?
+    let has_mem_sub = false
+    let sub_used: Option<f64> = .None
+    let sub_alloc: Option<f64> = .None
+    let top_used_mem: Option<f64> = .None
+    let top_used_short: Option<f64> = .None
+    let top_alloc_mem: Option<f64> = .None
+    let top_alloc_short: Option<f64> = .None
+    let scratch: str = ""
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return (.None, .None)
     }
-    if has_io_keys(ser) {
-        st.has_io_timing = true
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        expect_colon(src, mut st)?
+        let non_null = !is_null_value(src, st.pos)
+        if bytes_eq_lit(kb, 0u64, kb.len(), "Memory") && st.pos < n && src[st.pos] == '{' {
+            let pair = parse_planning_mem_subobj(text, src, mut st)?
+            has_mem_sub = true
+            sub_used = pair.0
+            sub_alloc = pair.1
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Memory Used") {
+            top_used_mem = read_opt_f64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Used") {
+            top_used_short = read_opt_f64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Memory Allocated") {
+            top_alloc_mem = read_opt_f64(text, src, mut st)?
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Allocated") {
+            top_alloc_short = read_opt_f64(text, src, mut st)?
+        } else {
+            if non_null {
+                if is_buffer_key_bytes(kb) {
+                    st.has_buffers = true
+                } else if is_io_key_bytes(kb) {
+                    st.has_io_timing = true
+                }
+            }
+            skip_value(src, mut st)?
+        }
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated Planning object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
     }
-    .Some(pgclot_core.model.SerializationSummary {
-        format: opt_str(ser, "Format") ?? "text",
-        time_ms: opt_f64(ser, "Time") ?? 0.0,
-        output_volume_kb: opt_u64(ser, "Output Volume") ?? 0,
-    })
+    if has_mem_sub {
+        (sub_used, sub_alloc)
+    } else {
+        let u: Option<f64> = match top_used_mem { .Some(v) => .Some(v), .None => top_used_short }
+        let a: Option<f64> = match top_alloc_mem { .Some(v) => .Some(v), .None => top_alloc_short }
+        (u, a)
+    }
 }
 
-priv fn query_id_from_node(n: std.json.DocNode) -> Option<str> {
-    let .Some(v) = n.get("Query Identifier") else { return .None }
-    if v.is_null() {
+priv fn parse_serialization_streaming(
+    text: str,
+    src: [u8],
+    mut st: JState,
+) -> Option<pgclot_core.model.SerializationSummary> fails { pgclot_core.model.CoreError } {
+    skip_ws(src, mut st)
+    let n = src.len()
+    if st.pos >= n || src[st.pos] != '{' {
+        skip_value(src, mut st)?
         return .None
     }
-    match v.as_i64() {
-        .Some(i) => {
-            let out: str = ""
-            out.push_i64(i)
-            .Some(out)
+    enter_container(src, mut st, '{')?
+    let format: str = "text"
+    let time_ms = 0.0
+    let output_volume_kb = 0u64
+    let scratch: str = ""
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+        return .Some(pgclot_core.model.SerializationSummary { format, time_ms, output_volume_kb })
+    }
+    while true {
+        skip_ws(src, mut st)
+        let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+        let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+        expect_colon(src, mut st)?
+        let non_null = !is_null_value(src, st.pos)
+        if bytes_eq_lit(kb, 0u64, kb.len(), "Format") {
+            format = read_opt_str(text, src, mut st)? ?? "text"
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Time") {
+            time_ms = read_opt_f64(text, src, mut st)? ?? 0.0
+        } else if bytes_eq_lit(kb, 0u64, kb.len(), "Output Volume") {
+            output_volume_kb = read_opt_u64(text, src, mut st)? ?? 0u64
+        } else {
+            if non_null {
+                if is_buffer_key_bytes(kb) {
+                    st.has_buffers = true
+                } else if is_io_key_bytes(kb) {
+                    st.has_io_timing = true
+                }
+            }
+            skip_value(src, mut st)?
+        }
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated Serialization object")
+        }
+        if src[st.pos] == '}' {
+            st.pos += 1u64
+            st.depth -= 1u32
+            break
+        }
+        if src[st.pos] == ',' {
+            st.pos += 1u64
+            count_comma(mut st)?
+        } else {
+            fail error_at(src, st.pos, "expected ',' or '}'")
+        }
+    }
+    .Some(pgclot_core.model.SerializationSummary { format, time_ms, output_volume_kb })
+}
+
+// ---------------------------------------------------------------------------
+// Core single-pass streaming entry point
+// ---------------------------------------------------------------------------
+
+priv struct ParsedInternal {
+    flat: FlatParsedPlan,
+    plan_widths: Vec<u64>,
+    node_flags: Vec<u8>,
+}
+
+priv fn parse_json_slice_internal(
+    text: str,
+    start_pos: u64,
+    want_raw: bool,
+) -> ParsedInternal fails { pgclot_core.model.CoreError } {
+    let src: [u8] = text
+    let n = src.len()
+    let est = (n - start_pos) / 550u64
+    let cap = if est < 8u64 {
+        8u64
+    } else if est > 20_000u64 {
+        20_000u64
+    } else {
+        est
+    }
+    let st = JState {
+        pos: start_pos,
+        depth: 0u32,
+        containers: 0u64,
+        values: 0u64,
+        node_count: 0u32,
+        has_buffers: false,
+        has_io_timing: false,
+        has_actual: false,
+    }
+    let raw_cap = if want_raw { cap } else { 0u64 }
+    let cold_states: Vec<ColdNodeState> = []
+    let ctx = FlatBuildCtx {
+        nodes: std.Vec.with_capacity(cap),
+        child_pool: std.Vec.with_capacity(cap),
+        child_start: std.Vec.with_capacity(cap),
+        child_len: std.Vec.with_capacity(cap),
+        kids_scratch: std.Vec.with_capacity(64u64),
+        cold_states,
+        want_raw,
+        plan_widths: std.Vec.with_capacity(raw_cap),
+        node_flags: std.Vec.with_capacity(raw_cap),
+    }
+
+    skip_ws(src, mut st)
+    if st.pos >= n {
+        fail pgclot_core.model.CoreError.EmptyInput
+    }
+    let is_root_array = false
+    if src[st.pos] == '[' {
+        is_root_array = true
+        enter_container(src, mut st, '[')?
+        skip_ws(src, mut st)
+        if st.pos >= n {
+            fail error_at(src, st.pos, "unterminated root array")
+        }
+        if src[st.pos] == ']' {
+            fail invalid_msg("root array is empty")
+        }
+        if src[st.pos] != '{' {
+            // Enforce depth/container/value limits before failing on non-object element.
+            skip_value(src, mut st)?
+            fail invalid_msg("root array element is not an object")
+        }
+    } else if src[st.pos] != '{' {
+        fail invalid_msg("root JSON value is not an object")
+    }
+
+    enter_container(src, mut st, '{')?
+    let has_plan = false
+    let plan_is_obj = false
+    let plan_has_wal = false
+    let plan_has_actual = false
+    let plan_has_buffers = false
+    let plan_has_io_timing = false
+    let planning_has_buffers = false
+    let planning_has_io_timing = false
+    let ser_has_buffers = false
+    let ser_has_io_timing = false
+    let root_has_wal = false
+    let root_wal = pgclot_core.model.WalStats.zero()
+    let planning_time_ms: Option<f64> = .None
+    let execution_time_ms: Option<f64> = .None
+    let query_identifier: Option<str> = .None
+    let planning_memory_used_kb: Option<f64> = .None
+    let planning_memory_allocated_kb: Option<f64> = .None
+    let serialization: Option<pgclot_core.model.SerializationSummary> = .None
+    let triggers: Vec<pgclot_core.model.TriggerInfo> = []
+    let jit: Option<pgclot_core.model.JitInfo> = .None
+    let settings: Vec<(str, str)> = []
+    let scratch: str = ""
+
+    skip_ws(src, mut st)
+    if st.pos < n && src[st.pos] == '}' {
+        st.pos += 1u64
+        st.depth -= 1u32
+    } else {
+        while true {
+            skip_ws(src, mut st)
+            let (raw, k0, k1) = read_key_span(src, mut st, mut scratch)?
+            let kb: [u8] = if raw { src[k0..k1] } else { scratch }
+            let klen = kb.len()
+            expect_colon(src, mut st)?
+            let non_null = !is_null_value(src, st.pos)
+
+            if klen == 4u64 && bytes_eq_lit(kb, 0u64, 4u64, "Plan") {
+                has_plan = true
+                ctx.nodes.clear()
+                ctx.child_pool.clear()
+                ctx.child_start.clear()
+                ctx.child_len.clear()
+                ctx.kids_scratch.clear()
+                ctx.cold_states.clear()
+                ctx.plan_widths.clear()
+                ctx.node_flags.clear()
+                st.node_count = 0u32
+                plan_has_wal = false
+                st.has_actual = false
+                st.has_buffers = false
+                st.has_io_timing = false
+                if st.pos < n && src[st.pos] == '{' {
+                    plan_is_obj = true
+                    let _ = parse_plan_node_streaming(
+                        text,
+                        src,
+                        .None,
+                        0u32,
+                        mut st,
+                        mut ctx,
+                        mut plan_has_wal,
+                    )?
+                    plan_has_actual = st.has_actual
+                    plan_has_buffers = st.has_buffers
+                    plan_has_io_timing = st.has_io_timing
+                } else {
+                    plan_is_obj = false
+                    plan_has_actual = false
+                    plan_has_buffers = false
+                    plan_has_io_timing = false
+                    skip_value(src, mut st)?
+                }
+            } else if klen == 3u64 && bytes_eq_lit(kb, 0u64, 3u64, "JIT") {
+                jit = parse_jit_streaming(text, src, mut st)?
+            } else if klen == 7u64 && bytes_eq_lit(kb, 0u64, 7u64, "WAL FPI") {
+                if non_null { root_has_wal = true }
+                root_wal.fpi = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if klen == 8u64 {
+                if kb[0] == 'S' && bytes_eq_lit(kb, 0u64, 8u64, "Settings") {
+                    settings = parse_settings_streaming(text, src, mut st)?
+                } else if kb[0] == 'T' && bytes_eq_lit(kb, 0u64, 8u64, "Triggers") {
+                    triggers = parse_triggers_streaming(text, src, mut st)?
+                } else if kb[0] == 'P' && bytes_eq_lit(kb, 0u64, 8u64, "Planning") {
+                    st.has_buffers = false
+                    st.has_io_timing = false
+                    let pm = parse_planning_streaming(text, src, mut st)?
+                    planning_has_buffers = st.has_buffers
+                    planning_has_io_timing = st.has_io_timing
+                    planning_memory_used_kb = pm.0
+                    planning_memory_allocated_kb = pm.1
+                } else {
+                    skip_value(src, mut st)?
+                }
+            } else if klen == 9u64 && bytes_eq_lit(kb, 0u64, 9u64, "WAL Bytes") {
+                if non_null { root_has_wal = true }
+                root_wal.bytes = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if klen == 11u64 && bytes_eq_lit(kb, 0u64, 11u64, "WAL Records") {
+                if non_null { root_has_wal = true }
+                root_wal.records = read_opt_u64(text, src, mut st)? ?? 0u64
+            } else if klen == 13u64 {
+                if kb[0] == 'P' && bytes_eq_lit(kb, 0u64, 13u64, "Planning Time") {
+                    planning_time_ms = read_opt_f64(text, src, mut st)?
+                } else if kb[0] == 'S' && bytes_eq_lit(kb, 0u64, 13u64, "Serialization") {
+                    st.has_buffers = false
+                    st.has_io_timing = false
+                    serialization = parse_serialization_streaming(text, src, mut st)?
+                    ser_has_buffers = st.has_buffers
+                    ser_has_io_timing = st.has_io_timing
+                } else {
+                    skip_value(src, mut st)?
+                }
+            } else if klen == 14u64 && bytes_eq_lit(kb, 0u64, 14u64, "Execution Time") {
+                execution_time_ms = read_opt_f64(text, src, mut st)?
+            } else if klen == 16u64 && bytes_eq_lit(kb, 0u64, 16u64, "Query Identifier") {
+                query_identifier = read_opt_qid(text, src, mut st)?
+            } else {
+                skip_value(src, mut st)?
+            }
+
+            skip_ws(src, mut st)
+            if st.pos >= n {
+                fail error_at(src, st.pos, "unterminated root object")
+            }
+            if src[st.pos] == '}' {
+                st.pos += 1u64
+                st.depth -= 1u32
+                break
+            }
+            if src[st.pos] == ',' {
+                st.pos += 1u64
+                count_comma(mut st)?
+            } else {
+                fail error_at(src, st.pos, "expected ',' or '}'")
+            }
+        }
+    }
+
+    if is_root_array {
+        while true {
+            skip_ws(src, mut st)
+            if st.pos >= n {
+                fail error_at(src, st.pos, "unterminated root array")
+            }
+            if src[st.pos] == ']' {
+                st.pos += 1u64
+                st.depth -= 1u32
+                break
+            }
+            if src[st.pos] == ',' {
+                st.pos += 1u64
+                count_comma(mut st)?
+                skip_value(src, mut st)?
+            } else {
+                fail error_at(src, st.pos, "expected ',' or ']'")
+            }
+        }
+    }
+
+    skip_ws(src, mut st)
+    if st.pos < n {
+        fail error_at(src, st.pos, "trailing characters after JSON root")
+    }
+
+    st.has_actual = plan_has_actual
+    st.has_buffers = plan_has_buffers || planning_has_buffers || ser_has_buffers
+    st.has_io_timing = plan_has_io_timing || planning_has_io_timing || ser_has_io_timing
+
+    if !has_plan {
+        fail invalid_msg("missing Plan field")
+    }
+    if !plan_is_obj {
+        fail invalid_msg("Plan is not an object")
+    }
+    if !plan_has_wal && root_has_wal && ctx.nodes.len() > 0u64 {
+        if (root_wal.records | root_wal.fpi | root_wal.bytes) != 0u64 || ctx.nodes[0u64].io_wal.is_some() {
+            let bx = ctx.nodes[0u64].take_or_init_io_wal()
+            let sl = bx.view_of_mut()
+            sl[0u64].wal = root_wal
+            ctx.nodes[0u64].io_wal = .Some(move bx)
+        }
+    }
+
+    let FlatBuildCtx {
+        nodes,
+        child_pool,
+        child_start,
+        child_len,
+        kids_scratch: _,
+        cold_states: _,
+        want_raw: _,
+        plan_widths,
+        node_flags,
+    } = move ctx
+
+    ParsedInternal {
+        flat: FlatParsedPlan {
+            input_format: "json",
+            nodes,
+            child_pool,
+            child_start,
+            child_len,
+            has_actual: st.has_actual,
+            planning_time_ms,
+            execution_time_ms,
+            query_identifier,
+            planning_memory_used_kb,
+            planning_memory_allocated_kb,
+            serialization,
+            triggers,
+            jit,
+            settings,
+            has_buffers: st.has_buffers,
+            has_io_timing: st.has_io_timing,
         },
-        .None => v.as_str(),
+        plan_widths,
+        node_flags,
+    }
+}
+
+priv fn looks_like_json_edges_bytes(b: [u8], start: u64) -> bool {
+    let .Some(fi) = first_non_space_bytes(b, start) else { return false }
+    let last = b.len()
+    while last > start && is_json_ws(b[last - 1u64]) {
+        last -= 1u64
+    }
+    if last <= fi {
+        return false
+    }
+    let first_c = b[fi]
+    let last_c = b[last - 1u64]
+    (first_c == '[' && last_c == ']') || (first_c == '{' && last_c == '}')
+}
+
+priv fn parse_explain_json_core(
+    input: str,
+    opts: ParseOptions,
+    want_raw: bool,
+) -> ParsedInternal fails { pgclot_core.model.CoreError } {
+    let limit = effective_limit(opts.max_input_bytes)
+    let input_len = input.len()
+    if input_len > limit {
+        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: input_len, limit_bytes: limit }
+    }
+    let b: [u8] = input
+    let bom = strip_bom_offset(b)
+    if looks_like_json_edges_bytes(b, bom) {
+        return try {
+            parse_json_slice_internal(input, bom, want_raw)?
+        } catch {
+            e => match e {
+                pgclot_core.model.CoreError.InvalidJson { .. } => {
+                    if !looks_like_complete_json_bytes(b, bom) {
+                        let cleaned = strip_psql_wrapper_slow(input, bom)?
+                        parse_json_slice_internal(cleaned, 0u64, want_raw)?
+                    } else {
+                        fail e
+                    }
+                },
+                _ => fail e,
+            },
+        }
+    }
+    let cleaned = strip_psql_wrapper_slow(input, bom)?
+    parse_json_slice_internal(cleaned, 0u64, want_raw)?
+}
+
+pub fn parse_explain_json_flat(
+    input: str,
+    opts: ParseOptions,
+) -> FlatParsedPlan fails { pgclot_core.model.CoreError } {
+    parse_explain_json_core(input, opts, false)?.flat
+}
+
+// ---------------------------------------------------------------------------
+// Iterative RawNode reconstruction for legacy `parse_explain_json` API (no Box)
+// ---------------------------------------------------------------------------
+
+priv fn empty_raw_node() -> pgclot_core.model.RawNode {
+    let workers: Vec<pgclot_core.model.WorkerStats> = []
+    let plans: Vec<pgclot_core.model.RawNode> = []
+    pgclot_core.model.RawNode {
+        node_type: "",
+        parent_relationship: .None,
+        subplan_name: .None,
+        cte_name: .None,
+        relation_name: .None,
+        schema: .None,
+        alias: .None,
+        index_name: .None,
+        parallel_aware: false,
+        single_copy: false,
+        startup_cost: 0.0,
+        total_cost: 0.0,
+        plan_rows: 0.0,
+        plan_width: 0u64,
+        actual_startup_time: .None,
+        actual_total_time: .None,
+        actual_rows: .None,
+        actual_loops: .None,
+        buffers: pgclot_core.model.Buffers.zero(),
+        io_timing: pgclot_core.model.IoTiming.zero(false),
+        wal: pgclot_core.model.WalStats.zero(),
+        details: empty_details(),
+        workers_planned: 0u32,
+        workers_launched: 0u32,
+        workers,
+        plans,
+    }
+}
+
+priv fn flat_to_raw_plan_root(move parsed: ParsedInternal) -> pgclot_core.model.RawPlanRoot {
+    let ParsedInternal { flat, plan_widths, node_flags } = move parsed
+    let FlatParsedPlan {
+        input_format,
+        nodes,
+        child_pool,
+        child_start,
+        child_len,
+        has_actual: _,
+        planning_time_ms,
+        execution_time_ms,
+        query_identifier,
+        planning_memory_used_kb,
+        planning_memory_allocated_kb,
+        serialization,
+        triggers,
+        jit,
+        settings,
+        has_buffers,
+        has_io_timing,
+    } = move flat
+    let count = nodes.len()
+    let raw_slots: Vec<Option<pgclot_core.model.RawNode>> = std.Vec.with_capacity(count)
+    let k = 0u64
+    while k < count {
+        raw_slots.push(.None)
+        k += 1u64
+    }
+    // Reverse pre-order is guaranteed post-order because child id > parent id.
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        let nd = std.mem.replace(mut nodes[i], empty_plan_node(0u32, .None, 0u32))
+        let flags = node_flags[i]
+        let cstart = child_start[i].to_u64()
+        let clen = child_len[i].to_u64()
+        let plans: Vec<pgclot_core.model.RawNode> = std.Vec.with_capacity(clen)
+        let c = 0u64
+        while c < clen {
+            let cid = child_pool[cstart + c].to_u64()
+            let ch = std.mem.replace(mut raw_slots[cid], .None)
+            if ch is .Some(cn) {
+                plans.push(cn)
+            }
+            c += 1u64
+        }
+        let raw_bufs = nd.buffers_inclusive()
+        let raw_io = nd.io_timing_inclusive()
+        let raw_wal = nd.wal()
+        let raw_det = nd.to_raw_details()
+        let (subplan_name, cte_name, index_name): (Option<str>, Option<str>, Option<str>) = match nd.details {
+            .None => (.None, .None, .None),
+            .Some(db) => {
+                let dv = db.view()
+                (dv.subplan_name.clone(), dv.cte_name.clone(), dv.index_name.clone())
+            },
+        }
+        let parent_relationship: Option<str> = if (flags & FLAG_HAS_PARENT_REL) != 0u8 {
+            .Some(nd.parent_rel)
+        } else {
+            .None
+        }
+        let (workers_planned, workers_launched, workers) = match move nd.parallel {
+            .None => {
+                let empty_w: Vec<pgclot_core.model.WorkerStats> = []
+                (0u32, 0u32, empty_w)
+            },
+            .Some(pb) => {
+                let p = pb.take()
+                (p.workers_planned, p.workers_launched, p.workers)
+            },
+        }
+        raw_slots[i] = .Some(pgclot_core.model.RawNode {
+            node_type: nd.node_type,
+            parent_relationship,
+            subplan_name,
+            cte_name,
+            relation_name: nd.relation,
+            schema: nd.schema,
+            alias: nd.alias,
+            index_name,
+            parallel_aware: nd.parallel_aware,
+            single_copy: nd.single_copy,
+            startup_cost: nd.cost.startup,
+            total_cost: nd.cost.total,
+            plan_rows: nd.rows.planned,
+            plan_width: plan_widths[i],
+            actual_startup_time: if (flags & FLAG_HAS_ACTUAL_STARTUP) != 0u8 { .Some(nd.time.startup_ms) } else { .None },
+            actual_total_time: if (flags & FLAG_HAS_ACTUAL_TOTAL) != 0u8 { .Some(nd.time.total_per_loop_ms) } else { .None },
+            actual_rows: if (flags & FLAG_HAS_ACTUAL_ROWS) != 0u8 { .Some(nd.rows.actual_per_loop) } else { .None },
+            actual_loops: if (flags & FLAG_HAS_ACTUAL_LOOPS) != 0u8 { .Some(nd.rows.loops) } else { .None },
+            buffers: raw_bufs,
+            io_timing: raw_io,
+            wal: raw_wal,
+            details: raw_det,
+            workers_planned,
+            workers_launched,
+            workers,
+            plans,
+        })
+    }
+    let root_opt: Option<pgclot_core.model.RawNode> = if count > 0u64 { std.mem.replace(mut raw_slots[0u64], .None) } else { .None }
+    let root_plan = match move root_opt {
+        .Some(r) => r,
+        .None => empty_raw_node(),
+    }
+    pgclot_core.model.RawPlanRoot {
+        input_format,
+        plan: root_plan,
+        planning_time_ms,
+        execution_time_ms,
+        query_identifier,
+        planning_memory_used_kb,
+        planning_memory_allocated_kb,
+        serialization,
+        triggers,
+        jit,
+        settings,
+        has_buffers,
+        has_io_timing,
     }
 }
 
@@ -1540,77 +4209,6 @@ pub fn parse_explain_json(
     input: str,
     opts: ParseOptions,
 ) -> pgclot_core.model.RawPlanRoot fails { pgclot_core.model.CoreError } {
-    let limit = effective_limit(opts.max_input_bytes)
-    let input_len = input.len()
-    if input_len > limit {
-        fail pgclot_core.model.CoreError.InputTooLarge { size_bytes: input_len, limit_bytes: limit }
-    }
-    let json = strip_psql_wrapper(input, opts.max_input_bytes)?
-    let qid_prescan = prescan_json_limits(json)?
-    let doc = try {
-        std.json.Doc.parse_with(json, std.json.ParseOptions { max_depth: 300u64 })?
-    } catch {
-        e => {
-            let loc = e.location(json)
-            fail pgclot_core.model.CoreError.InvalidJson {
-                line: loc.line.to_u32(),
-                byte: loc.offset,
-                message: e.format(),
-            }
-        },
-    }
-    let root = doc.root()
-    let root_obj = if root.is_array() {
-        if root.len() == 0 {
-            fail invalid_msg("root array is empty")
-        }
-        let first = root.at(0u64) ?? root
-        if !first.is_object() {
-            fail invalid_msg("root array element is not an object")
-        }
-        first
-    } else if root.is_object() {
-        root
-    } else {
-        fail invalid_msg("root JSON value is not an object")
-    }
-    let plan_opt = root_obj.get("Plan")
-    let .Some(plan_node) = plan_opt else {
-        fail invalid_msg("missing Plan field")
-    }
-    if !plan_node.is_object() {
-        fail invalid_msg("Plan is not an object")
-    }
-    let st = ParseState { node_count: 0, has_buffers: false, has_io_timing: false }
-    let root_box = parse_node(plan_node, 0u32, mut st)?
-    let root_plan = std.Box.take(mut root_box)
-    if !has_wal_keys(plan_node) && has_wal_keys(root_obj) {
-        root_plan.wal = parse_wal(root_obj)
-    }
-    let planning_memory = parse_planning_memory(root_obj, mut st)
-    let planning_memory_used = planning_memory.0
-    let planning_memory_allocated = planning_memory.1
-    let serialization = parse_serialization(root_obj, mut st)
-    let triggers = parse_triggers(root_obj)?
-    let jit = parse_jit(root_obj)
-    let settings = parse_settings(root_obj)
-    let query_identifier: Option<str> = match qid_prescan {
-        .Some(q) => Option.Some(q),
-        .None => query_id_from_node(root_obj),
-    }
-    pgclot_core.model.RawPlanRoot {
-        input_format: "json",
-        plan: root_plan,
-        planning_time_ms: opt_f64(root_obj, "Planning Time"),
-        execution_time_ms: opt_f64(root_obj, "Execution Time"),
-        query_identifier,
-        planning_memory_used_kb: planning_memory_used,
-        planning_memory_allocated_kb: planning_memory_allocated,
-        serialization,
-        triggers,
-        jit,
-        settings,
-        has_buffers: st.has_buffers,
-        has_io_timing: st.has_io_timing,
-    }
+    let parsed = parse_explain_json_core(input, opts, true)?
+    flat_to_raw_plan_root(move parsed)
 }

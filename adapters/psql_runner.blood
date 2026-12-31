@@ -81,13 +81,15 @@ priv fn is_ident_byte(c: u8) -> bool {
 
 // ASCII case-insensitive match of `lit` (given in lowercase) at byte offset `pos`.
 priv fn ci_at(s: str, pos: u64, lit: str) -> bool {
-    let m = lit.len()
-    if pos + m > s.len() {
+    let bs: [u8] = s
+    let ls: [u8] = lit
+    let m = ls.len()
+    if pos + m > bs.len() {
         return false
     }
     let k = 0u64
     while k < m {
-        if lower(s.byte(pos + k)) != lit.byte(k) {
+        if lower(bs[pos + k]) != ls[k] {
             return false
         }
         k += 1
@@ -118,12 +120,13 @@ priv fn hex_val(c: u8) -> i32 {
 }
 
 priv fn pct_decode(s: str, from: u64, to: u64) -> str {
+    let bs: [u8] = s
     let b = std.bytes.Bytes.with_capacity(to - from)
     let i = from
     while i < to {
-        let c = s.byte(i)
-        let h = if c == '%' && i + 2 < to { hex_val(s.byte(i + 1)) } else { -1 }
-        let l = if c == '%' && i + 2 < to { hex_val(s.byte(i + 2)) } else { -1 }
+        let c = bs[i]
+        let h = if c == '%' && i + 2 < to { hex_val(bs[i + 1]) } else { -1 }
+        let l = if c == '%' && i + 2 < to { hex_val(bs[i + 2]) } else { -1 }
         if h >= 0 && l >= 0 {
             b.push_byte((h * 16 + l).to_u8())
             i += 3
@@ -272,23 +275,24 @@ priv fn secret_key_len(s: str, pos: u64) -> u64 {
 }
 
 pub fn scrub_passwords(text: str) -> str {
-    let n = text.len()
+    let bs: [u8] = text
+    let n = bs.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
     while i < n {
-        let c = text.byte(i)
+        let c = bs[i]
         let sl = uri_scheme_len_at(text, i)
         if sl > 0 {
-            out.push_str_range(text, i, sl)
+            out.push_bytes(bs[i..(i + sl)])
             let a = i + sl
             let e = a
-            while e < n && !is_authority_delim(text.byte(e)) {
+            while e < n && !is_authority_delim(bs[e]) {
                 e += 1
             }
             let at = n + 1
             let k = a
             while k < e {
-                if text.byte(k) == '@' {
+                if bs[k] == '@' {
                     at = k
                 }
                 k += 1
@@ -297,28 +301,28 @@ pub fn scrub_passwords(text: str) -> str {
                 let colon = n + 1
                 let q = a
                 while q < at && colon > n {
-                    if text.byte(q) == ':' {
+                    if bs[q] == ':' {
                         colon = q
                     }
                     q += 1
                 }
                 if colon < at {
-                    out.push_str_range(text, a, colon + 1 - a)
+                    out.push_bytes(bs[a..(colon + 1)])
                     out.push_str("***")
                 } else {
-                    out.push_str_range(text, a, at - a)
+                    out.push_bytes(bs[a..at])
                 }
-                out.push_str_range(text, at, e - at)
+                out.push_bytes(bs[at..e])
             } else {
-                out.push_str_range(text, a, e - a)
+                out.push_bytes(bs[a..e])
             }
             i = e
         } else if c == '?' || c == '&' {
             if query_secret_eq_pos(text, i + 1) is .Some(eq) {
                 out.push_byte(c)
-                out.push_str_range(text, i + 1, eq - i)
+                out.push_bytes(bs[(i + 1)..(eq + 1)])
                 let j = eq + 1
-                while j < n && !is_query_value_delim(text.byte(j)) {
+                while j < n && !is_query_value_delim(bs[j]) {
                     j += 1
                 }
                 out.push_str("***")
@@ -327,24 +331,24 @@ pub fn scrub_passwords(text: str) -> str {
                 out.push_byte(c)
                 i += 1
             }
-        } else if (i == 0 || !is_ident_byte(text.byte(i - 1))) && secret_key_len(text, i) > 0 {
+        } else if (i == 0 || !is_ident_byte(bs[i - 1])) && secret_key_len(text, i) > 0 {
             let kl = secret_key_len(text, i)
             let j = i + kl
-            while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') {
+            while j < n && (bs[j] == ' ' || bs[j] == '\t') {
                 j += 1
             }
-            if j < n && text.byte(j) == '=' {
+            if j < n && bs[j] == '=' {
                 j += 1
-                while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') {
+                while j < n && (bs[j] == ' ' || bs[j] == '\t') {
                     j += 1
                 }
-                out.push_str_range(text, i, j - i)
-                if j < n && (text.byte(j) == '\'' || text.byte(j) == '"') {
-                    let quote = text.byte(j)
+                out.push_bytes(bs[i..j])
+                if j < n && (bs[j] == '\'' || bs[j] == '"') {
+                    let quote = bs[j]
                     j += 1
                     let closed = false
                     while j < n && !closed {
-                        let d = text.byte(j)
+                        let d = bs[j]
                         if d == '\\' && j + 1 < n {
                             j += 2
                         } else if d == quote {
@@ -355,8 +359,8 @@ pub fn scrub_passwords(text: str) -> str {
                         }
                     }
                 } else {
-                    while j < n && !is_kv_value_delim(text.byte(j)) {
-                        if text.byte(j) == '\\' && j + 1 < n {
+                    while j < n && !is_kv_value_delim(bs[j]) {
+                        if bs[j] == '\\' && j + 1 < n {
                             j += 2
                         } else {
                             j += 1
@@ -664,26 +668,45 @@ priv fn psql_var_prefix(ident: str) -> str {
     if i == n { ident.clone() } else { slice_of(ident, 0, i) }
 }
 
-priv fn sql_byte_before(s: str, pos: u64) -> u8 {
-    s.byte(pos - 1)
-}
-
 priv fn sql_error(position: u64, message: str) -> PsqlError {
     PsqlError.SqlValidation { position: position, message: message.clone() }
+}
+
+// Fast byte scan: returns true iff `clean` contains `:` or `[:.0-9][eE]'` and therefore needs
+// the psql-desync token check. Queries without either byte sequence cannot trigger either rule.
+priv fn needs_psql_desync_token_check(clean: str) -> bool {
+    let bs: [u8] = clean
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        let c = bs[i]
+        if c == ':' {
+            return true
+        }
+        if (c == 'e' || c == 'E') && i > 0u64 && i + 1u64 < n && bs[i + 1u64] == '\'' {
+            let prev = bs[i - 1u64]
+            if prev == '.' || (prev >= '0' && prev <= '9') {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
 }
 
 // Rejects psql-specific desynchronisation vectors, then delegates to pgclot_core.
 // Returns the clean SQL (trailing `;` removed).
 priv fn validate_sql(opts: PsqlRunOptions) -> str fails { PsqlError } {
     let sql = opts.sql
-    let n = sql.len()
+    let bs: [u8] = sql
+    let n = bs.len()
     let i = 0u64
     while i < n {
-        let c = sql.byte(i)
+        let c = bs[i]
         if c == 0u8 {
             fail sql_error(i, "NUL byte (0x00) is forbidden in SQL")
         }
-        if c == '\r' && (i + 1 >= n || sql.byte(i + 1) != '\n') {
+        if c == '\r' && (i + 1 >= n || bs[i + 1] != '\n') {
             fail sql_error(i, "bare carriage return (\\r) is forbidden in SQL; use LF or CRLF")
         }
         i += 1
@@ -698,6 +721,9 @@ priv fn validate_sql(opts: PsqlRunOptions) -> str fails { PsqlError } {
             fail sql_error(0, pgclot_core.model.CoreError.display(e))
         },
     }
+    if !needs_psql_desync_token_check(clean) {
+        return clean
+    }
     let tokens = try {
         pgclot_core.sql_lex.tokenize(clean, .StrictSql)?
     } catch {
@@ -705,13 +731,14 @@ priv fn validate_sql(opts: PsqlRunOptions) -> str fails { PsqlError } {
             fail sql_error(0, pgclot_core.model.CoreError.display(e))
         },
     }
+    let cbs: [u8] = clean
     let t = 0u64
     while t < tokens.len() {
         let tok = tokens[t]
         if tok.kind == .EscapeString && tok.start > 0 {
             // psql's scanner swallows the `e`/`E` of `:e'..'` (variable) and `1.e'..'` (malformed
             // numeric), so the following quote opens a *standard* string there: `\\` is not an escape.
-            let prev = sql_byte_before(clean, tok.start)
+            let prev = cbs[tok.start - 1u64]
             if prev == ':' || prev == '.' || (prev >= '0' && prev <= '9') {
                 fail sql_error(tok.start, "E'...' string directly after ':', '.' or a digit is forbidden (psql lexer desync)")
             }
@@ -869,6 +896,8 @@ priv fn is_transient(e: std.sys.IoError) -> bool {
 }
 
 // Drives stdin/stdout/stderr of `child` without blocking until EOF, a signal or the output cap.
+// Uses adaptive wait on the active pipe and non-blocking stderr drain while stdout is still open,
+// avoiding the 15 ms silent-stderr stall on successful psql runs.
 priv fn exchange(
     mut child: std.sys.IoChild,
     mut st: Pump,
@@ -876,7 +905,9 @@ priv fn exchange(
     stdin_bytes: [u8],
     max_output: u64,
 ) -> Outcome needs { std.sys.Signals, std.sys.Process } {
-    let slice_ns = 15_000_000u64
+    let min_slice_ns = 200_000u64
+    let max_slice_ns = 15_000_000u64
+    let idle_wait_ns = min_slice_ns
     let stdin_off = 0u64
     let stdin_open = true
     let stdout_eof = false
@@ -896,6 +927,7 @@ priv fn exchange(
             if stdin_off >= stdin_bytes.len() {
                 child.close_stdin()
                 stdin_open = false
+                progressed = true
             } else {
                 let wrote: Option<u64> = try {
                     Option.Some(child.write_some(stdin_bytes[stdin_off..])?)
@@ -904,6 +936,7 @@ priv fn exchange(
                         if e.kind is .BrokenPipe {
                             child.close_stdin()
                             stdin_open = false
+                            progressed = true
                             .None
                         } else if is_transient(e) {
                             .None
@@ -922,7 +955,7 @@ priv fn exchange(
         }
         if !stdout_eof {
             let before = st.stdout.len()
-            let wait_ns = if progressed { 0u64 } else { slice_ns }
+            let wait_ns = if progressed { 0u64 } else { idle_wait_ns }
             let got = try {
                 child.read_stdout_within(mut st.stdout, wait_ns)?
             } catch {
@@ -936,6 +969,7 @@ priv fn exchange(
             }
             if got == 0 {
                 stdout_eof = true
+                progressed = true
             }
             if st.stdout.len() > before {
                 progressed = true
@@ -946,7 +980,8 @@ priv fn exchange(
         }
         if !stderr_eof {
             chunk.clear()
-            let wait_ns = if progressed { 0u64 } else { slice_ns }
+            // Never block-wait on stderr while stdout is still open; only wait once stdout hits EOF.
+            let wait_ns = if !stdout_eof || progressed { 0u64 } else { idle_wait_ns }
             let got = try {
                 child.read_stderr_within(mut chunk, wait_ns)?
             } catch {
@@ -960,6 +995,7 @@ priv fn exchange(
             }
             if got == 0 {
                 stderr_eof = true
+                progressed = true
             } else if chunk.len() > 0 {
                 progressed = true
                 let room = DEFAULT_MAX_STDERR_BYTES - st.stderr.len()
@@ -978,6 +1014,12 @@ priv fn exchange(
                 child.close_stdin()
             }
             return .Eof
+        }
+        if progressed {
+            idle_wait_ns = min_slice_ns
+        } else {
+            let next_wait = idle_wait_ns * 2u64
+            idle_wait_ns = if next_wait > max_slice_ns { max_slice_ns } else { next_wait }
         }
     }
     .Eof
@@ -1021,23 +1063,54 @@ priv fn close_signals(move sigs: std.sys.SignalWatcher) needs { std.sys.Signals 
     }
 }
 
-priv fn extract_pg_version(text: str) -> (str, Option<str>) {
-    if !text.starts_with(PG_VERSION_PREFIX) {
-        return (text.clone(), .None)
+priv fn bytes_starts_with(bs: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if bs.len() < p.len() {
+        return false
     }
-    let pfx_len = PG_VERSION_PREFIX.len()
-    let nl = pfx_len
-    let n = text.len()
-    while nl < n && text.byte(nl) != '\n' {
-        nl += 1u64
+    let i = 0u64
+    while i < p.len() {
+        if bs[i] != p[i] {
+            return false
+        }
+        i += 1u64
     }
-    let ver = text[pfx_len..nl].trim()
-    let rest_start = if nl < n { nl + 1u64 } else { n }
-    let rest = text[rest_start..n].clone()
-    if ver.is_empty() || ver == ":SERVER_VERSION_NAME" {
-        return (rest, .None)
+    true
+}
+
+// Strips the leading `__PGCLOT_PG_VERSION__ ...` header in-place via `Bytes.consume` before
+// zero-copy `into_str()`, avoiding a full multi-MiB stdout clone.
+priv fn extract_pg_version_from_bytes(move buf: std.bytes.Bytes) -> (str, Option<str>) fails { PsqlError } {
+    let pg_ver: Option<str> = .None
+    let consume_len = 0u64
+    let bs = buf.view_of()
+    if bytes_starts_with(bs, PG_VERSION_PREFIX) {
+        let pfx_len = PG_VERSION_PREFIX.len()
+        let nl = pfx_len
+        let n = bs.len()
+        while nl < n && bs[nl] != '\n' {
+            nl += 1u64
+        }
+        let raw_ver = try {
+            std.text.from_utf8_slice(bs[pfx_len..nl])?
+        } catch {
+            std.Malformed { .. } => fail PsqlError.Io { message: "psql stdout is not valid UTF-8" },
+        }
+        let ver = raw_ver.trim()
+        if !ver.is_empty() && ver != ":SERVER_VERSION_NAME" {
+            pg_ver = .Some(ver.clone())
+        }
+        consume_len = if nl < n { nl + 1u64 } else { n }
     }
-    (rest, .Some(ver.clone()))
+    if consume_len > 0u64 {
+        buf.consume(consume_len)
+    }
+    let text = try {
+        buf.into_str()?
+    } catch {
+        std.Malformed { .. } => fail PsqlError.Io { message: "psql stdout is not valid UTF-8" },
+    }
+    (text, pg_ver)
 }
 
 priv fn resolve_program(bin: str) -> str needs { std.sys.Env, std.sys.Fs } fails { PsqlError } {
@@ -1056,33 +1129,58 @@ priv fn resolve_program(bin: str) -> str needs { std.sys.Env, std.sys.Fs } fails
     }
 }
 
-pub fn run_explain(
+pub struct PreparedPsqlRun {
     opts: PsqlRunOptions,
-) -> PsqlRunOutput
-    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    clean_sql: str,
+    sanitized_dsn: Option<str>,
+    password: Option<str>,
+    program: str,
+}
+
+/// Validates options, DSN, SQL, and resolves `psql` once (before DML warning or process spawn).
+pub fn prepare_run(
+    opts: PsqlRunOptions,
+) -> PreparedPsqlRun
+    needs { std.sys.Env, std.sys.Fs }
     fails { PsqlError }
 {
     let effective = resolve_effective_dsn(opts.dsn)
-    let eff_opts = opts
+    let eff_opts = opts.clone()
     eff_opts.dsn = effective.clone()
     let clean_sql = preflight(eff_opts)?
-
     let sanitized: Option<str> = .None
     let password: Option<str> = .None
     if effective is .Some(d) {
-        let parts = strip_dsn_password(d)?
-        sanitized = .Some(parts.dsn)
-        password = parts.password
+        if !d.is_empty() {
+            let parts = strip_dsn_password(d)?
+            sanitized = .Some(parts.dsn)
+            password = parts.password
+        }
     }
     let program = resolve_program(eff_opts.psql_bin)?
+    PreparedPsqlRun {
+        opts: eff_opts,
+        clean_sql: clean_sql,
+        sanitized_dsn: sanitized,
+        password: password,
+        program: program,
+    }
+}
 
-    let cmd = std.sys.command(program)
-    for a in build_args(sanitized) {
+pub fn run_explain_prepared(
+    move prep: PreparedPsqlRun,
+) -> PsqlRunOutput
+    needs { std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { PsqlError }
+{
+    let eff_opts = prep.opts
+    let cmd = std.sys.command(prep.program)
+    for a in build_args(prep.sanitized_dsn) {
         std.sys.arg(mut cmd, a)
     }
-    cmd.env = .Some(build_child_env(eff_opts.connect_timeout_sec, password))
+    cmd.env = .Some(build_child_env(eff_opts.connect_timeout_sec, prep.password))
 
-    let stdin_text = build_explain_stdin(eff_opts, clean_sql)
+    let stdin_text = build_explain_stdin(eff_opts, prep.clean_sql)
 
     let sigs = try {
         std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -1126,12 +1224,7 @@ pub fn run_explain(
                 },
                 .Ok(x) => {
                     if x is std.sys.Exit.Code { code: 0u8 } {
-                        let text = try {
-                            st.stdout.into_str()?
-                        } catch {
-                            std.Malformed { .. } => fail PsqlError.Io { message: "psql stdout is not valid UTF-8" },
-                        }
-                        let (clean_stdout, pg_ver) = extract_pg_version(text)
+                        let (clean_stdout, pg_ver) = extract_pg_version_from_bytes(move st.stdout)?
                         return PsqlRunOutput { stdout: clean_stdout, pg_version: pg_ver }
                     }
                     let code: Option<i32> = match x {
@@ -1167,4 +1260,14 @@ pub fn run_explain(
             fail PsqlError.Io { message: message }
         },
     }
+}
+
+pub fn run_explain(
+    opts: PsqlRunOptions,
+) -> PsqlRunOutput
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals }
+    fails { PsqlError }
+{
+    let prep = prepare_run(opts)?
+    run_explain_prepared(move prep)?
 }

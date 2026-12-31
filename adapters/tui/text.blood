@@ -76,11 +76,55 @@ pub struct Seg {
 
 pub struct Line {
     pub segs: Vec<Seg>,
+    fitted_w: u64,
+}
+
+priv const SPACES_64: str = "                                                                "
+priv const DASHES_64: str = "────────────────────────────────────────────────────────────────"
+priv const BLOCKS_16: str = "████████████████"
+priv const DOTS_16: str = "················"
+
+priv fn push_repeated_chunk(mut out: std.text.Builder, chunk: str, unit_chars: u64, n: u64) {
+    let rem = n
+    while rem >= unit_chars {
+        out.push_str(chunk)
+        rem -= unit_chars
+    }
+    if rem > 0u64 {
+        let unit_bytes = chunk.len() / unit_chars
+        out.push_str_range(chunk, 0u64, rem * unit_bytes)
+    }
+}
+
+pub fn spaces(n: u64) -> str {
+    if n == 0u64 {
+        return ""
+    }
+    if n <= 64u64 {
+        return SPACES_64[0u64..n].clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
+    push_repeated_chunk(mut out, SPACES_64, 64u64, n)
+    out.finish()
+}
+
+priv fn is_plain_ascii(s: str) -> bool {
+    let b: [u8] = s
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        let c = b[i]
+        if c < 0x20u8 || c >= 0x7Fu8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 pub fn Line.new() -> Line {
     let segs: Vec<Seg> = []
-    Line { segs }
+    Line { segs, fitted_w: 0u64 }
 }
 
 pub fn Line.plain(text: str) -> Line {
@@ -90,29 +134,61 @@ pub fn Line.plain(text: str) -> Line {
 }
 
 pub fn Line.add(mut l: Line, text: str, fg: Fg) {
+    l.fitted_w = 0u64
     l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: false, dim: false, underline: false })
 }
 
 pub fn Line.add_bold(mut l: Line, text: str, fg: Fg) {
+    l.fitted_w = 0u64
     l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: true, dim: false, underline: false })
 }
 
+/// Appends known-clean static/pre-sanitized text without scanning for terminal hazards.
+pub fn Line.add_raw(mut l: Line, text: str, fg: Fg) {
+    l.fitted_w = 0u64
+    l.segs.push(Seg { text: text.clone(), fg, bg: BG_NONE, bold: false, dim: false, underline: false })
+}
+
+/// Appends known-clean static/pre-sanitized bold text without scanning for terminal hazards.
+pub fn Line.add_bold_raw(mut l: Line, text: str, fg: Fg) {
+    l.fitted_w = 0u64
+    l.segs.push(Seg { text: text.clone(), fg, bg: BG_NONE, bold: true, dim: false, underline: false })
+}
+
+/// Appends an owned known-clean string with zero cloning.
+pub fn Line.add_owned(mut l: Line, move text: str, fg: Fg) {
+    l.fitted_w = 0u64
+    l.segs.push(Seg { text, fg, bg: BG_NONE, bold: false, dim: false, underline: false })
+}
+
+/// Appends an owned known-clean bold string with zero cloning.
+pub fn Line.add_bold_owned(mut l: Line, move text: str, fg: Fg) {
+    l.fitted_w = 0u64
+    l.segs.push(Seg { text, fg, bg: BG_NONE, bold: true, dim: false, underline: false })
+}
+
 pub fn Line.add_styled(mut l: Line, text: str, style: TextStyle) {
+    l.fitted_w = 0u64
     l.segs.push(Seg { text: sanitize(text), fg: style.fg, bg: style.bg, bold: style.bold, dim: style.dim, underline: style.underline })
 }
 
 pub fn Line.add_pill(mut l: Line, text: str, fg: Fg, bg: Bg) {
+    l.fitted_w = 0u64
     l.segs.push(Seg { text: sanitize(text), fg, bg, bold: true, dim: false, underline: false })
 }
 
 pub fn Line.add_dim(mut l: Line, text: str) {
+    l.fitted_w = 0u64
     l.segs.push(Seg { text: sanitize(text), fg: C_GRAY, bold: false, dim: true, bg: BG_NONE, underline: false })
 }
 
 pub fn Line.width(l: Line) -> u64 {
+    if l.fitted_w > 0u64 {
+        return l.fitted_w
+    }
     let n = 0u64
     for s in l.segs {
-        n += std.text.str_width(s.text)
+        n += display_width(s.text)
     }
     n
 }
@@ -141,9 +217,9 @@ pub fn sanitize(s: str) -> str {
     std.text.from_utf8_lossy(buf.view_of())
 }
 
-/// Display width in terminal columns (Unicode grapheme-aware).
+/// Display width in terminal columns (Unicode grapheme-aware, ASCII fast path).
 pub fn display_width(s: str) -> u64 {
-    std.text.str_width(s)
+    if is_plain_ascii(s) { s.len() } else { std.text.str_width(s) }
 }
 
 /// Prefix of `s` fitting within `n` display columns (never splits a grapheme cluster).
@@ -151,7 +227,11 @@ pub fn clip(s: str, n: u64) -> str {
     if n == 0u64 || s.len() == 0u64 {
         return ""
     }
-    let out = std.text.Builder.new()
+    if is_plain_ascii(s) {
+        return if s.len() <= n { s.clone() } else { s[0u64..n].clone() }
+    }
+    let cap = if s.len() < n * 4u64 { s.len() } else { n * 4u64 }
+    let out = std.text.Builder.with_capacity(cap)
     let taken = 0u64
     let pos = 0u64
     let slen = s.len()
@@ -171,51 +251,56 @@ pub fn clip(s: str, n: u64) -> str {
 
 /// `clip` then right-pad with spaces to exactly `n` display columns.
 pub fn pad_end(s: str, n: u64) -> str {
+    if is_plain_ascii(s) {
+        let len = s.len()
+        if len == n {
+            return s.clone()
+        }
+        if len > n {
+            return s[0u64..n].clone()
+        }
+        let out = std.text.Builder.with_capacity(n)
+        out.push_str(s)
+        push_repeated_chunk(mut out, SPACES_64, 64u64, n - len)
+        return out.finish()
+    }
     let clipped = clip(s, n)
-    let len = std.text.str_width(clipped)
+    let len = display_width(clipped)
     if len >= n {
         return clipped
     }
-    let out = std.text.Builder.new()
+    let out = std.text.Builder.with_capacity(clipped.len() + (n - len))
     out.push_str(clipped)
-    let i = len
-    while i < n {
-        out.push_byte(' ')
-        i += 1u64
-    }
+    push_repeated_chunk(mut out, SPACES_64, 64u64, n - len)
     out.finish()
 }
 
 /// Left-pad `s` with spaces to at least `n` display columns (never clips numeric values).
 pub fn pad_start(s: str, n: u64) -> str {
-    let len = std.text.str_width(s)
+    let len = display_width(s)
     if len >= n {
         return s.clone()
     }
-    let out = std.text.Builder.new()
-    let i = len
-    while i < n {
-        out.push_byte(' ')
-        i += 1u64
-    }
+    let out = std.text.Builder.with_capacity(s.len() + (n - len))
+    push_repeated_chunk(mut out, SPACES_64, 64u64, n - len)
     out.push_str(s)
     out.finish()
 }
 
 /// A copy of `l` truncated / padded so its display width is exactly `width`.
 pub fn Line.fit(l: Line, width: u64) -> Line {
-    let out = Line.new()
     if width == 0u64 {
-        return out
+        return Line.new()
     }
+    let out = Line { segs: Vec.with_capacity<Seg>(l.segs.len() + 1u64), fitted_w: width }
     let used = 0u64
     for s in l.segs {
         if used >= width { break }
         let room = width - used
-        let len = std.text.str_width(s.text)
+        let len = display_width(s.text)
         if len > room {
             let piece = clip(s.text, room)
-            let pw = std.text.str_width(piece)
+            let pw = display_width(piece)
             if pw > 0u64 || piece.len() > 0u64 {
                 used += pw
                 out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
@@ -229,27 +314,88 @@ pub fn Line.fit(l: Line, width: u64) -> Line {
         }
     }
     if used < width {
-        out.segs.push(Seg { text: repeat(" ", width - used), fg: C_DEF, bg: BG_NONE, bold: false, dim: false, underline: false })
+        out.segs.push(Seg { text: spaces(width - used), fg: C_DEF, bg: BG_NONE, bold: false, dim: false, underline: false })
     }
     out
 }
 
-/// Appends all segments of `b` after `a`.
+/// Consumes `l` and fits it to `width` in-place (O(1) no-op if already fitted to `width`).
+pub fn Line.fit_owned(move l: Line, width: u64) -> Line {
+    if width == 0u64 {
+        return Line.new()
+    }
+    if l.fitted_w == width {
+        return l
+    }
+    let out = Line { segs: Vec.with_capacity<Seg>(l.segs.len() + 1u64), fitted_w: width }
+    let used = 0u64
+    let Line { segs, fitted_w: _ } = move l
+    for s in move segs {
+        if used >= width { break }
+        let room = width - used
+        let len = display_width(s.text)
+        if len > room {
+            let piece = clip(s.text, room)
+            let pw = display_width(piece)
+            if pw > 0u64 || piece.len() > 0u64 {
+                used += pw
+                out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
+            }
+            break
+        }
+        if len > 0u64 || s.text.len() > 0u64 {
+            used += len
+            out.segs.push(move s)
+        }
+    }
+    if used < width {
+        out.segs.push(Seg { text: spaces(width - used), fg: C_DEF, bg: BG_NONE, bold: false, dim: false, underline: false })
+    }
+    out
+}
+
+/// Appends all segments of `b` after `a` (cloning).
 pub fn Line.append(mut a: Line, b: Line) {
+    a.fitted_w = 0u64
     for s in b.segs {
         a.segs.push(Seg { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
     }
 }
 
+/// Moves all segments of `b` after `a` without cloning strings.
+pub fn Line.append_owned(mut a: Line, move b: Line) {
+    a.fitted_w = 0u64
+    let Line { segs, fitted_w: _ } = move b
+    for s in move segs {
+        a.segs.push(move s)
+    }
+}
+
 pub fn Line.clone_line(l: Line) -> Line {
-    let out = Line.new()
-    out.append(l)
+    let out = Line { segs: Vec.with_capacity<Seg>(l.segs.len()), fitted_w: l.fitted_w }
+    for s in l.segs {
+        out.segs.push(Seg { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
+    }
     out
 }
 
 /// Folds 1-column TUI Unicode chrome glyphs to 7-bit ASCII (preserving column alignment).
 priv fn ascii_fold_chrome(s: str) -> str {
-    let out = std.text.Builder.new()
+    let b: [u8] = s
+    let i = 0u64
+    let n = b.len()
+    let has_non_ascii = false
+    while i < n {
+        if b[i] >= 0x80u8 {
+            has_non_ascii = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_non_ascii {
+        return s.clone()
+    }
+    let out = std.text.Builder.with_capacity(n)
     for ch in s.chars() {
         let cp: u32 = ch
         if cp == 0x2500u32 || cp == 0x2014u32 {
@@ -279,11 +425,13 @@ priv fn ascii_fold_chrome(s: str) -> str {
     out.finish()
 }
 
-pub fn Line.to_ascii(l: Line) -> Line {
-    let out = Line.new()
-    for s in l.segs {
+pub fn Line.to_ascii(move l: Line) -> Line {
+    let Line { segs, fitted_w } = move l
+    let out = Line { segs: Vec.with_capacity<Seg>(segs.len()), fitted_w }
+    for s in move segs {
+        let folded = ascii_fold_chrome(s.text)
         out.segs.push(Seg {
-            text: ascii_fold_chrome(s.text),
+            text: folded,
             fg: s.fg,
             bg: s.bg,
             bold: s.bold,
@@ -295,7 +443,36 @@ pub fn Line.to_ascii(l: Line) -> Line {
 }
 
 pub fn lower(s: str) -> str {
-    let out = std.text.Builder.new()
+    let b: [u8] = s
+    let n = b.len()
+    let i = 0u64
+    let has_upper = false
+    let ascii = true
+    while i < n {
+        let c = b[i]
+        if c >= 0x80u8 {
+            ascii = false
+            break
+        }
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+        }
+        i += 1u64
+    }
+    if ascii {
+        if !has_upper {
+            return s.clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(n)
+        let j = 0u64
+        while j < n {
+            let c = b[j]
+            out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+            j += 1u64
+        }
+        return out.into_str_lossy()
+    }
+    let out = std.text.Builder.with_capacity(n)
     for ch in s.chars() {
         let cp: u32 = ch
         let c: u32 = if cp >= 65u32 && cp <= 90u32 {
@@ -317,13 +494,15 @@ pub fn lower(s: str) -> str {
 // ---------------------------------------------------------------------------------------------
 
 priv fn is_zero_digits(s: str, start: u64) -> bool {
+    let b: [u8] = s
     let i = start
+    let n = b.len()
     let saw_digit = false
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == '0' {
+    while i < n {
+        let ch = b[i]
+        if ch == '0' {
             saw_digit = true
-        } else if b != '.' {
+        } else if ch != '.' {
             return false
         }
         i += 1u64
@@ -425,7 +604,34 @@ pub fn repeat(s: str, n: u64) -> str {
     if n == 0u64 || s.len() == 0u64 {
         return ""
     }
-    let out = std.text.Builder.new()
+    if s == " " {
+        return spaces(n)
+    }
+    if s == "─" {
+        if n <= 64u64 {
+            return DASHES_64[0u64..(n * 3u64)].clone()
+        }
+        let out = std.text.Builder.with_capacity(n * 3u64)
+        push_repeated_chunk(mut out, DASHES_64, 64u64, n)
+        return out.finish()
+    }
+    if s == "█" {
+        if n <= 16u64 {
+            return BLOCKS_16[0u64..(n * 3u64)].clone()
+        }
+        let out = std.text.Builder.with_capacity(n * 3u64)
+        push_repeated_chunk(mut out, BLOCKS_16, 16u64, n)
+        return out.finish()
+    }
+    if s == "·" {
+        if n <= 16u64 {
+            return DOTS_16[0u64..(n * 2u64)].clone()
+        }
+        let out = std.text.Builder.with_capacity(n * 2u64)
+        push_repeated_chunk(mut out, DOTS_16, 16u64, n)
+        return out.finish()
+    }
+    let out = std.text.Builder.with_capacity(s.len() * n)
     let i = 0u64
     while i < n {
         out.push_str(s)
@@ -436,8 +642,10 @@ pub fn repeat(s: str, n: u64) -> str {
 
 /// A faint horizontal hairline rule of `cols` box-drawing dashes.
 pub fn hairline(cols: u64) -> Line {
-    let l = Line.new()
-    l.add(repeat("─", cols), C_FAINT)
+    let l = Line { segs: Vec.with_capacity<Seg>(1u64), fitted_w: cols }
+    if cols > 0u64 {
+        l.segs.push(Seg { text: repeat("─", cols), fg: C_FAINT, bg: BG_NONE, bold: false, dim: false, underline: false })
+    }
     l
 }
 

@@ -1,5 +1,17 @@
 namespace pgclot_core.diff_match
 
+priv const NO_IDX: u32 = 4294967295u32
+
+priv const FLAG_HAS_RK: u8 = 1u8
+priv const FLAG_SCAN: u8 = 2u8
+priv const FLAG_JOIN: u8 = 4u8
+priv const FLAG_AGG: u8 = 8u8
+priv const FLAG_SORT: u8 = 16u8
+
+priv const REL_OTHER: u8 = 0u8
+priv const REL_OUTER: u8 = 1u8
+priv const REL_INNER: u8 = 2u8
+
 // ---------------------------------------------------------------------------
 // Operator classification
 // ---------------------------------------------------------------------------
@@ -25,112 +37,504 @@ priv fn is_sort(t: str) -> bool {
     t == "Sort" || t == "Incremental Sort"
 }
 
-priv fn norm_scan_direction(o: Option<str>) -> str {
-    match o {
-        .Some(s) => if s.len() > 0u64 { s.clone() } else { "Forward" },
-        .None => "Forward",
+// ---------------------------------------------------------------------------
+// Fast integer mixing & flat open-addressed hash tables
+// ---------------------------------------------------------------------------
+
+priv fn next_pow2(min_cap: u64) -> u64 {
+    let cap = 16u64
+    while cap < min_cap {
+        cap = cap << 1u64
+    }
+    cap
+}
+
+@overflow(wrap)
+@inline
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x517cc1b727220a95u64
+    x ^ (x >> 32u64)
+}
+
+@overflow(wrap)
+@inline
+priv fn mix_u32_pair(h: u64, a: u32, b: u32) -> u64 {
+    mix_u64(h, (a.to_u64() << 32u64) | b.to_u64())
+}
+
+@overflow(wrap)
+@inline
+priv fn hash_pool_u32s(seed: u64, pool: [u32], off: u32, len: u32) -> u64 {
+    let h = mix_u64(seed, len.to_u64())
+    if len == 0u32 {
+        return h
+    }
+    let start = off.to_u64()
+    let end = start + len.to_u64()
+    if end <= pool.len() {
+        let s = pool[start..end]
+        for i in 0..s.len() {
+            h = mix_u64(h, s[i].to_u64())
+        }
+    }
+    h
+}
+
+priv struct ByteKeyTable {
+    arena: std.bytes.Bytes,
+    key_off: Vec<u32>,
+    key_len: Vec<u32>,
+    key_hash: Vec<u64>,
+    slots: Vec<u32>,
+}
+
+priv fn ByteKeyTable.new(cap_keys: u64, cap_bytes: u64) -> ByteKeyTable {
+    let min_slots = if cap_keys < 8u64 { 16u64 } else { (cap_keys * 10u64) / 7u64 + 1u64 }
+    let slot_cap = next_pow2(min_slots)
+    ByteKeyTable {
+        arena: std.bytes.Bytes.with_capacity(cap_bytes),
+        key_off: std.Vec.with_capacity(cap_keys),
+        key_len: std.Vec.with_capacity(cap_keys),
+        key_hash: std.Vec.with_capacity(cap_keys),
+        slots: std.Vec.filled(slot_cap, NO_IDX),
     }
 }
 
-priv fn norm_partial_mode(o: Option<str>) -> str {
-    match o {
-        .Some(s) => if s.len() > 0u64 { s.clone() } else { "Simple" },
-        .None => "Simple",
+priv fn ByteKeyTable.grow_slots(mut t: ByteKeyTable) {
+    let new_cap = t.slots.len() << 1u64
+    let mask = new_cap - 1u64
+    let new_slots: Vec<u32> = std.Vec.filled(new_cap, NO_IDX)
+    let hashes = t.key_hash.view_of()
+    let ns = new_slots.view_of_mut()
+    for id in 0..hashes.len() {
+        let pos = hashes[id] & mask
+        while ns[pos] != NO_IDX {
+            pos = (pos + 1u64) & mask
+        }
+        ns[pos] = id.to_u32()
+    }
+    t.slots = new_slots
+}
+
+@inline
+priv fn slice_eq_arena(arena_view: [u8], off: u64, len: u64, probe: [u8]) -> bool {
+    if len != probe.len() {
+        return false
+    }
+    let end = off + len
+    if end > arena_view.len() {
+        return false
+    }
+    let a = arena_view[off..end]
+    for i in 0..probe.len() {
+        if a[i] != probe[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ByteKeyTable.get_or_insert(mut t: ByteKeyTable, probe: [u8]) -> (u32, bool) {
+    let h = std.hash.xxh64(probe, 0u64)
+    let slots = t.slots.view_of()
+    let mask = slots.len() - 1u64
+    let av = t.arena.view_of()
+    let kh = t.key_hash.view_of()
+    let ko = t.key_off.view_of()
+    let kl = t.key_len.view_of()
+    let pos = h & mask
+    while true {
+        let id = slots[pos]
+        if id == NO_IDX {
+            break
+        }
+        let ci = id.to_u64()
+        if kh[ci] == h && slice_eq_arena(av, ko[ci].to_u64(), kl[ci].to_u64(), probe) {
+            return (id, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    let id = t.key_off.len().to_u32()
+    let off = t.arena.len().to_u32()
+    let len = probe.len().to_u32()
+    t.arena.push_bytes(probe)
+    t.key_off.push(off)
+    t.key_len.push(len)
+    t.key_hash.push(h)
+    if t.key_off.len() * 10u64 > t.slots.len() * 7u64 {
+        t.grow_slots()
+    } else {
+        t.slots[pos] = id
+    }
+    (id, true)
+}
+
+@inline
+priv fn intern_bytes(mut t: ByteKeyTable, probe: [u8]) -> u32 {
+    let (id, _) = t.get_or_insert(probe)
+    id
+}
+
+@inline
+priv fn intern_str(mut t: ByteKeyTable, s: str) -> u32 {
+    let b: [u8] = s
+    let (id, _) = t.get_or_insert(b)
+    id
+}
+
+@inline
+priv fn intern_opt_or(mut t: ByteKeyTable, o: Option<str>, default_id: u32) -> u32 {
+    if o is .Some(s) && s.len() > 0u64 {
+        intern_str(mut t, s)
+    } else {
+        default_id
     }
 }
 
-priv fn norm_strategy(o: Option<str>) -> str {
-    match o {
-        .Some(s) => if s.len() > 0u64 { s.clone() } else { "Plain" },
-        .None => "Plain",
+@inline
+priv fn intern_opt_default_fast(mut t: ByteKeyTable, o: Option<str>, default_str: str, default_id: u32) -> u32 {
+    if o is .Some(s) && s.len() > 0u64 {
+        if s == default_str {
+            default_id
+        } else {
+            intern_str(mut t, s)
+        }
+    } else {
+        default_id
     }
+}
+
+// Direct-Sig open-addressed bucket index (zero key serialization, zero arena copy)
+priv struct BucketIndex {
+    rep: Vec<u32>,
+    hash: Vec<u64>,
+    slots: Vec<u32>,
+}
+
+priv fn BucketIndex.new(cap_buckets: u64) -> BucketIndex {
+    let min_slots = if cap_buckets < 8u64 { 16u64 } else { (cap_buckets * 10u64) / 7u64 + 1u64 }
+    let slot_cap = next_pow2(min_slots)
+    BucketIndex {
+        rep: std.Vec.with_capacity(cap_buckets),
+        hash: std.Vec.with_capacity(cap_buckets),
+        slots: std.Vec.filled(slot_cap, NO_IDX),
+    }
+}
+
+priv fn BucketIndex.clear(mut idx: BucketIndex) {
+    if idx.rep.len() == 0u64 {
+        return
+    }
+    idx.rep.clear()
+    idx.hash.clear()
+    let sl = idx.slots.view_of_mut()
+    for i in 0..sl.len() {
+        sl[i] = NO_IDX
+    }
+}
+
+priv fn BucketIndex.grow_slots(mut idx: BucketIndex) {
+    let new_cap = idx.slots.len() << 1u64
+    let mask = new_cap - 1u64
+    let new_slots: Vec<u32> = std.Vec.filled(new_cap, NO_IDX)
+    let hashes = idx.hash.view_of()
+    let ns = new_slots.view_of_mut()
+    for bid in 0..hashes.len() {
+        let pos = hashes[bid] & mask
+        while ns[pos] != NO_IDX {
+            pos = (pos + 1u64) & mask
+        }
+        ns[pos] = bid.to_u32()
+    }
+    idx.slots = new_slots
+}
+
+@inline
+priv fn BucketIndex.insert_new_at(mut idx: BucketIndex, pos: u64, rep_item: u32, h: u64) -> u32 {
+    let bid = idx.rep.len().to_u32()
+    idx.rep.push(rep_item)
+    idx.hash.push(h)
+    if idx.rep.len() * 10u64 > idx.slots.len() * 7u64 {
+        idx.grow_slots()
+    } else {
+        idx.slots[pos] = bid
+    }
+    bid
+}
+
+// Flat 3-u32 key table for Stage 2b inverted token index (rk_id, alias_id, tok)
+priv struct TokKeyTable {
+    k_rk: Vec<u32>,
+    k_al: Vec<u32>,
+    k_tok: Vec<u32>,
+    hash: Vec<u64>,
+    slots: Vec<u32>,
+}
+
+priv fn TokKeyTable.new(cap_keys: u64) -> TokKeyTable {
+    let min_slots = if cap_keys < 8u64 { 16u64 } else { (cap_keys * 10u64) / 7u64 + 1u64 }
+    let slot_cap = next_pow2(min_slots)
+    TokKeyTable {
+        k_rk: std.Vec.with_capacity(cap_keys),
+        k_al: std.Vec.with_capacity(cap_keys),
+        k_tok: std.Vec.with_capacity(cap_keys),
+        hash: std.Vec.with_capacity(cap_keys),
+        slots: std.Vec.filled(slot_cap, NO_IDX),
+    }
+}
+
+priv fn TokKeyTable.grow_slots(mut t: TokKeyTable) {
+    let new_cap = t.slots.len() << 1u64
+    let mask = new_cap - 1u64
+    let new_slots: Vec<u32> = std.Vec.filled(new_cap, NO_IDX)
+    let hashes = t.hash.view_of()
+    let ns = new_slots.view_of_mut()
+    for id in 0..hashes.len() {
+        let pos = hashes[id] & mask
+        while ns[pos] != NO_IDX {
+            pos = (pos + 1u64) & mask
+        }
+        ns[pos] = id.to_u32()
+    }
+    t.slots = new_slots
+}
+
+@overflow(wrap)
+@inline
+priv fn tok_key_hash(rk: u32, al: u32, tok: u32) -> u64 {
+    mix_u64(mix_u32_pair(0x9e3779b97f4a7c15u64, rk, al), tok.to_u64())
+}
+
+priv fn TokKeyTable.lookup(t: TokKeyTable, rk: u32, al: u32, tok: u32) -> Option<u32> {
+    if t.k_rk.len() == 0u64 {
+        return .None
+    }
+    let h = tok_key_hash(rk, al, tok)
+    let slots = t.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hs = t.hash.view_of()
+    let rks = t.k_rk.view_of()
+    let als = t.k_al.view_of()
+    let toks = t.k_tok.view_of()
+    let pos = h & mask
+    while true {
+        let id = slots[pos]
+        if id == NO_IDX {
+            return .None
+        }
+        let ci = id.to_u64()
+        if hs[ci] == h && rks[ci] == rk && als[ci] == al && toks[ci] == tok {
+            return .Some(id)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn TokKeyTable.get_or_insert(mut t: TokKeyTable, rk: u32, al: u32, tok: u32) -> (u32, bool) {
+    let h = tok_key_hash(rk, al, tok)
+    let slots = t.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hs = t.hash.view_of()
+    let rks = t.k_rk.view_of()
+    let als = t.k_al.view_of()
+    let toks = t.k_tok.view_of()
+    let pos = h & mask
+    while true {
+        let id = slots[pos]
+        if id == NO_IDX {
+            break
+        }
+        let ci = id.to_u64()
+        if hs[ci] == h && rks[ci] == rk && als[ci] == al && toks[ci] == tok {
+            return (id, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    let id = t.k_rk.len().to_u32()
+    t.k_rk.push(rk)
+    t.k_al.push(al)
+    t.k_tok.push(tok)
+    t.hash.push(h)
+    if t.k_rk.len() * 10u64 > t.slots.len() * 7u64 {
+        t.grow_slots()
+    } else {
+        t.slots[pos] = id
+    }
+    (id, true)
 }
 
 // ---------------------------------------------------------------------------
-// Plan context (data-flow children, relation keys)
+// Plan context (flat CSR data-flow children + operator flags, zero per-node Vecs)
 // ---------------------------------------------------------------------------
 
 priv struct PlanContext {
-    rk: Vec<str>,
-    ch: Vec<Vec<u32>>,
+    flags: Vec<u8>,
+    ch_off: Vec<u32>,
+    ch_pool: Vec<u32>,
+}
+
+priv fn has_rel_key(n: pgclot_core.model.PlanNode) -> bool {
+    if n.relation is .Some(rel) && rel.len() > 0u64 {
+        return true
+    }
+    if n.details is .Some(db) {
+        let d = db.view()
+        if d.cte_name is .Some(cn) && cn.len() > 0u64 {
+            return true
+        }
+        if d.subplan_name is .Some(sp) && sp.len() > 0u64 {
+            return true
+        }
+        if d.index_name is .Some(ix) && ix.len() > 0u64 {
+            return true
+        }
+    }
+    n.node_type == "Function Scan" || n.node_type == "Values Scan" || n.node_type == "WorkTable Scan"
+}
+
+priv fn write_rel_key_bytes(n: pgclot_core.model.PlanNode, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    if n.relation is .Some(rel) && rel.len() > 0u64 {
+        if n.schema is .Some(sch) && sch.len() > 0u64 {
+            out.push_str(sch)
+            out.push_byte('.')
+            out.push_str(rel)
+            return true
+        }
+        out.push_str(rel)
+        return true
+    }
+    if n.details is .Some(db) {
+        let d = db.view()
+        if d.cte_name is .Some(cn) && cn.len() > 0u64 {
+            out.push_str("cte:")
+            out.push_str(cn)
+            return true
+        }
+        if d.subplan_name is .Some(sp) && sp.len() > 0u64 {
+            out.push_str("subplan:")
+            out.push_str(sp)
+            return true
+        }
+        if d.index_name is .Some(ix) && ix.len() > 0u64 {
+            out.push_str("index:")
+            out.push_str(ix)
+            return true
+        }
+    }
+    if n.node_type == "Function Scan" {
+        out.push_str("func")
+        let pushed_fc = false
+        if n.details is .Some(db) {
+            if db.view().function_call is .Some(fc) && fc.len() > 0u64 {
+                out.push_byte(':')
+                out.push_str(fc)
+                pushed_fc = true
+            }
+        }
+        if !pushed_fc {
+            if n.alias is .Some(al) && al.len() > 0u64 {
+                out.push_byte(':')
+                out.push_str(al)
+            }
+        }
+        return true
+    }
+    if n.node_type == "Values Scan" {
+        out.push_str("values")
+        if n.alias is .Some(al) && al.len() > 0u64 {
+            out.push_byte(':')
+            out.push_str(al)
+        }
+        return true
+    }
+    if n.node_type == "WorkTable Scan" {
+        out.push_str("worktable")
+        if n.alias is .Some(al) && al.len() > 0u64 {
+            out.push_byte(':')
+            out.push_str(al)
+        }
+        return true
+    }
+    false
 }
 
 pub fn rel_key(n: pgclot_core.model.PlanNode) -> str {
-    let rel = n.relation ?? ""
-    let sch = n.schema ?? ""
-    let out: str = ""
-    if sch.len() > 0u64 && rel.len() > 0u64 {
-        out.push(sch)
-        out.push(".")
-        out.push(rel)
-    } else if rel.len() > 0u64 {
-        out.push(rel)
-    } else if (n.cte_name ?? "").len() > 0u64 {
-        out.push("cte:")
-        out.push(n.cte_name ?? "")
-    } else if (n.subplan_name ?? "").len() > 0u64 {
-        out.push("subplan:")
-        out.push(n.subplan_name ?? "")
-    } else if (n.index_name ?? "").len() > 0u64 {
-        out.push("index:")
-        out.push(n.index_name ?? "")
-    } else if n.node_type == "Function Scan" {
-        let fc = n.details.function_call ?? ""
-        let al = n.alias ?? ""
-        out.push("func")
-        if fc.len() > 0u64 {
-            out.push(":")
-            out.push(fc)
-        } else if al.len() > 0u64 {
-            out.push(":")
-            out.push(al)
-        }
-    } else if n.node_type == "Values Scan" {
-        let al = n.alias ?? ""
-        out.push("values")
-        if al.len() > 0u64 {
-            out.push(":")
-            out.push(al)
-        }
-    } else if n.node_type == "WorkTable Scan" {
-        let al = n.alias ?? ""
-        out.push("worktable")
-        if al.len() > 0u64 {
-            out.push(":")
-            out.push(al)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let _ = write_rel_key_bytes(n, mut out)
+    out.into_str_lossy()
+}
+
+priv fn build_csr_from_parents(cnt: Vec<u32>, parent_df: Vec<u32>, total: u64) -> (Vec<u32>, Vec<u32>) {
+    let n = cnt.len()
+    let ch_off: Vec<u32> = std.Vec.with_capacity(n + 1u64)
+    let cursor: Vec<u32> = std.Vec.with_capacity(n)
+    let acc = 0u32
+    let cnt_r = cnt.view_of()
+    for i in 0..cnt_r.len() {
+        ch_off.push(acc)
+        cursor.push(acc)
+        acc += cnt_r[i]
+    }
+    ch_off.push(acc)
+    let ch_pool: Vec<u32> = std.Vec.filled(total, 0u32)
+    let cur_v = cursor.view_of_mut()
+    let cp_v = ch_pool.view_of_mut()
+    let pdf_v = parent_df.view_of()
+    for i in 0..pdf_v.len() {
+        let p = pdf_v[i]
+        if p != NO_IDX {
+            let pi = p.to_u64()
+            if pi < cur_v.len() {
+                let pos = cur_v[pi].to_u64()
+                if pos < cp_v.len() {
+                    cp_v[pos] = i.to_u32()
+                }
+                cur_v[pi] += 1u32
+            }
         }
     }
-    out
+    (ch_off, ch_pool)
 }
 
 priv fn make_context(nodes: Vec<pgclot_core.model.PlanNode>) -> PlanContext {
     let n = nodes.len()
-    let rk: Vec<str> = std.Vec.with_capacity(n)
-    let ch: Vec<Vec<u32>> = std.Vec.with_capacity(n)
-    for i in 0..n {
-        rk.push(rel_key(nodes[i]))
-        let empty: Vec<u32> = []
-        ch.push(empty)
-    }
-    for i in 0..n {
-        if nodes[i].parent_id is .Some(p) {
+    let nv = nodes.view_of()
+    let flags: Vec<u8> = std.Vec.with_capacity(n)
+    let cnt: Vec<u32> = std.Vec.filled(n, 0u32)
+    let parent_df: Vec<u32> = std.Vec.with_capacity(n)
+    let cnt_v = cnt.view_of_mut()
+    let total = 0u64
+    for i in 0..nv.len() {
+        let nd = nv[i]
+        let f = 0u8
+        if has_rel_key(nd) {
+            f = f | FLAG_HAS_RK
+        }
+        if is_scan(nd.node_type) {
+            f = f | FLAG_SCAN
+        } else if is_join(nd.node_type) {
+            f = f | FLAG_JOIN
+        } else if is_agg(nd.node_type) {
+            f = f | FLAG_AGG
+        } else if is_sort(nd.node_type) {
+            f = f | FLAG_SORT
+        }
+        flags.push(f)
+        let pdf = NO_IDX
+        if nd.parent_id is .Some(p) {
             let pi = p.to_u64()
-            if pi < n && nodes[i].parent_rel != "InitPlan" && nodes[i].parent_rel != "SubPlan" {
-                ch[pi].push(i.to_u32())
+            if pi < cnt_v.len() && nd.parent_rel != "InitPlan" && nd.parent_rel != "SubPlan" {
+                cnt_v[pi] += 1u32
+                total += 1u64
+                pdf = p
             }
         }
+        parent_df.push(pdf)
     }
-    PlanContext { rk, ch }
-}
-
-priv fn rel_alias_key(nodes: Vec<pgclot_core.model.PlanNode>, ctx: PlanContext, id: u32) -> str {
-    let alias = nodes[id.to_u64()].alias ?? ""
-    let out: str = ctx.rk[id.to_u64()].clone()
-    if alias.len() > 0u64 {
-        out.push(":")
-        out.push(alias)
-    }
-    out
+    let (ch_off, ch_pool) = build_csr_from_parents(cnt, parent_df, total)
+    PlanContext { flags, ch_off, ch_pool }
 }
 
 priv fn collect_leaf_ids(
@@ -143,86 +547,97 @@ priv fn collect_leaf_ids(
     if i >= nodes.len() {
         return
     }
-    if is_scan(nodes[i].node_type) && ctx.rk[i].len() > 0u64 {
+    if (ctx.flags[i] & (FLAG_SCAN | FLAG_HAS_RK)) == (FLAG_SCAN | FLAG_HAS_RK) {
         out.push(id)
         return
     }
-    for c in ctx.ch[i] {
-        collect_leaf_ids(nodes, ctx, c, mut out)
+    let start = ctx.ch_off[i].to_u64()
+    let end = ctx.ch_off[i + 1u64].to_u64()
+    if end <= ctx.ch_pool.len() && start <= end {
+        let kids = ctx.ch_pool.view_of()[start..end]
+        for k in 0..kids.len() {
+            collect_leaf_ids(nodes, ctx, kids[k], mut out)
+        }
     }
 }
 
-priv fn sort_dedup(move v: Vec<str>) -> Vec<str> {
-    v.sort_by { a, b => std.text.cmp(a, b) }
-    v.dedup()
-    v
-}
+// ---------------------------------------------------------------------------
+// Flat u32 pool helpers (zero per-node Vec<u32> allocs, zero loop bounds traps)
+// ---------------------------------------------------------------------------
 
-priv fn compute_leaves_rec(
-    nodes: Vec<pgclot_core.model.PlanNode>,
-    ctx: PlanContext,
-    id: u32,
-    mut state: Vec<u8>, // 0=unvisited, 1=visiting, 2=done
-    mut all_leaves: Vec<Vec<str>>,
-) {
-    let i = id.to_u64()
-    if i >= nodes.len() || state[i] != 0u8 {
+@inline
+priv fn append_pool_slice(mut dst: Vec<u32>, pool: [u32], off: u32, len: u32) {
+    if len == 0u32 {
         return
     }
-    state[i] = 1u8
-    if is_scan(nodes[i].node_type) && ctx.rk[i].len() > 0u64 {
-        let single: Vec<str> = [rel_alias_key(nodes, ctx, id)]
-        all_leaves[i] = single
-        state[i] = 2u8
+    let start = off.to_u64()
+    let end = start + len.to_u64()
+    if end <= pool.len() {
+        let s = pool[start..end]
+        for i in 0..s.len() {
+            dst.push(s[i])
+        }
+    }
+}
+
+priv fn merge_u32_pool_into(pool: [u32], o1: u32, l1: u32, o2: u32, l2: u32, mut out: Vec<u32>) {
+    out.clear()
+    let s1 = o1.to_u64()
+    let e1 = s1 + l1.to_u64()
+    let s2 = o2.to_u64()
+    let e2 = s2 + l2.to_u64()
+    if e1 > pool.len() || e2 > pool.len() {
         return
     }
-    let total = 0u64
-    for c in ctx.ch[i] {
-        let ci = c.to_u64()
-        if ci < nodes.len() {
-            if state[ci] == 0u8 {
-                compute_leaves_rec(nodes, ctx, c, mut state, mut all_leaves)
-            }
-            total += all_leaves[ci].len()
+    let a = pool[s1..e1]
+    let b = pool[s2..e2]
+    let na = a.len()
+    let nb = b.len()
+    out.reserve(na + nb)
+    let i = 0u64
+    let j = 0u64
+    while i < na && j < nb {
+        let va = a[i]
+        let vb = b[j]
+        if va == vb {
+            out.push(va)
+            i += 1u64
+            j += 1u64
+        } else if va < vb {
+            out.push(va)
+            i += 1u64
+        } else {
+            out.push(vb)
+            j += 1u64
         }
     }
-    let acc: Vec<str> = std.Vec.with_capacity(total)
-    for c in ctx.ch[i] {
-        let ci = c.to_u64()
-        if ci < nodes.len() && all_leaves[ci].len() > 0u64 {
-            acc.append_cloned(all_leaves[ci])
-        }
+    while i < na {
+        out.push(a[i])
+        i += 1u64
     }
-    all_leaves[i] = sort_dedup(move acc)
-    state[i] = 2u8
+    while j < nb {
+        out.push(b[j])
+        j += 1u64
+    }
 }
 
-priv fn compute_all_leaves(
-    nodes: Vec<pgclot_core.model.PlanNode>,
-    ctx: PlanContext,
-) -> Vec<Vec<str>> {
-    let n = nodes.len()
-    let state: Vec<u8> = std.Vec.filled(n, 0u8)
-    let all_leaves: Vec<Vec<str>> = std.Vec.with_capacity(n)
-    for _ in 0..n {
-        let empty: Vec<str> = []
-        all_leaves.push(empty)
-    }
-    // Reverse order hits leaves first for standard pre-order plans; recursion covers any order.
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        if state[i] == 0u8 {
-            compute_leaves_rec(nodes, ctx, i.to_u32(), mut state, mut all_leaves)
-        }
-    }
-    all_leaves
-}
-
-priv fn vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
-    if a.len() != b.len() {
+@inline
+priv fn slice_eq_u32_pool(pool: [u32], o1: u32, l1: u32, o2: u32, l2: u32) -> bool {
+    if l1 != l2 {
         return false
     }
+    if l1 == 0u32 || o1 == o2 {
+        return true
+    }
+    let s1 = o1.to_u64()
+    let e1 = s1 + l1.to_u64()
+    let s2 = o2.to_u64()
+    let e2 = s2 + l2.to_u64()
+    if e1 > pool.len() || e2 > pool.len() {
+        return false
+    }
+    let a = pool[s1..e1]
+    let b = pool[s2..e2]
     for i in 0..a.len() {
         if a[i] != b[i] {
             return false
@@ -231,22 +646,39 @@ priv fn vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
-priv fn jaccard(a: Vec<str>, b: Vec<str>) -> f64 {
-    let na = a.len()
-    let nb = b.len()
-    if na == 0u64 && nb == 0u64 {
+@inline
+priv fn jaccard_u32_pool(pool: [u32], o1: u32, l1: u32, o2: u32, l2: u32) -> f64 {
+    if l1 == 0u32 && l2 == 0u32 {
         return 1.0
     }
+    if l1 == l2 && o1 == o2 {
+        return 1.0
+    }
+    if l1 == 0u32 || l2 == 0u32 {
+        return 0.0
+    }
+    let s1 = o1.to_u64()
+    let e1 = s1 + l1.to_u64()
+    let s2 = o2.to_u64()
+    let e2 = s2 + l2.to_u64()
+    if e1 > pool.len() || e2 > pool.len() {
+        return 0.0
+    }
+    let a = pool[s1..e1]
+    let b = pool[s2..e2]
+    let na = a.len()
+    let nb = b.len()
     let i = 0u64
     let j = 0u64
     let inter = 0u64
     while i < na && j < nb {
-        let ord = std.text.cmp(a[i], b[j])
-        if ord == .Equal {
+        let va = a[i]
+        let vb = b[j]
+        if va == vb {
             inter += 1u64
             i += 1u64
             j += 1u64
-        } else if ord == .Less {
+        } else if va < vb {
             i += 1u64
         } else {
             j += 1u64
@@ -261,195 +693,735 @@ priv fn jaccard(a: Vec<str>, b: Vec<str>) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Node signature
+// Leaf arena & predicate cache (flat u32 pools + MRU hit fast path)
 // ---------------------------------------------------------------------------
 
-priv struct Sig {
-    id: u32,
-    node_type: str,
-    relation_key: str,
-    alias: str,
-    index_name: str,
-    logical_path: str,
-    pred: Vec<str>,
-    leaf: Vec<str>,
-    outer_leaf: Vec<str>,
-    inner_leaf: Vec<str>,
-    scan: bool,
-    join: bool,
-    strategy: str,
-    partial_mode: str,
-    scan_direction: str,
-    join_type: Option<str>,
+priv struct LeafArena {
+    leaf_intern: ByteKeyTable,
+    pool: Vec<u32>,
+    tmp: Vec<u32>,
 }
 
-priv fn push_pred(expr: Option<str>, mut out: Vec<str>) {
-    if expr is .Some(e) {
-        for t in pgclot_core.sql_lex.extract_predicate_tokens(e) {
-            out.push(t.clone())
+priv fn LeafArena.new(est_nodes: u64) -> LeafArena {
+    LeafArena {
+        leaf_intern: ByteKeyTable.new(est_nodes + 16u64, est_nodes * 36u64 + 256u64),
+        pool: std.Vec.with_capacity(est_nodes * 2u64 + 16u64),
+        tmp: std.Vec.with_capacity(64u64),
+    }
+}
+
+priv struct PredCache {
+    expr_tbl: ByteKeyTable,
+    expr_off: Vec<u32>,
+    expr_len: Vec<u32>,
+    tok_intern: ByteKeyTable,
+    pool: Vec<u32>,
+    tmp: Vec<u32>,
+    last_eid: u32,
+}
+
+priv fn PredCache.new() -> PredCache {
+    PredCache {
+        expr_tbl: ByteKeyTable.new(64u64, 2048u64),
+        expr_off: std.Vec.with_capacity(64u64),
+        expr_len: std.Vec.with_capacity(64u64),
+        tok_intern: ByteKeyTable.new(64u64, 1024u64),
+        pool: std.Vec.with_capacity(256u64),
+        tmp: std.Vec.with_capacity(32u64),
+        last_eid: NO_IDX,
+    }
+}
+
+priv fn get_or_intern_pred(mut pc: PredCache, expr: str) -> (u32, u32) {
+    let eb: [u8] = expr
+    if pc.last_eid != NO_IDX {
+        let li = pc.last_eid.to_u64()
+        if slice_eq_arena(pc.expr_tbl.arena.view_of(), pc.expr_tbl.key_off[li].to_u64(), pc.expr_tbl.key_len[li].to_u64(), eb) {
+            return (pc.expr_off[li], pc.expr_len[li])
+        }
+    }
+    let (eid, is_new) = pc.expr_tbl.get_or_insert(eb)
+    pc.last_eid = eid
+    let ei = eid.to_u64()
+    if !is_new {
+        return (pc.expr_off[ei], pc.expr_len[ei])
+    }
+    let raw_toks = pgclot_core.sql_lex.extract_predicate_tokens(expr)
+    pc.tmp.clear()
+    pc.tmp.reserve(raw_toks.len())
+    for t in raw_toks {
+        pc.tmp.push(intern_str(mut pc.tok_intern, t))
+    }
+    if pc.tmp.len() > 1u64 {
+        pc.tmp.sort_unstable()
+        pc.tmp.dedup()
+    }
+    let off = pc.pool.len().to_u32()
+    let len = pc.tmp.len().to_u32()
+    pc.pool.append_copy(pc.tmp)
+    pc.expr_off.push(off)
+    pc.expr_len.push(len)
+    (off, len)
+}
+
+@inline
+priv fn add_node_pred(
+    expr: Option<str>,
+    mut pc: PredCache,
+    mut p_off: u32,
+    mut p_len: u32,
+    mut parts: u32,
+    mut merge_buf: Vec<u32>,
+) {
+    if expr is .Some(e) && e.len() > 0u64 {
+        let (off, len) = get_or_intern_pred(mut pc, e)
+        if len > 0u32 {
+            if parts == 0u32 {
+                p_off = off
+                p_len = len
+                parts = 1u32
+            } else {
+                if parts == 1u32 {
+                    merge_buf.clear()
+                    append_pool_slice(mut merge_buf, pc.pool.view_of(), p_off, p_len)
+                }
+                append_pool_slice(mut merge_buf, pc.pool.view_of(), off, len)
+                parts += 1u32
+            }
         }
     }
 }
 
-priv fn build_sigs(nodes: Vec<pgclot_core.model.PlanNode>, ctx: PlanContext) -> Vec<Sig> {
-    let n = nodes.len()
-    let all_leaves = compute_all_leaves(nodes, ctx)
-    let out: Vec<Sig> = std.Vec.with_capacity(n)
-    for i in 0..n {
-        let nd = nodes[i]
-        let id = i.to_u32()
-        let toks: Vec<str> = []
-        push_pred(nd.details.filter, mut toks)
-        push_pred(nd.details.index_cond, mut toks)
-        push_pred(nd.details.hash_cond, mut toks)
-        push_pred(nd.details.merge_cond, mut toks)
-        push_pred(nd.details.join_filter, mut toks)
-        push_pred(nd.details.recheck_cond, mut toks)
-        let outer: Vec<str> = []
-        let inner: Vec<str> = []
-        let join = is_join(nd.node_type)
-        if join {
-            for c in ctx.ch[i] {
-                let ci = c.to_u64()
-                if ci < n {
-                    let rel = nodes[ci].parent_rel
-                    if rel == "Outer" {
-                        outer = all_leaves[ci].clone()
-                    } else if rel == "Inner" {
-                        inner = all_leaves[ci].clone()
+// Computes non-scan leaf sets purely over flat CSR + u32 pools (zero PlanNode reads)
+priv fn compute_non_scan_leaves_rec(
+    ch_off: [u32],
+    ch_pool: [u32],
+    i: u64,
+    mut state: Vec<u8>, // 0=unvisited, 1=visiting, 2=done
+    mut leaf_off: Vec<u32>,
+    mut leaf_len: Vec<u32>,
+    mut la: LeafArena,
+) {
+    if i >= state.len() || state[i] != 0u8 {
+        return
+    }
+    state[i] = 1u8
+    let start = ch_off[i].to_u64()
+    let end = ch_off[i + 1u64].to_u64()
+    let non_empty = 0u64
+    let first_c = 0u64
+    let second_c = 0u64
+    let total = 0u64
+    if end <= ch_pool.len() && start <= end {
+        let kids = ch_pool[start..end]
+        for k in 0..kids.len() {
+            let ci = kids[k].to_u64()
+            if ci < state.len() {
+                if state[ci] == 0u8 {
+                    compute_non_scan_leaves_rec(ch_off, ch_pool, ci, mut state, mut leaf_off, mut leaf_len, mut la)
+                }
+                let clen = leaf_len[ci].to_u64()
+                if clen > 0u64 {
+                    if non_empty == 0u64 {
+                        first_c = ci
+                    } else if non_empty == 1u64 {
+                        second_c = ci
+                    }
+                    non_empty += 1u64
+                    total += clen
+                }
+            }
+        }
+    }
+    if non_empty == 1u64 {
+        leaf_off[i] = leaf_off[first_c]
+        leaf_len[i] = leaf_len[first_c]
+    } else if non_empty == 2u64 {
+        let o1 = leaf_off[first_c]
+        let l1 = leaf_len[first_c]
+        let o2 = leaf_off[second_c]
+        let l2 = leaf_len[second_c]
+        if l1 == 1u32 && l2 == 1u32 {
+            let v1 = la.pool[o1.to_u64()]
+            let v2 = la.pool[o2.to_u64()]
+            let off = la.pool.len().to_u32()
+            if v1 == v2 {
+                la.pool.push(v1)
+                leaf_off[i] = off
+                leaf_len[i] = 1u32
+            } else if v1 < v2 {
+                la.pool.push(v1)
+                la.pool.push(v2)
+                leaf_off[i] = off
+                leaf_len[i] = 2u32
+            } else {
+                la.pool.push(v2)
+                la.pool.push(v1)
+                leaf_off[i] = off
+                leaf_len[i] = 2u32
+            }
+        } else {
+            merge_u32_pool_into(la.pool.view_of(), o1, l1, o2, l2, mut la.tmp)
+            let off = la.pool.len().to_u32()
+            let len = la.tmp.len().to_u32()
+            la.pool.append_copy(la.tmp)
+            leaf_off[i] = off
+            leaf_len[i] = len
+        }
+    } else if non_empty > 2u64 {
+        la.tmp.clear()
+        la.tmp.reserve(total)
+        let pv = la.pool.view_of()
+        let strictly_sorted = true
+        let has_prev = false
+        let prev = 0u32
+        if end <= ch_pool.len() && start <= end {
+            let kids = ch_pool[start..end]
+            for k in 0..kids.len() {
+                let ci = kids[k].to_u64()
+                if ci < leaf_len.len() {
+                    let cl = leaf_len[ci]
+                    if cl == 1u32 {
+                        let lo = leaf_off[ci].to_u64()
+                        if lo < pv.len() {
+                            let v = pv[lo]
+                            if has_prev && v <= prev {
+                                strictly_sorted = false
+                            }
+                            prev = v
+                            has_prev = true
+                            la.tmp.push(v)
+                        }
+                    } else if cl > 1u32 {
+                        let s0 = leaf_off[ci].to_u64()
+                        let e0 = s0 + cl.to_u64()
+                        if e0 <= pv.len() {
+                            let sub = pv[s0..e0]
+                            for m in 0..sub.len() {
+                                let v = sub[m]
+                                if has_prev && v <= prev {
+                                    strictly_sorted = false
+                                }
+                                prev = v
+                                has_prev = true
+                                la.tmp.push(v)
+                            }
+                        }
                     }
                 }
             }
         }
+        if !strictly_sorted {
+            la.tmp.sort_unstable()
+            la.tmp.dedup()
+        }
+        let off = la.pool.len().to_u32()
+        let len = la.tmp.len().to_u32()
+        la.pool.append_copy(la.tmp)
+        leaf_off[i] = off
+        leaf_len[i] = len
+    }
+    state[i] = 2u8
+}
+
+// ---------------------------------------------------------------------------
+// Node signature (@derive(Copy), 60B <= 1 cache line, zero heap pointers)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct JoinSides {
+    outer_off: u32,
+    outer_len: u32,
+    inner_off: u32,
+    inner_len: u32,
+}
+
+@derive(Copy)
+priv struct Sig {
+    node_type_id: u32,
+    relation_key_id: u32,
+    alias_id: u32,
+    index_name_id: u32,
+    logical_path_id: u32,
+    strategy_id: u32,
+    partial_mode_id: u32,
+    scan_direction_id: u32,
+    join_type_id: u32,
+    pred_off: u32,
+    pred_len: u32,
+    leaf_off: u32,
+    leaf_len: u32,
+    join_idx: u32,
+    has_rel_key: bool,
+    scan: bool,
+    join: bool,
+    agg_kind: u8, // 0=none, 1=agg, 2=sort
+}
+
+priv struct Interners {
+    enum_tbl: ByteKeyTable, // L1-resident: node_type, strategy, partial_mode, scan_direction, join_type
+    rel_tbl: ByteKeyTable,  // relation_key, alias, index_name
+    path_tbl: ByteKeyTable, // logical_path
+    empty_enum_id: u32,
+    empty_rel_id: u32,
+    plain_id: u32,
+    simple_id: u32,
+    forward_id: u32,
+    seq_scan_id: u32,
+    idx_scan_id: u32,
+    hash_join_id: u32,
+    nested_loop_id: u32,
+}
+
+priv fn Interners.new(max_n: u64) -> Interners {
+    let enum_tbl = ByteKeyTable.new(64u64, 1024u64)
+    let rel_tbl = ByteKeyTable.new(max_n * 2u64 + 32u64, max_n * 44u64 + 256u64)
+    let path_tbl = ByteKeyTable.new(max_n + 32u64, max_n * 16u64 + 256u64)
+    let empty_enum_id = intern_str(mut enum_tbl, "")
+    let empty_rel_id = intern_str(mut rel_tbl, "")
+    let plain_id = intern_str(mut enum_tbl, "Plain")
+    let simple_id = intern_str(mut enum_tbl, "Simple")
+    let forward_id = intern_str(mut enum_tbl, "Forward")
+    let seq_scan_id = intern_str(mut enum_tbl, "Seq Scan")
+    let idx_scan_id = intern_str(mut enum_tbl, "Index Scan")
+    let hash_join_id = intern_str(mut enum_tbl, "Hash Join")
+    let nested_loop_id = intern_str(mut enum_tbl, "Nested Loop")
+    Interners {
+        enum_tbl,
+        rel_tbl,
+        path_tbl,
+        empty_enum_id,
+        empty_rel_id,
+        plain_id,
+        simple_id,
+        forward_id,
+        seq_scan_id,
+        idx_scan_id,
+        hash_join_id,
+        nested_loop_id,
+    }
+}
+
+@inline
+priv fn intern_node_type_fast(mut ins: Interners, nt: str) -> u32 {
+    if nt == "Seq Scan" {
+        return ins.seq_scan_id
+    }
+    if nt == "Index Scan" {
+        return ins.idx_scan_id
+    }
+    if nt == "Hash Join" {
+        return ins.hash_join_id
+    }
+    if nt == "Nested Loop" {
+        return ins.nested_loop_id
+    }
+    intern_str(mut ins.enum_tbl, nt)
+}
+
+// Single-pass builder: reads PlanNode array ONCE to produce PlanContext + Sig + scan leaves
+priv fn build_sigs_and_context(
+    nodes: Vec<pgclot_core.model.PlanNode>,
+    mut ins: Interners,
+    mut la: LeafArena,
+    mut pc: PredCache,
+    mut join_sides: Vec<JoinSides>,
+) -> (PlanContext, Vec<Sig>) {
+    let n = nodes.len()
+    let nv = nodes.view_of()
+    let flags: Vec<u8> = std.Vec.with_capacity(n)
+    let cnt: Vec<u32> = std.Vec.filled(n, 0u32)
+    let parent_df: Vec<u32> = std.Vec.with_capacity(n)
+    let parent_rel_kind: Vec<u8> = std.Vec.with_capacity(n)
+    let state: Vec<u8> = std.Vec.filled(n, 0u8)
+    let leaf_off: Vec<u32> = std.Vec.filled(n, 0u32)
+    let leaf_len: Vec<u32> = std.Vec.filled(n, 0u32)
+    let out: Vec<Sig> = std.Vec.with_capacity(n)
+
+    let scratch = std.bytes.Bytes.with_capacity(64u64)
+    let merge_buf: Vec<u32> = std.Vec.with_capacity(32u64)
+    let cnt_v = cnt.view_of_mut()
+    let total_edges = 0u64
+    let has_non_scan = false
+
+    for i in 0..nv.len() {
+        let nd = nv[i]
+        let has_rk = has_rel_key(nd)
+        let nt = nd.node_type
+        let scan = is_scan(nt)
+        let join = if scan { false } else { is_join(nt) }
+        let agg_kind: u8 = if scan || join {
+            0u8
+        } else if is_agg(nt) {
+            1u8
+        } else if is_sort(nt) {
+            2u8
+        } else {
+            0u8
+        }
+        let f = 0u8
+        if has_rk {
+            f = f | FLAG_HAS_RK
+        }
+        if scan {
+            f = f | FLAG_SCAN
+        } else if join {
+            f = f | FLAG_JOIN
+        } else if agg_kind == 1u8 {
+            f = f | FLAG_AGG
+        } else if agg_kind == 2u8 {
+            f = f | FLAG_SORT
+        }
+        flags.push(f)
+
+        let pdf = NO_IDX
+        let prk = REL_OTHER
+        if nd.parent_id is .Some(p) {
+            let pi = p.to_u64()
+            let pr = nd.parent_rel
+            if pi < cnt_v.len() && pr != "InitPlan" && pr != "SubPlan" {
+                cnt_v[pi] += 1u32
+                total_edges += 1u64
+                pdf = p
+                if pr == "Outer" {
+                    prk = REL_OUTER
+                } else if pr == "Inner" {
+                    prk = REL_INNER
+                }
+            }
+        }
+        parent_df.push(pdf)
+        parent_rel_kind.push(prk)
+
+        let rk_id = ins.empty_rel_id
+        let l_off = 0u32
+        let l_len = 0u32
+        if has_rk {
+            let _ = write_rel_key_bytes(nd, mut scratch)
+            rk_id = intern_bytes(mut ins.rel_tbl, scratch.view_of())
+            if scan {
+                if nd.alias is .Some(alias) && alias.len() > 0u64 {
+                    scratch.push_byte(':')
+                    scratch.push_str(alias)
+                }
+                let lid = intern_bytes(mut la.leaf_intern, scratch.view_of())
+                l_off = la.pool.len().to_u32()
+                l_len = 1u32
+                la.pool.push(lid)
+                leaf_off[i] = l_off
+                leaf_len[i] = 1u32
+                state[i] = 2u8
+            } else {
+                has_non_scan = true
+            }
+        } else {
+            has_non_scan = true
+        }
+
+        let p_off = 0u32
+        let p_len = 0u32
+        let parts = 0u32
+        add_node_pred(nd.filter, mut pc, mut p_off, mut p_len, mut parts, mut merge_buf)
+        let index_name_id = ins.empty_rel_id
+        let strategy_id = ins.plain_id
+        let partial_mode_id = ins.simple_id
+        let scan_direction_id = ins.forward_id
+        let join_type_id = ins.empty_enum_id
+        if nd.details is .Some(db) {
+            let d = db.view()
+            add_node_pred(d.index_cond, mut pc, mut p_off, mut p_len, mut parts, mut merge_buf)
+            add_node_pred(d.hash_cond, mut pc, mut p_off, mut p_len, mut parts, mut merge_buf)
+            add_node_pred(d.merge_cond, mut pc, mut p_off, mut p_len, mut parts, mut merge_buf)
+            add_node_pred(d.join_filter, mut pc, mut p_off, mut p_len, mut parts, mut merge_buf)
+            add_node_pred(d.recheck_cond, mut pc, mut p_off, mut p_len, mut parts, mut merge_buf)
+            index_name_id = intern_opt_or(mut ins.rel_tbl, d.index_name, ins.empty_rel_id)
+            strategy_id = intern_opt_default_fast(mut ins.enum_tbl, d.strategy, "Plain", ins.plain_id)
+            partial_mode_id = intern_opt_default_fast(mut ins.enum_tbl, d.partial_mode, "Simple", ins.simple_id)
+            scan_direction_id = intern_opt_default_fast(mut ins.enum_tbl, d.scan_direction, "Forward", ins.forward_id)
+            join_type_id = intern_opt_or(mut ins.enum_tbl, d.join_type, ins.empty_enum_id)
+        }
+        if parts > 1u32 {
+            if merge_buf.len() > 1u64 {
+                merge_buf.sort_unstable()
+                merge_buf.dedup()
+            }
+            p_off = pc.pool.len().to_u32()
+            p_len = merge_buf.len().to_u32()
+            pc.pool.append_copy(merge_buf)
+        }
+
         out.push(Sig {
-            id,
-            node_type: nd.node_type.clone(),
-            relation_key: ctx.rk[i].clone(),
-            alias: (nd.alias ?? "").clone(),
-            index_name: (nd.index_name ?? "").clone(),
-            logical_path: nd.logical_path.clone(),
-            pred: sort_dedup(move toks),
-            leaf: all_leaves[i].clone(),
-            outer_leaf: outer,
-            inner_leaf: inner,
-            scan: is_scan(nd.node_type),
+            node_type_id: intern_node_type_fast(mut ins, nt),
+            relation_key_id: rk_id,
+            alias_id: intern_opt_or(mut ins.rel_tbl, nd.alias, ins.empty_rel_id),
+            index_name_id,
+            logical_path_id: intern_str(mut ins.path_tbl, nd.logical_path),
+            strategy_id,
+            partial_mode_id,
+            scan_direction_id,
+            join_type_id,
+            pred_off: p_off,
+            pred_len: p_len,
+            leaf_off: l_off,
+            leaf_len: l_len,
+            join_idx: NO_IDX,
+            has_rel_key: has_rk,
+            scan,
             join,
-            strategy: norm_strategy(nd.details.strategy),
-            partial_mode: norm_partial_mode(nd.details.partial_mode),
-            scan_direction: norm_scan_direction(nd.details.scan_direction),
-            join_type: nd.details.join_type.clone(),
+            agg_kind,
         })
     }
-    out
+
+    let (ch_off, ch_pool) = build_csr_from_parents(cnt, parent_df, total_edges)
+
+    if has_non_scan {
+        let cho_v = ch_off.view_of()
+        let chp_v = ch_pool.view_of()
+        for i in 0..n {
+            if state[i] == 0u8 {
+                compute_non_scan_leaves_rec(cho_v, chp_v, i, mut state, mut leaf_off, mut leaf_len, mut la)
+            }
+        }
+        let lov = leaf_off.view_of()
+        let llv = leaf_len.view_of()
+        let prk_v = parent_rel_kind.view_of()
+        let out_v = out.view_of_mut()
+        for i in 0..out_v.len() {
+            if !out_v[i].scan || !out_v[i].has_rel_key {
+                out_v[i].leaf_off = lov[i]
+                out_v[i].leaf_len = llv[i]
+            }
+            if out_v[i].join {
+                let outer_off = 0u32
+                let outer_len = 0u32
+                let inner_off = 0u32
+                let inner_len = 0u32
+                let start = cho_v[i].to_u64()
+                let end = cho_v[i + 1u64].to_u64()
+                if end <= chp_v.len() && start <= end {
+                    let kids = chp_v[start..end]
+                    for k in 0..kids.len() {
+                        let ci = kids[k].to_u64()
+                        if ci < prk_v.len() {
+                            let rk = prk_v[ci]
+                            if rk == REL_OUTER {
+                                outer_off = lov[ci]
+                                outer_len = llv[ci]
+                            } else if rk == REL_INNER {
+                                inner_off = lov[ci]
+                                inner_len = llv[ci]
+                            }
+                        }
+                    }
+                }
+                let jidx = join_sides.len().to_u32()
+                join_sides.push(JoinSides { outer_off, outer_len, inner_off, inner_len })
+                out_v[i].join_idx = jidx
+            }
+        }
+    }
+
+    (PlanContext { flags, ch_off, ch_pool }, out)
 }
 
 // ---------------------------------------------------------------------------
-// Deterministic BTreeMap bucketing helpers
+// Direct-Sig stage hash & equality functions (zero byte-buffer serialization)
 // ---------------------------------------------------------------------------
 
-priv fn push_key_part(mut b: std.text.Builder, s: str) {
-    b.push_u64(s.len())
-    b.push_byte(':')
-    b.push_str(s)
-    b.push_byte('|')
-}
-
-priv fn push_key_vec(mut b: std.text.Builder, v: Vec<str>) {
-    b.push_u64(v.len())
-    b.push_str(":[")
-    for s in v {
-        push_key_part(mut b, s)
-    }
-    b.push_str("]|")
-}
-
-priv fn bucket_push(
-    mut map: std.BTreeMap<str, u64>,
-    mut buckets: Vec<Vec<u32>>,
-    move key: str,
-    id: u32,
-) {
-    match map.get_cloned(key) {
-        .Some(bi) => buckets[bi].push(id),
-        .None => {
-            let bi = buckets.len()
-            let v: Vec<u32> = [id]
-            buckets.push(v)
-            map.insert(move key, bi)
-        },
-    }
-}
-
-priv fn stage1_key(s: Sig) -> str {
-    let b = std.text.Builder.new()
-    push_key_part(mut b, s.node_type)
-    push_key_part(mut b, s.relation_key)
-    push_key_part(mut b, s.alias)
-    push_key_part(mut b, s.index_name)
-    push_key_part(mut b, s.logical_path)
-    push_key_part(mut b, s.strategy)
-    push_key_part(mut b, s.partial_mode)
-    push_key_part(mut b, s.scan_direction)
+@overflow(wrap)
+@inline
+priv fn stage1_hash(s: Sig, leaf_pool: [u32], join_sides: [JoinSides]) -> u64 {
+    let h = 0x9e3779b97f4a7c15u64
+    h = mix_u32_pair(h, s.node_type_id, s.relation_key_id)
+    h = mix_u32_pair(h, s.alias_id, s.index_name_id)
+    h = mix_u32_pair(h, s.logical_path_id, s.strategy_id)
+    h = mix_u32_pair(h, s.partial_mode_id, s.scan_direction_id)
     if s.join {
-        push_key_part(mut b, s.join_type ?? "")
-        push_key_vec(mut b, s.leaf)
-        push_key_vec(mut b, s.outer_leaf)
-        push_key_vec(mut b, s.inner_leaf)
+        h = mix_u32_pair(h, 1u32, s.join_type_id)
+        h = hash_pool_u32s(h, leaf_pool, s.leaf_off, s.leaf_len)
+        let js = join_sides[s.join_idx.to_u64()]
+        h = hash_pool_u32s(h, leaf_pool, js.outer_off, js.outer_len)
+        hash_pool_u32s(h, leaf_pool, js.inner_off, js.inner_len)
     } else if !s.scan {
-        push_key_vec(mut b, s.leaf)
-    }
-    b.finish()
-}
-
-priv fn rel_alias_bucket_key(rk: str, alias: str) -> str {
-    let b = std.text.Builder.new()
-    push_key_part(mut b, rk)
-    push_key_part(mut b, alias)
-    b.finish()
-}
-
-priv fn scan_tok_bucket_key(rk: str, alias: str, tok: str) -> str {
-    let b = std.text.Builder.new()
-    push_key_part(mut b, rk)
-    push_key_part(mut b, alias)
-    push_key_part(mut b, tok)
-    b.finish()
-}
-
-priv fn stage4_key(s: Sig) -> str {
-    let b = std.text.Builder.new()
-    push_key_part(mut b, s.join_type ?? "")
-    push_key_vec(mut b, s.leaf)
-    b.finish()
-}
-
-priv fn stage5_key(s: Sig) -> str {
-    let b = std.text.Builder.new()
-    push_key_part(mut b, if is_agg(s.node_type) { "A" } else { "S" })
-    if s.leaf.len() > 0u64 {
-        push_key_part(mut b, "L")
-        push_key_vec(mut b, s.leaf)
+        h = mix_u64(h, 2u64)
+        hash_pool_u32s(h, leaf_pool, s.leaf_off, s.leaf_len)
     } else {
-        push_key_part(mut b, "P")
-        push_key_part(mut b, s.logical_path)
+        h
     }
-    b.finish()
 }
 
-priv fn stage6_key(s: Sig) -> str {
-    let b = std.text.Builder.new()
-    push_key_part(mut b, s.node_type)
-    push_key_part(mut b, s.logical_path)
-    push_key_part(mut b, s.relation_key)
-    push_key_part(mut b, s.index_name)
-    if s.join {
-        push_key_part(mut b, s.join_type ?? "")
+@inline
+priv fn stage1_eq(a: Sig, b: Sig, leaf_pool: [u32], join_sides: [JoinSides]) -> bool {
+    if a.node_type_id != b.node_type_id
+        || a.relation_key_id != b.relation_key_id
+        || a.alias_id != b.alias_id
+        || a.index_name_id != b.index_name_id
+        || a.logical_path_id != b.logical_path_id
+        || a.strategy_id != b.strategy_id
+        || a.partial_mode_id != b.partial_mode_id
+        || a.scan_direction_id != b.scan_direction_id
+        || a.join != b.join
+        || a.scan != b.scan
+    {
+        return false
     }
-    b.finish()
+    if a.join {
+        if a.join_type_id != b.join_type_id {
+            return false
+        }
+        if !slice_eq_u32_pool(leaf_pool, a.leaf_off, a.leaf_len, b.leaf_off, b.leaf_len) {
+            return false
+        }
+        let a_js = join_sides[a.join_idx.to_u64()]
+        let b_js = join_sides[b.join_idx.to_u64()]
+        return slice_eq_u32_pool(leaf_pool, a_js.outer_off, a_js.outer_len, b_js.outer_off, b_js.outer_len)
+            && slice_eq_u32_pool(leaf_pool, a_js.inner_off, a_js.inner_len, b_js.inner_off, b_js.inner_len)
+    }
+    if !a.scan {
+        return slice_eq_u32_pool(leaf_pool, a.leaf_off, a.leaf_len, b.leaf_off, b.leaf_len)
+    }
+    true
+}
+
+@overflow(wrap)
+@inline
+priv fn pred_hash(s: Sig, pred_pool: [u32]) -> u64 {
+    hash_pool_u32s(0x9e3779b97f4a7c15u64, pred_pool, s.pred_off, s.pred_len)
+}
+
+@overflow(wrap)
+@inline
+priv fn rel_alias_pred_hash(s: Sig, pred_pool: [u32]) -> u64 {
+    let h = mix_u32_pair(0x9e3779b97f4a7c15u64, s.relation_key_id, s.alias_id)
+    hash_pool_u32s(h, pred_pool, s.pred_off, s.pred_len)
+}
+
+@inline
+priv fn rel_alias_pred_eq(a: Sig, b: Sig, pred_pool: [u32]) -> bool {
+    a.relation_key_id == b.relation_key_id
+        && a.alias_id == b.alias_id
+        && slice_eq_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len)
+}
+
+@overflow(wrap)
+@inline
+priv fn stage4_hash(s: Sig, leaf_pool: [u32]) -> u64 {
+    let h = mix_u64(0x9e3779b97f4a7c15u64, s.join_type_id.to_u64())
+    hash_pool_u32s(h, leaf_pool, s.leaf_off, s.leaf_len)
+}
+
+@inline
+priv fn stage4_eq(a: Sig, b: Sig, leaf_pool: [u32]) -> bool {
+    a.join_type_id == b.join_type_id
+        && slice_eq_u32_pool(leaf_pool, a.leaf_off, a.leaf_len, b.leaf_off, b.leaf_len)
+}
+
+@overflow(wrap)
+@inline
+priv fn stage5_hash(s: Sig, leaf_pool: [u32]) -> u64 {
+    let h = mix_u64(0x9e3779b97f4a7c15u64, s.agg_kind.to_u64())
+    if s.leaf_len > 0u32 {
+        hash_pool_u32s(mix_u64(h, 1u64), leaf_pool, s.leaf_off, s.leaf_len)
+    } else {
+        mix_u64(mix_u64(h, 0u64), s.logical_path_id.to_u64())
+    }
+}
+
+@inline
+priv fn stage5_eq(a: Sig, b: Sig, leaf_pool: [u32]) -> bool {
+    if a.agg_kind != b.agg_kind {
+        return false
+    }
+    let a_has = a.leaf_len > 0u32
+    let b_has = b.leaf_len > 0u32
+    if a_has != b_has {
+        return false
+    }
+    if a_has {
+        slice_eq_u32_pool(leaf_pool, a.leaf_off, a.leaf_len, b.leaf_off, b.leaf_len)
+    } else {
+        a.logical_path_id == b.logical_path_id
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn stage6b_hash(s: Sig) -> u64 {
+    let h = mix_u32_pair(0x9e3779b97f4a7c15u64, s.node_type_id, s.logical_path_id)
+    h = mix_u32_pair(h, s.relation_key_id, s.index_name_id)
+    if s.join {
+        mix_u32_pair(h, 1u32, s.join_type_id)
+    } else {
+        mix_u64(h, 0u64)
+    }
+}
+
+@inline
+priv fn stage6b_eq(a: Sig, b: Sig) -> bool {
+    a.node_type_id == b.node_type_id
+        && a.logical_path_id == b.logical_path_id
+        && a.relation_key_id == b.relation_key_id
+        && a.index_name_id == b.index_name_id
+        && a.join == b.join
+        && (!a.join || a.join_type_id == b.join_type_id)
+}
+
+@overflow(wrap)
+@inline
+priv fn stage6a_hash(s: Sig, leaf_pool: [u32], pred_pool: [u32]) -> u64 {
+    let h = hash_pool_u32s(stage6b_hash(s), leaf_pool, s.leaf_off, s.leaf_len)
+    hash_pool_u32s(h, pred_pool, s.pred_off, s.pred_len)
+}
+
+@inline
+priv fn stage6a_eq(a: Sig, b: Sig, leaf_pool: [u32], pred_pool: [u32]) -> bool {
+    stage6b_eq(a, b)
+        && slice_eq_u32_pool(leaf_pool, a.leaf_off, a.leaf_len, b.leaf_off, b.leaf_len)
+        && slice_eq_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len)
+}
+
+// Flat linked-list bucket store (zero per-bucket Vec<u32> allocs; preserves insertion order)
+priv struct LinkedBuckets {
+    head: Vec<u32>,
+    tail: Vec<u32>,
+    next: Vec<u32>,
+}
+
+priv fn LinkedBuckets.new(max_items: u64, cap_buckets: u64) -> LinkedBuckets {
+    LinkedBuckets {
+        head: std.Vec.with_capacity(cap_buckets),
+        tail: std.Vec.with_capacity(cap_buckets),
+        next: std.Vec.filled(max_items, NO_IDX),
+    }
+}
+
+priv fn LinkedBuckets.reset(mut b: LinkedBuckets) {
+    if b.head.len() == 0u64 {
+        return
+    }
+    b.head.clear()
+    b.tail.clear()
+    let nv = b.next.view_of_mut()
+    for i in 0..nv.len() {
+        nv[i] = NO_IDX
+    }
+}
+
+@inline
+priv fn LinkedBuckets.push_item(mut b: LinkedBuckets, bucket_id: u32, is_new: bool, item: u32) {
+    if is_new {
+        b.head.push(item)
+        b.tail.push(item)
+    } else {
+        let bi = bucket_id.to_u64()
+        let prev_tail = b.tail[bi].to_u64()
+        b.next[prev_tail] = item
+        b.tail[bi] = item
+    }
 }
 
 // ---------------------------------------------------------------------------
-// 3-pass matching (6 stages, BTreeMap-indexed)
+// 3-pass matching (6 stages, direct-Sig bucket indexed with O(N) fast paths)
 // ---------------------------------------------------------------------------
 
 @derive(Copy)
@@ -460,6 +1432,13 @@ priv struct Cand {
     s2: f64,
     s3: f64,
     kind: pgclot_core.model.MatchKind,
+}
+
+@derive(Copy)
+priv struct GroupCand {
+    ga: u32,
+    gb: u32,
+    s1: f64,
 }
 
 priv fn cmp_f_desc(x: f64, y: f64) -> Ordering {
@@ -502,456 +1481,1305 @@ priv fn cmp_cand(x: Cand, y: Cand) -> Ordering {
     cmp_u_asc(x.b, y.b)
 }
 
+priv fn cmp_group_cand(x: GroupCand, y: GroupCand) -> Ordering {
+    let o1 = cmp_f_desc(x.s1, y.s1)
+    if o1 != .Equal {
+        return o1
+    }
+    let o2 = cmp_u_asc(x.ga, y.ga)
+    if o2 != .Equal {
+        return o2
+    }
+    cmp_u_asc(x.gb, y.gb)
+}
+
+@inline
 priv fn flag(b: bool) -> f64 {
     if b { 1.0 } else { 0.0 }
 }
 
+@inline
 priv fn scan_match_kind(a: Sig, b: Sig) -> pgclot_core.model.MatchKind {
-    if a.node_type != b.node_type || a.index_name != b.index_name || a.scan_direction != b.scan_direction {
+    if a.node_type_id != b.node_type_id
+        || a.index_name_id != b.index_name_id
+        || a.scan_direction_id != b.scan_direction_id
+    {
         .OperatorChanged
     } else {
         .Structural
     }
 }
 
-priv fn gen_stage1(sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    let map_b: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let buckets_b: Vec<Vec<u32>> = []
-    for j in 0..sb.len() {
-        if !mb[j] {
-            bucket_push(mut map_b, mut buckets_b, stage1_key(sb[j]), j.to_u32())
-        }
-    }
-    let out: Vec<Cand> = []
-    for i in 0..sa.len() {
-        if ma[i] {
-            continue
-        }
-        let a = sa[i]
-        let key = stage1_key(a)
-        if map_b.get_cloned(key) is .Some(bi) {
-            for idx_b in buckets_b[bi] {
-                let b = sb[idx_b.to_u64()]
-                out.push(Cand { a: a.id, b: b.id, s1: jaccard(a.pred, b.pred), s2: 0.0, s3: 0.0, kind: .Exact })
-            }
-        }
-    }
-    out.sort_by { x, y => cmp_cand(x, y) }
-    out
+priv struct MatchState {
+    ma: Vec<bool>,
+    mb: Vec<bool>,
+    pair_of_a: Vec<Option<u32>>,
+    kind_of_a: Vec<pgclot_core.model.MatchKind>,
+    unmatched_a: u64,
+    unmatched_b: u64,
 }
 
-priv fn gen_stage2(sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    let empty_a_map: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let empty_a_keys: Vec<str> = []
-    let empty_a_buckets: Vec<Vec<u32>> = []
-    let empty_b_map: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let empty_b_buckets: Vec<Vec<u32>> = []
-    let tok_b_map: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let tok_b_buckets: Vec<Vec<u32>> = []
+@inline
+priv fn record_match(
+    mut st: MatchState,
+    ai: u64,
+    bi: u64,
+    b_id: u32,
+    kind: pgclot_core.model.MatchKind,
+) {
+    st.ma[ai] = true
+    st.mb[bi] = true
+    st.pair_of_a[ai] = .Some(b_id)
+    st.kind_of_a[ai] = kind
+    st.unmatched_a -= 1u64
+    st.unmatched_b -= 1u64
+}
 
-    for j in 0..sb.len() {
-        if mb[j] {
+priv fn apply_cands(move cands: Vec<Cand>, mut st: MatchState) {
+    if cands.len() == 0u64 {
+        return
+    }
+    cands.sort_unstable_by { x, y => cmp_cand(x, y) }
+    for c in cands {
+        let ai = c.a.to_u64()
+        let bi = c.b.to_u64()
+        if st.ma[ai] || st.mb[bi] {
             continue
         }
-        let b = sb[j]
-        if !b.scan || b.relation_key.len() == 0u64 {
+        record_match(mut st, ai, bi, c.b, c.kind)
+    }
+}
+
+priv fn stage1_b_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+    leaf_pool: [u32],
+    join_sides: [JoinSides],
+) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage1_hash(sj, leaf_pool, join_sides)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage1_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, join_sides) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
+}
+
+priv fn stage1_b_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    leaf_pool: [u32],
+    join_sides: [JoinSides],
+) -> Option<u32> {
+    let h = stage1_hash(sa_sig, leaf_pool, join_sides)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage1_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, join_sides) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn stage1_pred_insert(mut idx: BucketIndex, sb_v: [Sig], j32: u32, pred_pool: [u32]) -> (u32, bool) {
+    let sj = sb_v[j32.to_u64()]
+    let h = pred_hash(sj, pred_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        let rep = sb_v[reps[bi].to_u64()]
+        if hashes[bi] == h && slice_eq_u32_pool(pred_pool, rep.pred_off, rep.pred_len, sj.pred_off, sj.pred_len) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, j32, h), true)
+}
+
+priv fn stage1_pred_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, pred_pool: [u32]) -> Option<u32> {
+    let h = pred_hash(sa_sig, pred_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        let rep = sb_v[reps[bi].to_u64()]
+        if hashes[bi] == h && slice_eq_u32_pool(pred_pool, rep.pred_off, rep.pred_len, sa_sig.pred_off, sa_sig.pred_len) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn run_stage1(
+    sa: Vec<Sig>,
+    sb: Vec<Sig>,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    join_sides: [JoinSides],
+    mut st: MatchState,
+    mut idx: BucketIndex,
+    mut bk_b: LinkedBuckets,
+) {
+    // Stage 1 partitions nodes into disjoint bipartite components keyed by stage1_key.
+    // Direct-Sig open-addressed hashing avoids all key serialization and arena copies.
+    idx.clear()
+    bk_b.reset()
+    let sb_v = sb.view_of()
+    let sa_v = sa.view_of()
+    for j in 0..sb_v.len() {
+        if !st.mb[j] {
+            let (bid, is_new) = stage1_b_insert(mut idx, sb_v, j, leaf_pool, join_sides)
+            bk_b.push_item(bid, is_new, j.to_u32())
+        }
+    }
+    let nbuckets = bk_b.head.len()
+    if nbuckets == 0u64 {
+        return
+    }
+
+    let head_a: Vec<u32> = std.Vec.filled(nbuckets, NO_IDX)
+    let tail_a: Vec<u32> = std.Vec.filled(nbuckets, NO_IDX)
+    let next_a: Vec<u32> = std.Vec.filled(sa_v.len(), NO_IDX)
+    let active_buckets: Vec<u32> = std.Vec.with_capacity(if sa_v.len() < nbuckets { sa_v.len() } else { nbuckets })
+
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
             continue
         }
-        if b.pred.len() == 0u64 {
-            bucket_push(mut empty_b_map, mut empty_b_buckets, rel_alias_bucket_key(b.relation_key, b.alias), j.to_u32())
-        } else {
-            for tok in b.pred {
-                bucket_push(mut tok_b_map, mut tok_b_buckets, scan_tok_bucket_key(b.relation_key, b.alias, tok), j.to_u32())
+        if stage1_b_lookup(idx, sb_v, sa_v[i], leaf_pool, join_sides) is .Some(bid) {
+            let bi = bid.to_u64()
+            let i32 = i.to_u32()
+            if head_a[bi] == NO_IDX {
+                head_a[bi] = i32
+                tail_a[bi] = i32
+                active_buckets.push(bid)
+            } else {
+                next_a[tail_a[bi].to_u64()] = i32
+                tail_a[bi] = i32
             }
         }
     }
 
-    let out: Vec<Cand> = []
-    let seen_b: Vec<u32> = std.Vec.filled(sb.len(), 0u32)
-    let stamp = 0u32
+    let ha_v = head_a.view_of()
+    let na_v = next_a.view_of()
+    let hb_v = bk_b.head.view_of()
+    let nb_v = bk_b.next.view_of()
+    let act_v = active_buckets.view_of()
 
-    for i in 0..sa.len() {
-        if ma[i] {
-            continue
-        }
-        let a = sa[i]
-        if !a.scan || a.relation_key.len() == 0u64 {
-            continue
-        }
-        if a.pred.len() == 0u64 {
-            let key = rel_alias_bucket_key(a.relation_key, a.alias)
-            match empty_a_map.get_cloned(key) {
-                .Some(bi) => empty_a_buckets[bi].push(i.to_u32()),
-                .None => {
-                    let bi = empty_a_buckets.len()
-                    let v: Vec<u32> = [i.to_u32()]
-                    empty_a_buckets.push(v)
-                    empty_a_keys.push(key.clone())
-                    empty_a_map.insert(move key, bi)
-                },
+    for k in 0..act_v.len() {
+        let bi = act_v[k].to_u64()
+        let ha = ha_v[bi]
+        let hb = hb_v[bi]
+        let single_a = na_v[ha.to_u64()] == NO_IDX
+        let single_b = nb_v[hb.to_u64()] == NO_IDX
+        if single_a && single_b {
+            let ai = ha.to_u64()
+            let ji = hb.to_u64()
+            record_match(mut st, ai, ji, hb, .Exact)
+        } else if single_a {
+            let ai = ha.to_u64()
+            let a_po = sa_v[ai].pred_off
+            let a_pl = sa_v[ai].pred_len
+            let best_j = hb.to_u64()
+            let best_s = jaccard_u32_pool(pred_pool, a_po, a_pl, sb_v[best_j].pred_off, sb_v[best_j].pred_len)
+            let cur = nb_v[best_j]
+            while cur != NO_IDX {
+                let ji = cur.to_u64()
+                let s = jaccard_u32_pool(pred_pool, a_po, a_pl, sb_v[ji].pred_off, sb_v[ji].pred_len)
+                if s > best_s {
+                    best_s = s
+                    best_j = ji
+                }
+                cur = nb_v[ji]
             }
+            record_match(mut st, ai, best_j, best_j.to_u32(), .Exact)
+        } else if single_b {
+            let ji = hb.to_u64()
+            let b_po = sb_v[ji].pred_off
+            let b_pl = sb_v[ji].pred_len
+            let best_i = ha.to_u64()
+            let best_s = jaccard_u32_pool(pred_pool, sa_v[best_i].pred_off, sa_v[best_i].pred_len, b_po, b_pl)
+            let cur = na_v[best_i]
+            while cur != NO_IDX {
+                let ai = cur.to_u64()
+                let s = jaccard_u32_pool(pred_pool, sa_v[ai].pred_off, sa_v[ai].pred_len, b_po, b_pl)
+                if s > best_s {
+                    best_s = s
+                    best_i = ai
+                }
+                cur = na_v[ai]
+            }
+            record_match(mut st, best_i, ji, hb, .Exact)
+        } else {
+            // Multiple A and multiple B share the same stage1_key:
+            // First pair exact-pred matches (jaccard == 1.0) in O(len), then handle residual.
+            let sub_idx = BucketIndex.new(8u64)
+            let sub_b: Vec<Vec<u32>> = []
+            let cur_b = hb
+            while cur_b != NO_IDX {
+                let ji = cur_b.to_u64()
+                let (sid, is_new) = stage1_pred_insert(mut sub_idx, sb_v, cur_b, pred_pool)
+                if is_new {
+                    let v: Vec<u32> = [cur_b]
+                    sub_b.push(v)
+                } else {
+                    sub_b[sid.to_u64()].push(cur_b)
+                }
+                cur_b = nb_v[ji]
+            }
+            let sub_pos: Vec<u64> = std.Vec.filled(sub_b.len(), 0u64)
+            let rem_a: Vec<u32> = []
+            let cur_a = ha
+            while cur_a != NO_IDX {
+                let ai = cur_a.to_u64()
+                let matched = false
+                if stage1_pred_lookup(sub_idx, sb_v, sa_v[ai], pred_pool) is .Some(sid) {
+                    let si = sid.to_u64()
+                    if sub_pos[si] < sub_b[si].len() {
+                        let b32 = sub_b[si][sub_pos[si]]
+                        let ji = b32.to_u64()
+                        sub_pos[si] += 1u64
+                        record_match(mut st, ai, ji, b32, .Exact)
+                        matched = true
+                    }
+                }
+                if !matched {
+                    rem_a.push(cur_a)
+                }
+                cur_a = na_v[ai]
+            }
+            if rem_a.len() > 0u64 {
+                let rem_b: Vec<u32> = []
+                let cb = hb
+                while cb != NO_IDX {
+                    let ji = cb.to_u64()
+                    if !st.mb[ji] {
+                        rem_b.push(cb)
+                    }
+                    cb = nb_v[ji]
+                }
+                if rem_b.len() > 0u64 {
+                    let cands: Vec<Cand> = std.Vec.with_capacity(rem_a.len() * rem_b.len())
+                    for a32 in rem_a {
+                        let a = sa_v[a32.to_u64()]
+                        for b32 in rem_b {
+                            let b = sb_v[b32.to_u64()]
+                            cands.push(Cand {
+                                a: a32,
+                                b: b32,
+                                s1: jaccard_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len),
+                                s2: 0.0,
+                                s3: 0.0,
+                                kind: .Exact,
+                            })
+                        }
+                    }
+                    apply_cands(move cands, mut st)
+                }
+            }
+        }
+    }
+}
+
+priv fn rel_alias_pred_insert(mut idx: BucketIndex, sigs: [Sig], item_i: u64, pred_pool: [u32]) -> (u32, bool) {
+    let s = sigs[item_i]
+    let h = rel_alias_pred_hash(s, pred_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && rel_alias_pred_eq(sigs[reps[bi].to_u64()], s, pred_pool) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, item_i.to_u32(), h), true)
+}
+
+priv fn rel_alias_pred_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, pred_pool: [u32]) -> Option<u32> {
+    let h = rel_alias_pred_hash(sa_sig, pred_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && rel_alias_pred_eq(sb_v[reps[bi].to_u64()], sa_sig, pred_pool) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn advance_group_head(
+    mut grp_head: Vec<u32>,
+    grp_next: [u32],
+    matched: [bool],
+    g: u64,
+) -> u32 {
+    if g >= grp_head.len() {
+        return NO_IDX
+    }
+    let cur = grp_head[g]
+    while cur != NO_IDX {
+        let ci = cur.to_u64()
+        if ci >= matched.len() || ci >= grp_next.len() {
+            cur = NO_IDX
+            break
+        }
+        if !matched[ci] {
+            break
+        }
+        cur = grp_next[ci]
+    }
+    grp_head[g] = cur
+    cur
+}
+
+priv fn stage2b_collect_group_cands(
+    sa_v: [Sig],
+    sb_v: [Sig],
+    pred_pool: [u32],
+    ha_view: [u32],
+    hb_view: [u32],
+    tok_tbl: TokKeyTable,
+    th_view: [u32],
+    tg_view: [u32],
+    tn_view: [u32],
+) -> Vec<GroupCand> {
+    let gcands: Vec<GroupCand> = []
+    let seen_gb: Vec<u32> = std.Vec.filled(hb_view.len(), 0u32)
+    let stamp = 0u32
+    for ga in 0..ha_view.len() {
+        let rep_ai = ha_view[ga].to_u64()
+        if rep_ai >= sa_v.len() {
             continue
         }
+        let rep_a = sa_v[rep_ai]
         stamp += 1u32
-        for tok in a.pred {
-            let tk = scan_tok_bucket_key(a.relation_key, a.alias, tok)
-            if tok_b_map.get_cloned(tk) is .Some(bi) {
-                for jb in tok_b_buckets[bi] {
-                    let j = jb.to_u64()
-                    if seen_b[j] == stamp {
-                        continue
-                    }
-                    seen_b[j] = stamp
-                    let b = sb[j]
-                    let jp = jaccard(a.pred, b.pred)
-                    if jp >= 0.5 {
-                        out.push(Cand { a: a.id, b: b.id, s1: jp, s2: 0.0, s3: 0.0, kind: scan_match_kind(a, b) })
+        let ps = rep_a.pred_off.to_u64()
+        let pe = ps + rep_a.pred_len.to_u64()
+        if pe <= pred_pool.len() {
+            let toks = pred_pool[ps..pe]
+            for ti in 0..toks.len() {
+                if tok_tbl.lookup(rep_a.relation_key_id, rep_a.alias_id, toks[ti]) is .Some(tid) {
+                    let tslot = tid.to_u64()
+                    if tslot < th_view.len() {
+                        let edge = th_view[tslot]
+                        while edge != NO_IDX {
+                            let ei = edge.to_u64()
+                            if ei >= tg_view.len() || ei >= tn_view.len() {
+                                break
+                            }
+                            let gb32 = tg_view[ei]
+                            let gb = gb32.to_u64()
+                            if gb < seen_gb.len() && gb < hb_view.len() && seen_gb[gb] != stamp {
+                                seen_gb[gb] = stamp
+                                let rep_bi = hb_view[gb].to_u64()
+                                if rep_bi < sb_v.len() {
+                                    let rep_b = sb_v[rep_bi]
+                                    let jp = jaccard_u32_pool(
+                                        pred_pool,
+                                        rep_a.pred_off,
+                                        rep_a.pred_len,
+                                        rep_b.pred_off,
+                                        rep_b.pred_len,
+                                    )
+                                    if jp >= 0.5 {
+                                        gcands.push(GroupCand { ga: ga.to_u32(), gb: gb32, s1: jp })
+                                    }
+                                }
+                            }
+                            edge = tn_view[ei]
+                        }
                     }
                 }
             }
         }
     }
+    gcands
+}
 
-    // Empty-predicate scans on the same (relation_key, alias) all have jaccard == 1.0, so greedy
-    // matching in (s1 desc, a asc, b asc) order always pairs sorted A[k] with sorted B[k].
-    for bi in 0..empty_a_keys.len() {
-        if empty_b_map.get_cloned(empty_a_keys[bi]) is .Some(bj) {
-            let la = empty_a_buckets[bi].len()
-            let lb = empty_b_buckets[bj].len()
-            let n = if la < lb { la } else { lb }
-            for k in 0..n {
-                let a = sa[empty_a_buckets[bi][k].to_u64()]
-                let b = sb[empty_b_buckets[bj][k].to_u64()]
-                out.push(Cand { a: a.id, b: b.id, s1: 1.0, s2: 0.0, s3: 0.0, kind: scan_match_kind(a, b) })
+priv fn stage2b_apply_group_cands(
+    move gcands: Vec<GroupCand>,
+    sa_v: [Sig],
+    sb_v: [Sig],
+    mut bk_a: LinkedBuckets,
+    mut bk_b: LinkedBuckets,
+    mut st: MatchState,
+) {
+    gcands.sort_unstable_by { x, y => cmp_group_cand(x, y) }
+    let gc_v = gcands.view_of()
+    let na_v = bk_a.next.view_of()
+    let nb_v = bk_b.next.view_of()
+    let run_start = 0u64
+    let g_len = gc_v.len()
+    let active: Vec<u64> = []
+    while run_start < g_len {
+        let run_s1 = gc_v[run_start].s1
+        let run_end = run_start + 1u64
+        while run_end < g_len && gc_v[run_end].s1 == run_s1 {
+            run_end += 1u64
+        }
+        if run_end == run_start + 1u64 {
+            let ga = gc_v[run_start].ga.to_u64()
+            let gb = gc_v[run_start].gb.to_u64()
+            let cur_a = bk_a.head[ga]
+            let cur_b = bk_b.head[gb]
+            while true {
+                while cur_a != NO_IDX && st.ma[cur_a.to_u64()] {
+                    cur_a = na_v[cur_a.to_u64()]
+                }
+                while cur_b != NO_IDX && st.mb[cur_b.to_u64()] {
+                    cur_b = nb_v[cur_b.to_u64()]
+                }
+                if cur_a == NO_IDX || cur_b == NO_IDX {
+                    break
+                }
+                let ai = cur_a.to_u64()
+                let bi = cur_b.to_u64()
+                let b_id = cur_b
+                cur_a = na_v[ai]
+                cur_b = nb_v[bi]
+                record_match(mut st, ai, bi, b_id, scan_match_kind(sa_v[ai], sb_v[bi]))
+            }
+            bk_a.head[ga] = cur_a
+            bk_b.head[gb] = cur_b
+        } else {
+            active.clear()
+            active.reserve(run_end - run_start)
+            for k in run_start..run_end {
+                active.push(k)
+            }
+            while active.len() > 0u64 {
+                let best_k = 0u64
+                let has_best = false
+                let best_a = 0u32
+                let best_b = 0u32
+                let write_i = 0u64
+                let alen = active.len()
+                for r in 0..alen {
+                    let k = active[r]
+                    let ga = gc_v[k].ga.to_u64()
+                    let gb = gc_v[k].gb.to_u64()
+                    let cur_a = advance_group_head(mut bk_a.head, na_v, st.ma.view_of(), ga)
+                    let cur_b = advance_group_head(mut bk_b.head, nb_v, st.mb.view_of(), gb)
+                    if cur_a != NO_IDX && cur_b != NO_IDX {
+                        if !has_best || cur_a < best_a || (cur_a == best_a && cur_b < best_b) {
+                            has_best = true
+                            best_a = cur_a
+                            best_b = cur_b
+                            best_k = k
+                        }
+                        active[write_i] = k
+                        write_i += 1u64
+                    }
+                }
+                active.truncate(write_i)
+                if !has_best {
+                    break
+                }
+                let ga = gc_v[best_k].ga.to_u64()
+                let gb = gc_v[best_k].gb.to_u64()
+                let ai = best_a.to_u64()
+                let bi = best_b.to_u64()
+                bk_a.head[ga] = na_v[ai]
+                bk_b.head[gb] = nb_v[bi]
+                record_match(mut st, ai, bi, best_b, scan_match_kind(sa_v[ai], sb_v[bi]))
+            }
+        }
+        run_start = run_end
+    }
+}
+
+priv fn run_stage2(
+    sa: Vec<Sig>,
+    sb: Vec<Sig>,
+    pred_pool: [u32],
+    mut st: MatchState,
+    mut idx: BucketIndex,
+    mut bk_b: LinkedBuckets,
+) {
+    // Pass 2a (O(N)): exact (relation_key, alias, pred) matches (both empty and non-empty pred)
+    // all have jaccard == 1.0, strictly preceding any jaccard < 1.0 match, and pair A[k] with B[k].
+    idx.clear()
+    bk_b.reset()
+    let sb_v = sb.view_of()
+    let sa_v = sa.view_of()
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
+            continue
+        }
+        let b = sb_v[j]
+        if !b.scan || !b.has_rel_key {
+            continue
+        }
+        let (bid, is_new) = rel_alias_pred_insert(mut idx, sb_v, j, pred_pool)
+        bk_b.push_item(bid, is_new, j.to_u32())
+    }
+    if bk_b.head.len() == 0u64 {
+        return
+    }
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
+            continue
+        }
+        let a = sa_v[i]
+        if !a.scan || !a.has_rel_key {
+            continue
+        }
+        if rel_alias_pred_lookup(idx, sb_v, a, pred_pool) is .Some(bid) {
+            let bi = bid.to_u64()
+            let jb = bk_b.head[bi]
+            if jb != NO_IDX {
+                let ji = jb.to_u64()
+                bk_b.head[bi] = bk_b.next[ji]
+                record_match(mut st, i, ji, jb, scan_match_kind(a, sb_v[ji]))
             }
         }
     }
-
-    out.sort_by { x, y => cmp_cand(x, y) }
-    out
-}
-
-priv fn gen_stage3(sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    let map_a: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let keys_a: Vec<str> = []
-    let buckets_a: Vec<Vec<u32>> = []
-    for i in 0..sa.len() {
-        if ma[i] {
-            continue
-        }
-        let a = sa[i]
-        if !a.scan || a.relation_key.len() == 0u64 {
-            continue
-        }
-        let key = rel_alias_bucket_key(a.relation_key, a.alias)
-        match map_a.get_cloned(key) {
-            .Some(bi) => buckets_a[bi].push(i.to_u32()),
-            .None => {
-                let bi = buckets_a.len()
-                let v: Vec<u32> = [i.to_u32()]
-                buckets_a.push(v)
-                keys_a.push(key.clone())
-                map_a.insert(move key, bi)
-            },
-        }
+    if st.unmatched_a == 0u64 || st.unmatched_b == 0u64 {
+        return
     }
 
-    let map_b: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let buckets_b: Vec<Vec<u32>> = []
-    for j in 0..sb.len() {
-        if mb[j] {
-            continue
-        }
-        let b = sb[j]
-        if !b.scan || b.relation_key.len() == 0u64 {
-            continue
-        }
-        bucket_push(mut map_b, mut buckets_b, rel_alias_bucket_key(b.relation_key, b.alias), j.to_u32())
-    }
+    // Pass 2b: remaining unmatched non-empty-predicate scans grouped by unique (rel, alias, pred)
+    idx.clear()
+    bk_b.reset()
+    let tok_tbl = TokKeyTable.new(64u64)
+    let tok_head: Vec<u32> = std.Vec.with_capacity(64u64)
+    let tok_gb: Vec<u32> = std.Vec.with_capacity(128u64)
+    let tok_next: Vec<u32> = std.Vec.with_capacity(128u64)
 
-    let out: Vec<Cand> = []
-    for bi in 0..keys_a.len() {
-        if buckets_a[bi].len() != 1u64 {
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
             continue
         }
-        if map_b.get_cloned(keys_a[bi]) is .Some(bj) {
-            if buckets_b[bj].len() == 1u64 {
-                let a = sa[buckets_a[bi][0].to_u64()]
-                let b = sb[buckets_b[bj][0].to_u64()]
-                out.push(Cand { a: a.id, b: b.id, s1: jaccard(a.pred, b.pred), s2: 0.0, s3: 0.0, kind: scan_match_kind(a, b) })
+        let b = sb_v[j]
+        if !b.scan || !b.has_rel_key || b.pred_len == 0u32 {
+            continue
+        }
+        let (gb32, is_new) = rel_alias_pred_insert(mut idx, sb_v, j, pred_pool)
+        bk_b.push_item(gb32, is_new, j.to_u32())
+        if is_new {
+            let ps = b.pred_off.to_u64()
+            let pe = ps + b.pred_len.to_u64()
+            if pe <= pred_pool.len() {
+                let toks = pred_pool[ps..pe]
+                for ti in 0..toks.len() {
+                    let (tid, t_new) = tok_tbl.get_or_insert(b.relation_key_id, b.alias_id, toks[ti])
+                    let edge = tok_gb.len().to_u32()
+                    tok_gb.push(gb32)
+                    if t_new {
+                        tok_next.push(NO_IDX)
+                        tok_head.push(edge)
+                    } else {
+                        let tslot = tid.to_u64()
+                        tok_next.push(tok_head[tslot])
+                        tok_head[tslot] = edge
+                    }
+                }
             }
         }
     }
-    out.sort_by { x, y => cmp_cand(x, y) }
-    out
+    if bk_b.head.len() == 0u64 {
+        return
+    }
+
+    idx.clear()
+    let bk_a = LinkedBuckets.new(sa_v.len(), 64u64)
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
+            continue
+        }
+        let a = sa_v[i]
+        if !a.scan || !a.has_rel_key || a.pred_len == 0u32 {
+            continue
+        }
+        let (ga32, is_new) = rel_alias_pred_insert(mut idx, sa_v, i, pred_pool)
+        bk_a.push_item(ga32, is_new, i.to_u32())
+    }
+    if bk_a.head.len() == 0u64 {
+        return
+    }
+
+    let gcands = stage2b_collect_group_cands(
+        sa_v,
+        sb_v,
+        pred_pool,
+        bk_a.head.view_of(),
+        bk_b.head.view_of(),
+        tok_tbl,
+        tok_head.view_of(),
+        tok_gb.view_of(),
+        tok_next.view_of(),
+    )
+    if gcands.len() == 0u64 {
+        return
+    }
+    stage2b_apply_group_cands(move gcands, sa_v, sb_v, mut bk_a, mut bk_b, mut st)
 }
 
-priv fn gen_stage4(sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    let map_b: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let buckets_b: Vec<Vec<u32>> = []
-    for j in 0..sb.len() {
-        if mb[j] {
+@inline
+priv fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+    (hi.to_u64() << 32u64) | lo.to_u64()
+}
+
+priv fn run_stage3(sa: Vec<Sig>, sb: Vec<Sig>, mut st: MatchState) {
+    // Only unique (relation_key, alias) pairs on both sides match: store node id or NO_IDX (duplicate).
+    let sa_v = sa.view_of()
+    let sb_v = sb.view_of()
+    let map_a: std.Map<u64, u32> = std.Map.new()
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
             continue
         }
-        let b = sb[j]
-        if !b.join || b.leaf.len() == 0u64 {
+        let a = sa_v[i]
+        if !a.scan || !a.has_rel_key {
             continue
         }
-        bucket_push(mut map_b, mut buckets_b, stage4_key(b), j.to_u32())
+        let k = pack_u32_pair(a.relation_key_id, a.alias_id)
+        match map_a.index_of_opt(k) {
+            .Some(slot) => map_a.with_value_mut(slot) { v => v = NO_IDX },
+            .None => map_a.insert(k, i.to_u32()),
+        }
     }
+    if map_a.len() == 0u64 {
+        return
+    }
+
+    let map_b: std.Map<u64, u32> = std.Map.new()
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
+            continue
+        }
+        let b = sb_v[j]
+        if !b.scan || !b.has_rel_key {
+            continue
+        }
+        let k = pack_u32_pair(b.relation_key_id, b.alias_id)
+        match map_b.index_of_opt(k) {
+            .Some(slot) => map_b.with_value_mut(slot) { v => v = NO_IDX },
+            .None => map_b.insert(k, j.to_u32()),
+        }
+    }
+    if map_b.len() == 0u64 {
+        return
+    }
+
+    let keys_a = map_a.keys_view()
+    let vals_a = map_a.values_view()
+    for slot_a in 0..keys_a.len() {
+        let a32 = vals_a[slot_a]
+        if a32 == NO_IDX {
+            continue
+        }
+        if map_b.index_of_opt(keys_a[slot_a]) is .Some(slot_b) {
+            let b32 = map_b.values_view()[slot_b]
+            if b32 != NO_IDX {
+                let ai = a32.to_u64()
+                let ji = b32.to_u64()
+                record_match(mut st, ai, ji, b32, scan_match_kind(sa_v[ai], sb_v[ji]))
+            }
+        }
+    }
+}
+
+priv fn stage4_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32]) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage4_hash(sj, leaf_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage4_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
+}
+
+priv fn stage4_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32]) -> Option<u32> {
+    let h = stage4_hash(sa_sig, leaf_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage4_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn run_stage4(
+    sa: Vec<Sig>,
+    sb: Vec<Sig>,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    join_sides: [JoinSides],
+    mut st: MatchState,
+    mut idx: BucketIndex,
+    mut bk_b: LinkedBuckets,
+) {
+    idx.clear()
+    bk_b.reset()
+    let sa_v = sa.view_of()
+    let sb_v = sb.view_of()
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
+            continue
+        }
+        let b = sb_v[j]
+        if !b.join || b.leaf_len == 0u32 {
+            continue
+        }
+        let (bid, is_new) = stage4_insert(mut idx, sb_v, j, leaf_pool)
+        bk_b.push_item(bid, is_new, j.to_u32())
+    }
+    if bk_b.head.len() == 0u64 {
+        return
+    }
+    let hb_v = bk_b.head.view_of()
+    let nb_v = bk_b.next.view_of()
     let out: Vec<Cand> = []
-    for i in 0..sa.len() {
-        if ma[i] {
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
             continue
         }
-        let a = sa[i]
-        if !a.join || a.leaf.len() == 0u64 {
+        let a = sa_v[i]
+        if !a.join || a.leaf_len == 0u32 {
             continue
         }
-        if map_b.get_cloned(stage4_key(a)) is .Some(bi) {
-            for jb in buckets_b[bi] {
-                let b = sb[jb.to_u64()]
-                let same_sides = vec_eq(a.outer_leaf, b.outer_leaf) && vec_eq(a.inner_leaf, b.inner_leaf)
+        if stage4_lookup(idx, sb_v, a, leaf_pool) is .Some(bid) {
+            let a_js = join_sides[a.join_idx.to_u64()]
+            let cur = hb_v[bid.to_u64()]
+            while cur != NO_IDX {
+                let ji = cur.to_u64()
+                let b = sb_v[ji]
+                let b_js = join_sides[b.join_idx.to_u64()]
+                let same_sides = slice_eq_u32_pool(leaf_pool, a_js.outer_off, a_js.outer_len, b_js.outer_off, b_js.outer_len)
+                    && slice_eq_u32_pool(leaf_pool, a_js.inner_off, a_js.inner_len, b_js.inner_off, b_js.inner_len)
                 let k: pgclot_core.model.MatchKind = if !same_sides {
                     .JoinReordered
-                } else if a.node_type != b.node_type {
+                } else if a.node_type_id != b.node_type_id {
                     .OperatorChanged
                 } else {
                     .Structural
                 }
                 out.push(Cand {
-                    a: a.id,
-                    b: b.id,
+                    a: i.to_u32(),
+                    b: cur,
                     s1: flag(same_sides),
-                    s2: jaccard(a.pred, b.pred),
-                    s3: flag(a.logical_path == b.logical_path),
+                    s2: jaccard_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len),
+                    s3: flag(a.logical_path_id == b.logical_path_id),
                     kind: k,
                 })
+                cur = nb_v[ji]
             }
         }
     }
-    out.sort_by { x, y => cmp_cand(x, y) }
-    out
+    apply_cands(move out, mut st)
 }
 
-priv fn gen_stage5(sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    let map_b: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let buckets_b: Vec<Vec<u32>> = []
-    for j in 0..sb.len() {
-        if mb[j] {
-            continue
+priv fn stage5_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32]) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage5_hash(sj, leaf_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
         }
-        let b = sb[j]
-        if !(is_agg(b.node_type) || is_sort(b.node_type)) {
-            continue
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage5_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool) {
+            return (bid, false)
         }
-        bucket_push(mut map_b, mut buckets_b, stage5_key(b), j.to_u32())
+        pos = (pos + 1u64) & mask
     }
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
+}
+
+priv fn stage5_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32]) -> Option<u32> {
+    let h = stage5_hash(sa_sig, leaf_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage5_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn run_stage5(
+    sa: Vec<Sig>,
+    sb: Vec<Sig>,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    mut st: MatchState,
+    mut idx: BucketIndex,
+    mut bk_b: LinkedBuckets,
+) {
+    idx.clear()
+    bk_b.reset()
+    let sa_v = sa.view_of()
+    let sb_v = sb.view_of()
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
+            continue
+        }
+        let b = sb_v[j]
+        if b.agg_kind == 0u8 {
+            continue
+        }
+        let (bid, is_new) = stage5_insert(mut idx, sb_v, j, leaf_pool)
+        bk_b.push_item(bid, is_new, j.to_u32())
+    }
+    if bk_b.head.len() == 0u64 {
+        return
+    }
+    let hb_v = bk_b.head.view_of()
+    let nb_v = bk_b.next.view_of()
     let out: Vec<Cand> = []
-    for i in 0..sa.len() {
-        if ma[i] {
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
             continue
         }
-        let a = sa[i]
-        if !(is_agg(a.node_type) || is_sort(a.node_type)) {
+        let a = sa_v[i]
+        if a.agg_kind == 0u8 {
             continue
         }
-        if map_b.get_cloned(stage5_key(a)) is .Some(bi) {
-            for jb in buckets_b[bi] {
-                let b = sb[jb.to_u64()]
-                let k: pgclot_core.model.MatchKind = if a.node_type != b.node_type
-                    || a.strategy != b.strategy
-                    || a.partial_mode != b.partial_mode
+        if stage5_lookup(idx, sb_v, a, leaf_pool) is .Some(bid) {
+            let cur = hb_v[bid.to_u64()]
+            while cur != NO_IDX {
+                let ji = cur.to_u64()
+                let b = sb_v[ji]
+                let k: pgclot_core.model.MatchKind = if a.node_type_id != b.node_type_id
+                    || a.strategy_id != b.strategy_id
+                    || a.partial_mode_id != b.partial_mode_id
                 {
                     .OperatorChanged
                 } else {
                     .Structural
                 }
                 out.push(Cand {
-                    a: a.id,
-                    b: b.id,
-                    s1: flag(a.partial_mode == b.partial_mode),
-                    s2: flag(a.logical_path == b.logical_path),
-                    s3: jaccard(a.pred, b.pred),
+                    a: i.to_u32(),
+                    b: cur,
+                    s1: flag(a.partial_mode_id == b.partial_mode_id),
+                    s2: flag(a.logical_path_id == b.logical_path_id),
+                    s3: jaccard_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len),
                     kind: k,
                 })
+                cur = nb_v[ji]
             }
         }
     }
-    out.sort_by { x, y => cmp_cand(x, y) }
-    out
+    apply_cands(move out, mut st)
 }
 
-priv fn gen_stage6(sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    let map_b: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    let buckets_b: Vec<Vec<u32>> = []
-    for j in 0..sb.len() {
-        if !mb[j] {
-            bucket_push(mut map_b, mut buckets_b, stage6_key(sb[j]), j.to_u32())
+priv fn stage6a_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32], pred_pool: [u32]) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage6a_hash(sj, leaf_pool, pred_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
         }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage6a_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, pred_pool) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
     }
-    let out: Vec<Cand> = []
-    for i in 0..sa.len() {
-        if ma[i] {
-            continue
-        }
-        let a = sa[i]
-        if map_b.get_cloned(stage6_key(a)) is .Some(bi) {
-            for jb in buckets_b[bi] {
-                let b = sb[jb.to_u64()]
-                let jl = jaccard(a.leaf, b.leaf)
-                if jl >= 0.5 {
-                    out.push(Cand { a: a.id, b: b.id, s1: jl, s2: jaccard(a.pred, b.pred), s3: 0.0, kind: .Structural })
-                }
-            }
-        }
-    }
-    out.sort_by { x, y => cmp_cand(x, y) }
-    out
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
 
-// stage: 1 exact, 2 = 2a-1, 3 = 2a-2, 4 = 2b, 5 = 2c, 6 = pass 3.
-priv fn gen_cands(stage: u32, sa: Vec<Sig>, sb: Vec<Sig>, ma: Vec<bool>, mb: Vec<bool>) -> Vec<Cand> {
-    if stage == 1u32 {
-        gen_stage1(sa, sb, ma, mb)
-    } else if stage == 2u32 {
-        gen_stage2(sa, sb, ma, mb)
-    } else if stage == 3u32 {
-        gen_stage3(sa, sb, ma, mb)
-    } else if stage == 4u32 {
-        gen_stage4(sa, sb, ma, mb)
-    } else if stage == 5u32 {
-        gen_stage5(sa, sb, ma, mb)
-    } else {
-        gen_stage6(sa, sb, ma, mb)
+priv fn stage6a_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32], pred_pool: [u32]) -> Option<u32> {
+    let h = stage6a_hash(sa_sig, leaf_pool, pred_pool)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage6a_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, pred_pool) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
     }
+    .None
 }
 
-priv fn run_stage(
-    stage: u32,
+priv fn stage6b_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage6b_hash(sj)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage6b_eq(sb_v[reps[bi].to_u64()], sj) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
+}
+
+priv fn stage6b_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig) -> Option<u32> {
+    let h = stage6b_hash(sa_sig)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage6b_eq(sb_v[reps[bi].to_u64()], sa_sig) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
+priv fn run_stage6(
     sa: Vec<Sig>,
     sb: Vec<Sig>,
-    mut ma: Vec<bool>,
-    mut mb: Vec<bool>,
-    mut pair_of_a: Vec<Option<u32>>,
-    mut kind_of_a: Vec<pgclot_core.model.MatchKind>,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    mut st: MatchState,
+    mut idx: BucketIndex,
+    mut bk_b: LinkedBuckets,
 ) {
-    let cands = gen_cands(stage, sa, sb, ma, mb)
-    for c in cands {
-        let ai = c.a.to_u64()
-        let bi = c.b.to_u64()
-        if ma[ai] || mb[bi] {
+    // Pass 6a (O(N)): exact (stage6_key, leaf, pred) pairs have s1 == 1.0 && s2 == 1.0,
+    // strictly preceding all partial matches and pairing A[k] with B[k].
+    idx.clear()
+    bk_b.reset()
+    let sa_v = sa.view_of()
+    let sb_v = sb.view_of()
+    for j in 0..sb_v.len() {
+        if !st.mb[j] {
+            let (bid, is_new) = stage6a_insert(mut idx, sb_v, j, leaf_pool, pred_pool)
+            bk_b.push_item(bid, is_new, j.to_u32())
+        }
+    }
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
             continue
         }
-        ma[ai] = true
-        mb[bi] = true
-        pair_of_a[ai] = .Some(c.b)
-        kind_of_a[ai] = c.kind
+        if stage6a_lookup(idx, sb_v, sa_v[i], leaf_pool, pred_pool) is .Some(bid) {
+            let bi = bid.to_u64()
+            let jb = bk_b.head[bi]
+            if jb != NO_IDX {
+                let ji = jb.to_u64()
+                bk_b.head[bi] = bk_b.next[ji]
+                record_match(mut st, i, ji, jb, .Structural)
+            }
+        }
     }
+    if st.unmatched_a == 0u64 || st.unmatched_b == 0u64 {
+        return
+    }
+
+    // Pass 6b: remaining unmatched nodes sharing stage6_key with leaf jaccard >= 0.5.
+    idx.clear()
+    bk_b.reset()
+    for j in 0..sb_v.len() {
+        if !st.mb[j] {
+            let (bid, is_new) = stage6b_insert(mut idx, sb_v, j)
+            bk_b.push_item(bid, is_new, j.to_u32())
+        }
+    }
+    let hb_v = bk_b.head.view_of()
+    let nb_v = bk_b.next.view_of()
+    let out: Vec<Cand> = []
+    for i in 0..sa_v.len() {
+        if st.ma[i] {
+            continue
+        }
+        let a = sa_v[i]
+        if stage6b_lookup(idx, sb_v, a) is .Some(bid) {
+            let cur = hb_v[bid.to_u64()]
+            while cur != NO_IDX {
+                let ji = cur.to_u64()
+                let b = sb_v[ji]
+                let jl = jaccard_u32_pool(leaf_pool, a.leaf_off, a.leaf_len, b.leaf_off, b.leaf_len)
+                if jl >= 0.5 {
+                    out.push(Cand {
+                        a: i.to_u32(),
+                        b: cur,
+                        s1: jl,
+                        s2: jaccard_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len),
+                        s3: 0.0,
+                        kind: .Structural,
+                    })
+                }
+                cur = nb_v[ji]
+            }
+        }
+    }
+    apply_cands(move out, mut st)
 }
 
 // ---------------------------------------------------------------------------
-// Labels
+// Labels (zero-clone helpers + pre-sized buffers)
 // ---------------------------------------------------------------------------
 
-priv fn nz(o: Option<str>) -> str {
-    match o {
-        .Some(s) => s.clone(),
-        .None => "",
+@inline
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
     }
 }
 
-priv fn explicit_target(n: pgclot_core.model.PlanNode) -> str {
-    if nz(n.relation).len() > 0u64 {
-        return nz(n.relation)
+@inline
+priv fn same_exact_label_fields(a: pgclot_core.model.PlanNode, b: pgclot_core.model.PlanNode) -> bool {
+    // Stage 1 Exact already guarantees node_type, index_name, and alias match.
+    if !opt_str_eq(a.relation, b.relation) {
+        return false
     }
-    if nz(n.cte_name).len() > 0u64 {
-        return nz(n.cte_name)
+    match (a.details, b.details) {
+        (.None, .None) => true,
+        (.Some(da), .None) => {
+            let va = da.view()
+            va.cte_name.is_none() && va.subplan_name.is_none()
+        },
+        (.None, .Some(db)) => {
+            let vb = db.view()
+            vb.cte_name.is_none() && vb.subplan_name.is_none()
+        },
+        (.Some(da), .Some(db)) => {
+            let va = da.view()
+            let vb = db.view()
+            opt_str_eq(va.cte_name, vb.cte_name) && opt_str_eq(va.subplan_name, vb.subplan_name)
+        },
     }
-    if nz(n.subplan_name).len() > 0u64 {
-        return nz(n.subplan_name)
-    }
-    if nz(n.index_name).len() > 0u64 {
-        return nz(n.index_name)
-    }
-    if nz(n.alias).len() > 0u64 {
-        return nz(n.alias)
-    }
-    ""
 }
 
-priv fn diff_target(n: pgclot_core.model.PlanNode) -> str {
-    let t = explicit_target(n)
-    if t.len() > 0u64 { t } else { n.node_type.clone() }
-}
-
-priv fn type_idx(n: pgclot_core.model.PlanNode) -> str {
-    let out: str = ""
-    let pm = nz(n.details.partial_mode)
-    if pm.len() > 0u64 && pm != "Simple" {
+priv fn push_type_idx(mut out: str, n: pgclot_core.model.PlanNode) {
+    let .Some(db) = n.details else {
+        out.push(n.node_type)
+        return
+    }
+    let d = db.view()
+    if d.partial_mode is .Some(pm) && pm.len() > 0u64 && pm != "Simple" {
         out.push(pm)
         out.push(" ")
     }
     out.push(n.node_type)
-    let sd = nz(n.details.scan_direction)
-    if sd.len() > 0u64 && sd != "Forward" {
+    if d.scan_direction is .Some(sd) && sd.len() > 0u64 && sd != "Forward" {
         out.push(" ")
         out.push(sd)
     }
-    let st = nz(n.details.strategy)
-    let show_st = st.len() > 0u64 && st != "Plain"
-        && (n.node_type == "Aggregate"
-            || (!n.node_type.contains("Hash") && !n.node_type.contains("Group") && !n.node_type.contains("Mixed")))
-    let idx = nz(n.index_name)
-    if idx.len() > 0u64 && show_st {
+    let show_st = false
+    if d.strategy is .Some(st) && st.len() > 0u64 && st != "Plain" {
+        if n.node_type == "Aggregate"
+            || (!n.node_type.contains("Hash") && !n.node_type.contains("Group") && !n.node_type.contains("Mixed"))
+        {
+            show_st = true
+        }
+    }
+    let has_idx = d.index_name is .Some(ix) && ix.len() > 0u64
+    if has_idx && show_st {
         out.push(" (")
-        out.push(idx)
+        if d.index_name is .Some(ix) {
+            out.push(ix)
+        }
         out.push(", ")
-        out.push(st)
+        if d.strategy is .Some(st) {
+            out.push(st)
+        }
         out.push(")")
-    } else if idx.len() > 0u64 {
+    } else if has_idx {
         out.push(" (")
-        out.push(idx)
+        if d.index_name is .Some(ix) {
+            out.push(ix)
+        }
         out.push(")")
     } else if show_st {
         out.push(" (")
-        out.push(st)
+        if d.strategy is .Some(st) {
+            out.push(st)
+        }
         out.push(")")
+    }
+}
+
+priv fn node_label_with_target(n: pgclot_core.model.PlanNode, t: str) -> str {
+    if t == n.node_type {
+        return n.node_type.clone()
+    }
+    let extra = if n.details is .Some(db) {
+        if db.view().index_name is .Some(idx) && idx.len() > 0u64 && idx != t {
+            idx.len() + 3u64
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    let total = n.node_type.len() + 4u64 + t.len() + extra
+    let out = if total <= 23u64 { "" } else { std.text.with_capacity(total) }
+    out.push(n.node_type)
+    out.push(" on ")
+    out.push(t)
+    if extra > 0u64 {
+        if n.details is .Some(db) {
+            if db.view().index_name is .Some(idx) {
+                out.push(" (")
+                out.push(idx)
+                out.push(")")
+            }
+        }
     }
     out
 }
 
 priv fn node_label(n: pgclot_core.model.PlanNode) -> str {
-    let t = diff_target(n)
-    let out: str = n.node_type.clone()
-    if t.len() > 0u64 && t != n.node_type {
-        out.push(" on ")
-        out.push(t)
-        let idx = nz(n.index_name)
-        if idx.len() > 0u64 && idx != t {
-            out.push(" (")
-            out.push(idx)
-            out.push(")")
+    if n.relation is .Some(s) && s.len() > 0u64 {
+        return node_label_with_target(n, s)
+    }
+    if n.details is .Some(db) {
+        let d = db.view()
+        if d.cte_name is .Some(s) && s.len() > 0u64 {
+            return node_label_with_target(n, s)
+        }
+        if d.subplan_name is .Some(s) && s.len() > 0u64 {
+            return node_label_with_target(n, s)
+        }
+        if d.index_name is .Some(s) && s.len() > 0u64 {
+            return node_label_with_target(n, s)
         }
     }
-    out
+    if n.alias is .Some(s) && s.len() > 0u64 {
+        return node_label_with_target(n, s)
+    }
+    n.node_type.clone()
 }
 
 priv fn display_name(n: pgclot_core.model.PlanNode) -> str {
-    if nz(n.relation).len() > 0u64 {
-        return nz(n.relation)
+    if n.relation is .Some(s) && s.len() > 0u64 {
+        return s.clone()
     }
-    if nz(n.cte_name).len() > 0u64 {
-        return nz(n.cte_name)
+    if n.details is .Some(db) {
+        let d = db.view()
+        if d.cte_name is .Some(s) && s.len() > 0u64 {
+            return s.clone()
+        }
+        if d.subplan_name is .Some(s) && s.len() > 0u64 {
+            return s.clone()
+        }
+        if d.index_name is .Some(s) && s.len() > 0u64 {
+            return s.clone()
+        }
     }
-    if nz(n.subplan_name).len() > 0u64 {
-        return nz(n.subplan_name)
-    }
-    if nz(n.index_name).len() > 0u64 {
-        return nz(n.index_name)
-    }
-    if nz(n.alias).len() > 0u64 {
-        return nz(n.alias)
+    if n.alias is .Some(s) && s.len() > 0u64 {
+        return s.clone()
     }
     n.node_type.clone()
 }
@@ -959,50 +2787,48 @@ priv fn display_name(n: pgclot_core.model.PlanNode) -> str {
 priv fn join_leaf_rels_label(nodes: Vec<pgclot_core.model.PlanNode>, ctx: PlanContext, id: u32) -> str {
     let ids: Vec<u32> = []
     collect_leaf_ids(nodes, ctx, id, mut ids)
-    let un: Vec<str> = []
-    let ua: Vec<str> = []
+    let pairs: Vec<(str, str)> = std.Vec.with_capacity(ids.len())
     for l in ids {
         let n = nodes[l.to_u64()]
         let name = display_name(n)
-        let alias = nz(n.alias)
-        let seen = false
-        for k in 0..un.len() {
-            if un[k] == name && ua[k] == alias {
-                seen = true
-            }
+        let alias: str = match n.alias {
+            .Some(s) => s.clone(),
+            .None => "",
         }
-        if !seen {
-            un.push(name)
-            ua.push(alias)
-        }
+        pairs.push((name, alias))
     }
-    let out_names: Vec<str> = []
-    for k in 0..un.len() {
-        let cnt = 0u64
-        for q in un {
-            if q == un[k] {
-                cnt += 1u64
-            }
-        }
-        if cnt > 1u64 && ua[k].len() > 0u64 {
-            let s: str = un[k].clone()
+    pairs.sort_unstable_by { a, b =>
+        let o = std.text.cmp(a.0, b.0)
+        if o != .Equal { o } else { std.text.cmp(a.1, b.1) }
+    }
+    pairs.dedup_by { a, b => a.0 == b.0 && a.1 == b.1 }
+
+    let plen = pairs.len()
+    let out_names: Vec<str> = std.Vec.with_capacity(plen)
+    for k in 0..plen {
+        let dup_name = (k > 0u64 && pairs[k - 1u64].0 == pairs[k].0)
+            || (k + 1u64 < plen && pairs[k + 1u64].0 == pairs[k].0)
+        if dup_name && pairs[k].1.len() > 0u64 {
+            let s = std.text.with_capacity(pairs[k].0.len() + 3u64 + pairs[k].1.len())
+            s.push(pairs[k].0)
             s.push(" (")
-            s.push(ua[k])
+            s.push(pairs[k].1)
             s.push(")")
             out_names.push(s)
         } else {
-            out_names.push(un[k].clone())
+            out_names.push(pairs[k].0.clone())
         }
     }
-    let sorted = sort_dedup(move out_names)
-    let out: str = ""
-    for i in 0..sorted.len() {
+    out_names.sort_unstable_by { a, b => std.text.cmp(a, b) }
+    out_names.dedup()
+    let b = std.text.Builder.new()
+    for i in 0..out_names.len() {
         if i > 0u64 {
-            out.push(", ")
+            b.push_str(", ")
         }
-        out.push(sorted[i])
+        b.push_str(out_names[i])
     }
-    out
+    b.finish()
 }
 
 priv fn reason_for(
@@ -1013,38 +2839,73 @@ priv fn reason_for(
     label_b: str,
     join_rels: str,
 ) -> str {
-    let out: str = ""
     match kind {
-        .Exact => {
-            out.push("exact match")
-        },
+        .Exact => "exact match",
+        .Structural => "structural match",
         .OperatorChanged => {
+            let out = std.text.with_capacity(64u64)
             out.push("operator changed: ")
             if a is .Some(x) {
-                out.push(type_idx(x))
+                push_type_idx(mut out, x)
             }
             out.push(" -> ")
             if b is .Some(y) {
-                out.push(type_idx(y))
+                push_type_idx(mut out, y)
             }
+            out
         },
         .JoinReordered => {
+            let total = 16u64 + join_rels.len()
+            let out = if total <= 23u64 { "" } else { std.text.with_capacity(total) }
             out.push("join reordered: ")
             out.push(join_rels)
-        },
-        .Structural => {
-            out.push("structural match")
+            out
         },
         .Added => {
+            let total = 12u64 + label_b.len()
+            let out = if total <= 23u64 { "" } else { std.text.with_capacity(total) }
             out.push("node added: ")
             out.push(label_b)
+            out
         },
         .Removed => {
+            let total = 14u64 + label_a.len()
+            let out = if total <= 23u64 { "" } else { std.text.with_capacity(total) }
             out.push("node removed: ")
             out.push(label_a)
+            out
         },
     }
-    out
+}
+
+priv fn push_explicit_target_prefix(mut out: str, n: pgclot_core.model.PlanNode) {
+    if n.relation is .Some(s) && s.len() > 0u64 {
+        out.push(s)
+        out.push(": ")
+        return
+    }
+    if n.details is .Some(db) {
+        let d = db.view()
+        if d.cte_name is .Some(s) && s.len() > 0u64 {
+            out.push(s)
+            out.push(": ")
+            return
+        }
+        if d.subplan_name is .Some(s) && s.len() > 0u64 {
+            out.push(s)
+            out.push(": ")
+            return
+        }
+        if d.index_name is .Some(s) && s.len() > 0u64 {
+            out.push(s)
+            out.push(": ")
+            return
+        }
+    }
+    if n.alias is .Some(s) && s.len() > 0u64 {
+        out.push(s)
+        out.push(": ")
+    }
 }
 
 priv fn shape_for(
@@ -1055,19 +2916,15 @@ priv fn shape_for(
     label_b: str,
     join_rels: str,
 ) -> Option<str> {
-    let out: str = ""
     match kind {
         .OperatorChanged => {
             if a is .Some(x) {
                 if b is .Some(y) {
-                    let tgt = explicit_target(y)
-                    if tgt.len() > 0u64 {
-                        out.push(tgt)
-                        out.push(": ")
-                    }
-                    out.push(type_idx(x))
+                    let out = std.text.with_capacity(64u64)
+                    push_explicit_target_prefix(mut out, y)
+                    push_type_idx(mut out, x)
                     out.push(" -> ")
-                    out.push(type_idx(y))
+                    push_type_idx(mut out, y)
                     return .Some(out)
                 }
             }
@@ -1076,6 +2933,8 @@ priv fn shape_for(
         .JoinReordered => {
             if a is .Some(x) {
                 if b is .Some(y) {
+                    let total = join_rels.len() + 2u64 + x.node_type.len() + 4u64 + y.node_type.len() + 17u64
+                    let out = std.text.with_capacity(total)
                     out.push(join_rels)
                     out.push(": ")
                     out.push(x.node_type)
@@ -1089,6 +2948,7 @@ priv fn shape_for(
         },
         .Removed => {
             if a is .Some(x) {
+                let out = std.text.with_capacity(label_a.len() + 16u64)
                 out.push("- ")
                 out.push(label_a)
                 out.push(" (A#")
@@ -1100,6 +2960,7 @@ priv fn shape_for(
         },
         .Added => {
             if b is .Some(y) {
+                let out = std.text.with_capacity(label_b.len() + 16u64)
                 out.push("+ ")
                 out.push(label_b)
                 out.push(" (B#")
@@ -1117,6 +2978,7 @@ priv fn shape_for(
 // Status
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn u64_diff_i64(b: u64, a: u64) -> i64 {
     if b >= a {
         let d = b - a
@@ -1127,9 +2989,11 @@ priv fn u64_diff_i64(b: u64, a: u64) -> i64 {
     }
 }
 
-priv fn pair_status(
+priv fn pair_status_with_bufs(
     a: pgclot_core.model.PlanNode,
     b: pgclot_core.model.PlanNode,
+    a_buf: u64,
+    b_buf: u64,
     opts: pgclot_core.model.DiffOptions,
     mode: pgclot_core.model.DiffMode,
     both_have_buffers: bool,
@@ -1148,10 +3012,8 @@ priv fn pair_status(
     let a_excl = a.time.exclusive_ms
     let b_excl = b.time.exclusive_ms
     let d_ms = b_excl - a_excl
-    let a_buf = pgclot_core.metrics.exclusive_buffers_total(a)
-    let b_buf = pgclot_core.metrics.exclusive_buffers_total(b)
-    let a_tmp = a.buffers_exclusive.temp_written
-    let b_tmp = b.buffers_exclusive.temp_written
+    let a_tmp = a.temp_written_excl()
+    let b_tmp = b.temp_written_excl()
     let up_buf = if b_buf > a_buf { b_buf - a_buf } else { 0u64 }
     let dn_buf = if a_buf > b_buf { a_buf - b_buf } else { 0u64 }
     let up_tmp = if b_tmp > a_tmp { b_tmp - a_tmp } else { 0u64 }
@@ -1235,70 +3097,137 @@ pub fn match_plans(
     opts: pgclot_core.model.DiffOptions,
     mode: pgclot_core.model.DiffMode,
 ) -> MatchResult {
-    let ca = make_context(plan_a.nodes)
-    let cb = make_context(plan_b.nodes)
-    let sa = build_sigs(plan_a.nodes, ca)
-    let sb = build_sigs(plan_b.nodes, cb)
-    let ma: Vec<bool> = std.Vec.filled(plan_a.nodes.len(), false)
-    let mb: Vec<bool> = std.Vec.filled(plan_b.nodes.len(), false)
-    let pair_of_a: Vec<Option<u32>> = std.Vec.filled(plan_a.nodes.len(), .None)
-    let kind_of_a: Vec<pgclot_core.model.MatchKind> = std.Vec.filled(plan_a.nodes.len(), .Removed)
-    for st in 1..7 {
-        run_stage(st.to_u32(), sa, sb, mut ma, mut mb, mut pair_of_a, mut kind_of_a)
+    let na = plan_a.nodes.len()
+    let nb = plan_b.nodes.len()
+    let max_n = if na > nb { na } else { nb }
+    let ins = Interners.new(max_n)
+    let la = LeafArena.new(max_n)
+    let pc = PredCache.new()
+    let join_sides: Vec<JoinSides> = []
+    let (_, sa) = build_sigs_and_context(plan_a.nodes, mut ins, mut la, mut pc, mut join_sides)
+    let (cb, sb) = build_sigs_and_context(plan_b.nodes, mut ins, mut la, mut pc, mut join_sides)
+    let leaf_pool = la.pool.view_of()
+    let pred_pool = pc.pool.view_of()
+    let js_view = join_sides.view_of()
+    let st = MatchState {
+        ma: std.Vec.filled(na, false),
+        mb: std.Vec.filled(nb, false),
+        pair_of_a: std.Vec.filled(na, .None),
+        kind_of_a: std.Vec.filled(na, .Removed),
+        unmatched_a: na,
+        unmatched_b: nb,
+    }
+    let idx = BucketIndex.new(nb)
+    let bk_b = LinkedBuckets.new(nb, nb)
+    if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
+        run_stage1(sa, sb, leaf_pool, pred_pool, js_view, mut st, mut idx, mut bk_b)
+    }
+    if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
+        run_stage2(sa, sb, pred_pool, mut st, mut idx, mut bk_b)
+    }
+    if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
+        run_stage3(sa, sb, mut st)
+    }
+    if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
+        run_stage4(sa, sb, leaf_pool, pred_pool, js_view, mut st, mut idx, mut bk_b)
+    }
+    if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
+        run_stage5(sa, sb, leaf_pool, pred_pool, mut st, mut idx, mut bk_b)
+    }
+    if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
+        run_stage6(sa, sb, leaf_pool, pred_pool, mut st, mut idx, mut bk_b)
     }
 
     let both_buf = plan_a.has_buffers && plan_b.has_buffers
-    let diffs: Vec<pgclot_core.model.NodeDiff> = []
+    let diffs: Vec<pgclot_core.model.NodeDiff> = std.Vec.with_capacity(na + st.unmatched_b)
     let shapes: Vec<str> = []
     let reg_keys: Vec<RegKey> = []
 
     // matched + removed, ordered by A id
-    for i in 0..plan_a.nodes.len() {
-        let a = plan_a.nodes[i]
+    let nodes_a_v = plan_a.nodes.view_of()
+    let nodes_b_v = plan_b.nodes.view_of()
+    let pair_v = st.pair_of_a.view_of()
+    let kind_v = st.kind_of_a.view_of()
+    for i in 0..nodes_a_v.len() {
+        let a = nodes_a_v[i]
         let label_a = node_label(a)
-        match pair_of_a[i] {
+        let diff_idx = diffs.len()
+        match pair_v[i] {
             .Some(bid) => {
-                let b = plan_b.nodes[bid.to_u64()]
-                let kind = kind_of_a[i]
-                let label_b = node_label(b)
+                let b = nodes_b_v[bid.to_u64()]
+                let kind = kind_v[i]
+                let label_b = if kind == .Exact && same_exact_label_fields(a, b) {
+                    label_a.clone()
+                } else {
+                    node_label(b)
+                }
                 let jr = if kind == .JoinReordered {
                     join_leaf_rels_label(plan_b.nodes, cb, b.id)
                 } else {
                     ""
                 }
-                let status = pair_status(a, b, opts, mode, both_buf)
+                let a_buf = pgclot_core.metrics.exclusive_buffers_total(a)
+                let b_buf = pgclot_core.metrics.exclusive_buffers_total(b)
+                let status = pair_status_with_bufs(a, b, a_buf, b_buf, opts, mode, both_buf)
                 let d_skew: Option<f64> = match (a.rows.skew_factor, b.rows.skew_factor) {
                     (.Some(x), .Some(y)) => .Some(y - x),
                     _ => .None,
                 }
+                let d_excl_ms = b.time.exclusive_ms - a.time.exclusive_ms
+                let d_excl_buf = u64_diff_i64(b_buf, a_buf)
+                if shape_for(kind, .Some(a), .Some(b), label_a, label_b, jr) is .Some(s) {
+                    shapes.push(s)
+                }
+                if status == .Regressed {
+                    if mode == .Analyzed {
+                        reg_keys.push(RegKey {
+                            idx: diff_idx,
+                            d1: d_excl_ms,
+                            d2: d_excl_buf.to_f64(),
+                            bid: b.id,
+                        })
+                    } else {
+                        reg_keys.push(RegKey {
+                            idx: diff_idx,
+                            d1: b.cost.total - a.cost.total,
+                            d2: 0.0,
+                            bid: b.id,
+                        })
+                    }
+                }
+                let reason = reason_for(kind, .Some(a), .Some(b), label_a, label_b, jr)
                 diffs.push(pgclot_core.model.NodeDiff {
                     match_kind: kind,
                     node_a_id: .Some(a.id),
                     node_b_id: .Some(b.id),
-                    label_a: .Some(label_a.clone()),
-                    label_b: .Some(label_b.clone()),
-                    reason: reason_for(kind, .Some(a), .Some(b), label_a, label_b, jr),
-                    delta_exclusive_ms: b.time.exclusive_ms - a.time.exclusive_ms,
+                    label_a: .Some(label_a),
+                    label_b: .Some(label_b),
+                    reason,
+                    delta_exclusive_ms: d_excl_ms,
                     delta_inclusive_ms: b.time.inclusive_ms - a.time.inclusive_ms,
-                    delta_exclusive_buffers: u64_diff_i64(pgclot_core.metrics.exclusive_buffers_total(b), pgclot_core.metrics.exclusive_buffers_total(a)),
-                    delta_temp_written: u64_diff_i64(b.buffers_exclusive.temp_written, a.buffers_exclusive.temp_written),
+                    delta_exclusive_buffers: d_excl_buf,
+                    delta_temp_written: u64_diff_i64(b.temp_written_excl(), a.temp_written_excl()),
                     delta_rows: b.rows.actual_total - a.rows.actual_total,
                     delta_row_skew: d_skew,
                     status,
                 })
             },
             .None => {
+                if shape_for(.Removed, .Some(a), .None, label_a, "", "") is .Some(s) {
+                    shapes.push(s)
+                }
+                let reason = reason_for(.Removed, .Some(a), .None, label_a, "", "")
                 diffs.push(pgclot_core.model.NodeDiff {
                     match_kind: .Removed,
                     node_a_id: .Some(a.id),
                     node_b_id: .None,
-                    label_a: .Some(label_a.clone()),
+                    label_a: .Some(label_a),
                     label_b: .None,
-                    reason: reason_for(.Removed, .Some(a), .None, label_a, "", ""),
+                    reason,
                     delta_exclusive_ms: 0.0 - a.time.exclusive_ms,
                     delta_inclusive_ms: 0.0 - a.time.inclusive_ms,
                     delta_exclusive_buffers: u64_diff_i64(0u64, pgclot_core.metrics.exclusive_buffers_total(a)),
-                    delta_temp_written: u64_diff_i64(0u64, a.buffers_exclusive.temp_written),
+                    delta_temp_written: u64_diff_i64(0u64, a.temp_written_excl()),
                     delta_rows: 0.0 - a.rows.actual_total,
                     delta_row_skew: .None,
                     status: .Removed,
@@ -1307,55 +3236,35 @@ pub fn match_plans(
         }
     }
     // added, ordered by B id
-    for j in 0..plan_b.nodes.len() {
-        if mb[j] {
+    let mb_v = st.mb.view_of()
+    for j in 0..nodes_b_v.len() {
+        if mb_v[j] {
             continue
         }
-        let b = plan_b.nodes[j]
+        let b = nodes_b_v[j]
         let label_b = node_label(b)
+        if shape_for(.Added, .None, .Some(b), "", label_b, "") is .Some(s) {
+            shapes.push(s)
+        }
+        let reason = reason_for(.Added, .None, .Some(b), "", label_b, "")
         diffs.push(pgclot_core.model.NodeDiff {
             match_kind: .Added,
             node_a_id: .None,
             node_b_id: .Some(b.id),
             label_a: .None,
-            label_b: .Some(label_b.clone()),
-            reason: reason_for(.Added, .None, .Some(b), "", label_b, ""),
+            label_b: .Some(label_b),
+            reason,
             delta_exclusive_ms: b.time.exclusive_ms,
             delta_inclusive_ms: b.time.inclusive_ms,
             delta_exclusive_buffers: u64_diff_i64(pgclot_core.metrics.exclusive_buffers_total(b), 0u64),
-            delta_temp_written: u64_diff_i64(b.buffers_exclusive.temp_written, 0u64),
+            delta_temp_written: u64_diff_i64(b.temp_written_excl(), 0u64),
             delta_rows: b.rows.actual_total,
             delta_row_skew: .None,
             status: .Added,
         })
     }
 
-    for k in 0..diffs.len() {
-        let d = diffs[k]
-        let a = opt_node(plan_a.nodes, d.node_a_id)
-        let b = opt_node(plan_b.nodes, d.node_b_id)
-        let jr = join_rels_for(d.match_kind, b, plan_b.nodes, cb)
-        if shape_for(d.match_kind, a, b, d.label_a ?? "", d.label_b ?? "", jr) is .Some(s) {
-            shapes.push(s)
-        }
-        if d.status == .Regressed {
-            let bid = d.node_b_id ?? 0u32
-            if mode == .Analyzed {
-                reg_keys.push(RegKey {
-                    idx: k,
-                    d1: d.delta_exclusive_ms,
-                    d2: d.delta_exclusive_buffers.to_f64(),
-                    bid,
-                })
-            } else {
-                let b_cost = if bid.to_u64() < plan_b.nodes.len() { plan_b.nodes[bid.to_u64()].cost.total } else { 0.0 }
-                let aid = d.node_a_id ?? 0u32
-                let a_cost = if aid.to_u64() < plan_a.nodes.len() { plan_a.nodes[aid.to_u64()].cost.total } else { 0.0 }
-                reg_keys.push(RegKey { idx: k, d1: b_cost - a_cost, d2: 0.0, bid })
-            }
-        }
-    }
-    reg_keys.sort_by { x, y => cmp_reg(x, y) }
+    reg_keys.sort_unstable_by { x, y => cmp_reg(x, y) }
     let regs: Vec<pgclot_core.model.NodeDiff> = std.Vec.with_capacity(reg_keys.len())
     for rk in reg_keys {
         regs.push(diffs[rk.idx].clone())
@@ -1364,12 +3273,13 @@ pub fn match_plans(
 }
 
 // Regenerates label_a, label_b, reason and shape_changes from (possibly redacted) plans.
-priv fn relabel(
+priv fn relabel_with_shape(
     d: pgclot_core.model.NodeDiff,
     na: Vec<pgclot_core.model.PlanNode>,
     nb: Vec<pgclot_core.model.PlanNode>,
     cb: PlanContext,
-) -> pgclot_core.model.NodeDiff {
+    want_shape: bool,
+) -> (pgclot_core.model.NodeDiff, Option<str>) {
     let a = opt_node(na, d.node_a_id)
     let b = opt_node(nb, d.node_b_id)
     let la: Option<str> = match a {
@@ -1381,11 +3291,28 @@ priv fn relabel(
         .None => .None,
     }
     let jr = join_rels_for(d.match_kind, b, nb, cb)
-    let out = d.clone()
-    out.reason = reason_for(d.match_kind, a, b, la ?? "", lb ?? "", jr)
-    out.label_a = la
-    out.label_b = lb
-    out
+    let sh: Option<str> = if want_shape {
+        shape_for(d.match_kind, a, b, la ?? "", lb ?? "", jr)
+    } else {
+        .None
+    }
+    let reason = reason_for(d.match_kind, a, b, la ?? "", lb ?? "", jr)
+    let out = pgclot_core.model.NodeDiff {
+        match_kind: d.match_kind,
+        node_a_id: d.node_a_id,
+        node_b_id: d.node_b_id,
+        label_a: la,
+        label_b: lb,
+        reason,
+        delta_exclusive_ms: d.delta_exclusive_ms,
+        delta_inclusive_ms: d.delta_inclusive_ms,
+        delta_exclusive_buffers: d.delta_exclusive_buffers,
+        delta_temp_written: d.delta_temp_written,
+        delta_rows: d.delta_rows,
+        delta_row_skew: d.delta_row_skew,
+        status: d.status,
+    }
+    (out, sh)
 }
 
 pub fn rebuild_diff_labels(
@@ -1401,18 +3328,16 @@ pub fn rebuild_diff_labels(
     let nds: Vec<pgclot_core.model.NodeDiff> = std.Vec.with_capacity(out.node_diffs.len())
     let shapes: Vec<str> = []
     for d in out.node_diffs {
-        let r = relabel(d, plan_a.nodes, plan_b.nodes, cb)
-        let a = opt_node(plan_a.nodes, r.node_a_id)
-        let b = opt_node(plan_b.nodes, r.node_b_id)
-        let jr = join_rels_for(r.match_kind, b, plan_b.nodes, cb)
-        if shape_for(r.match_kind, a, b, r.label_a ?? "", r.label_b ?? "", jr) is .Some(s) {
+        let (r, sh) = relabel_with_shape(d, plan_a.nodes, plan_b.nodes, cb, true)
+        if sh is .Some(s) {
             shapes.push(s)
         }
         nds.push(r)
     }
     let regs: Vec<pgclot_core.model.NodeDiff> = std.Vec.with_capacity(out.regressions.len())
     for d in out.regressions {
-        regs.push(relabel(d, plan_a.nodes, plan_b.nodes, cb))
+        let (r, _) = relabel_with_shape(d, plan_a.nodes, plan_b.nodes, cb, false)
+        regs.push(r)
     }
     out.node_diffs = nds
     out.regressions = regs

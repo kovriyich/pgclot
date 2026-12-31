@@ -30,6 +30,7 @@ pub struct TuiAppState {
     pub history: pgclot.adapters.tui.view_history.HistoryViewState,
     pub plan_a: Option<pgclot_core.model.AnalysisResult>,
     pub plan_b: Option<pgclot_core.model.AnalysisResult>,
+    saved_tree_b: Option<pgclot.adapters.tui.view_tree.TreeViewState>,
     diff_tree_side: u8, // 0 = plan B (default), 1 = plan A (inspecting removed node)
     pub help_open: bool,
     pub help_scroll: u64,
@@ -41,6 +42,8 @@ pub struct TuiAppState {
     viewport_rows: u64,
 }
 
+priv const HELP_LINE_COUNT: u64 = 18u64
+
 pub fn TuiAppState.from_plan(move plan: pgclot_core.model.AnalysisResult) -> TuiAppState {
     let adv = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan)
     TuiAppState {
@@ -51,6 +54,7 @@ pub fn TuiAppState.from_plan(move plan: pgclot_core.model.AnalysisResult) -> Tui
         history: pgclot.adapters.tui.view_history.HistoryViewState.empty(),
         plan_a: Option.None,
         plan_b: Option.None,
+        saved_tree_b: Option.None,
         diff_tree_side: 0u8,
         help_open: false,
         help_scroll: 0u64,
@@ -74,6 +78,7 @@ pub fn TuiAppState.from_diff(move diff: pgclot_core.model.DiffResult, plan_a: pg
         history: pgclot.adapters.tui.view_history.HistoryViewState.empty(),
         plan_a: Option.Some(plan_a.clone()),
         plan_b: Option.Some(kept_b),
+        saved_tree_b: Option.None,
         diff_tree_side: 0u8,
         help_open: false,
         help_scroll: 0u64,
@@ -95,6 +100,7 @@ pub fn TuiAppState.from_history(move runs: Vec<pgclot.adapters.store_ops.RunSumm
         history: pgclot.adapters.tui.view_history.HistoryViewState.from_runs(move runs),
         plan_a: Option.None,
         plan_b: Option.None,
+        saved_tree_b: Option.None,
         diff_tree_side: 0u8,
         help_open: false,
         help_scroll: 0u64,
@@ -119,6 +125,7 @@ pub fn TuiAppState.from_history_failed(message: str) -> TuiAppState {
         history: h,
         plan_a: Option.None,
         plan_b: Option.None,
+        saved_tree_b: Option.None,
         diff_tree_side: 0u8,
         help_open: false,
         help_scroll: 0u64,
@@ -155,8 +162,7 @@ pub fn TuiAppState.set_viewport(mut s: TuiAppState, cols: u64, rows: u64) {
     s.diff.set_viewport(body)
     s.advice.set_viewport(cols, body)
     s.history.set_viewport(body)
-    let hl = help_lines().len()
-    let max_hs = if hl > body { hl - body } else { 0u64 }
+    let max_hs = if HELP_LINE_COUNT > body { HELP_LINE_COUNT - body } else { 0u64 }
     if s.help_scroll > max_hs {
         s.help_scroll = max_hs
     }
@@ -168,6 +174,7 @@ pub fn TuiAppState.apply_plan(mut s: TuiAppState, move plan: pgclot_core.model.A
     s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(move plan)
     s.plan_a = Option.None
     s.plan_b = Option.None
+    s.saved_tree_b = Option.None
     s.diff_tree_side = 0u8
     s.screen = Screen.Tree
     s.filter_active = false
@@ -186,6 +193,7 @@ pub fn TuiAppState.apply_diff(mut s: TuiAppState, move rd: pgclot_core.redact.Re
     s.diff = pgclot.adapters.tui.view_diff.DiffViewState.from_diff(move diff)
     s.plan_a = Option.Some(plan_a)
     s.plan_b = Option.Some(kept_b)
+    s.saved_tree_b = Option.None
     s.diff_tree_side = 0u8
     s.screen = Screen.Diff
     s.filter_active = false
@@ -216,8 +224,8 @@ priv fn sync_tree_viewport(mut s: TuiAppState) {
 
 priv fn restore_plan_b(mut s: TuiAppState) {
     if s.diff_tree_side != 0u8 {
-        if s.plan_b is .Some(pb) {
-            s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(pb.clone())
+        if std.mem.replace(mut s.saved_tree_b, Option.None) is .Some(tb) {
+            s.tree = tb
             s.diff_tree_side = 0u8
             sync_tree_viewport(mut s)
         }
@@ -280,8 +288,7 @@ pub fn TuiAppState.handle_action(mut s: TuiAppState, action: pgclot.adapters.tui
     s.history.hint = ""
     if s.help_open {
         let (_tr, _br, body) = frame_body_height(s.viewport_rows)
-        let hl = help_lines().len()
-        let max_hs = if hl > body { hl - body } else { 0u64 }
+        let max_hs = if HELP_LINE_COUNT > body { HELP_LINE_COUNT - body } else { 0u64 }
         match action {
             .MoveDown => {
                 if s.help_scroll < max_hs { s.help_scroll += 1u64 }
@@ -447,7 +454,8 @@ pub fn TuiAppState.handle_action(mut s: TuiAppState, action: pgclot.adapters.tui
                     } else if nd.node_a_id is .Some(nid) {
                         if s.plan_a is .Some(pa) {
                             if s.diff_tree_side != 1u8 {
-                                s.tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(pa.clone())
+                                let pa_tree = pgclot.adapters.tui.view_tree.TreeViewState.from_plan(pa.clone())
+                                s.saved_tree_b = Option.Some(std.mem.replace(mut s.tree, move pa_tree))
                                 s.diff_tree_side = 1u8
                                 sync_tree_viewport(mut s)
                             }
@@ -560,31 +568,35 @@ priv fn tab(mut l: pgclot.adapters.tui.text.Line, label: str, active: bool) {
             underline: true,
         })
     } else {
-        l.add(label, pgclot.adapters.tui.text.C_GRAY)
+        l.add_raw(label, pgclot.adapters.tui.text.C_GRAY)
     }
-    l.add("  ", pgclot.adapters.tui.text.C_DEF)
+    l.add_raw("  ", pgclot.adapters.tui.text.C_DEF)
 }
 
 pub fn help_lines() -> Vec<pgclot.adapters.tui.text.Line> {
-    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    let out = Vec.with_capacity<pgclot.adapters.tui.text.Line>(HELP_LINE_COUNT)
     let t = pgclot.adapters.tui.text.Line.new()
-    t.add_bold("pgclot", pgclot.adapters.tui.text.C_DEF)
-    t.add_bold(".", pgclot.adapters.tui.text.C_BLOOD)
-    t.add(" keyboard help", pgclot.adapters.tui.text.C_DEF)
-    out.push(t)
+    t.add_bold_raw("pgclot", pgclot.adapters.tui.text.C_DEF)
+    t.add_bold_raw(".", pgclot.adapters.tui.text.C_BLOOD)
+    t.add_raw(" keyboard help", pgclot.adapters.tui.text.C_DEF)
+    out.push(move t)
     let nav = pgclot.adapters.tui.text.Line.new()
-    nav.add("── Navigation", pgclot.adapters.tui.text.C_BLOOD)
-    out.push(nav)
+    nav.add_raw("── Navigation", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(move nav)
     let rows1: Vec<str> = [
         "  j / Down, k / Up      move cursor            g/Home, G/End  top / bottom",
         "  h / Left, l / Right   collapse / expand      Space          toggle node",
         "  J / PgDn, K / PgUp    scroll inspector       Enter          select / open / jump",
         "  1 2 3 4               Tree / Diff / Advice / History  (Wheel scrolls)",
     ]
-    for r in rows1 { out.push(pgclot.adapters.tui.text.Line.plain(r)) }
+    for r in rows1 {
+        let rl = pgclot.adapters.tui.text.Line.new()
+        rl.add_raw(r, pgclot.adapters.tui.text.C_DEF)
+        out.push(move rl)
+    }
     let act = pgclot.adapters.tui.text.Line.new()
-    act.add("── Views & Actions", pgclot.adapters.tui.text.C_BLOOD)
-    out.push(act)
+    act.add_raw("── Views & Actions", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(move act)
     let rows2: Vec<str> = [
         "  m                     cycle bar metric (Tree) or sort (Advice)",
         "  /                     filter (Tree, History); Enter keeps, Esc clears",
@@ -595,27 +607,35 @@ pub fn help_lines() -> Vec<pgclot.adapters.tui.text.Line> {
         "  ?                     this help (j/k scrolls; Esc, ?, q, Enter closes)",
         "  q                     quit        Ctrl-C   quit immediately",
     ]
-    for r in rows2 { out.push(pgclot.adapters.tui.text.Line.plain(r)) }
+    for r in rows2 {
+        let rl = pgclot.adapters.tui.text.Line.new()
+        rl.add_raw(r, pgclot.adapters.tui.text.C_DEF)
+        out.push(move rl)
+    }
     let ru = pgclot.adapters.tui.text.Line.new()
-    ru.add("── Russian Layout", pgclot.adapters.tui.text.C_BLOOD)
-    out.push(ru)
-    out.push(pgclot.adapters.tui.text.Line.plain("  й=q о=j л=k О=J Л=K р=h д=l ь=m с=c ц=w в=d ф=a и=b а=f к=r п=g П=G .=/"))
-    out.push(pgclot.adapters.tui.text.Line.plain("  (the layout mapping is off while typing a filter)."))
+    ru.add_raw("── Russian Layout", pgclot.adapters.tui.text.C_BLOOD)
+    out.push(move ru)
+    let ru1 = pgclot.adapters.tui.text.Line.new()
+    ru1.add_raw("  й=q о=j л=k О=J Л=K р=h д=l ь=m с=c ц=w в=d ф=a и=b а=f к=r п=g П=G .=/", pgclot.adapters.tui.text.C_DEF)
+    out.push(move ru1)
+    let ru2 = pgclot.adapters.tui.text.Line.new()
+    ru2.add_raw("  (the layout mapping is off while typing a filter).", pgclot.adapters.tui.text.C_DEF)
+    out.push(move ru2)
     out
 }
 
 priv fn add_hint_pair(mut l: pgclot.adapters.tui.text.Line, key: str, desc: str) {
-    l.add_bold(key, pgclot.adapters.tui.text.C_BLOOD)
-    l.add(" ", pgclot.adapters.tui.text.C_DEF)
-    l.add(desc, pgclot.adapters.tui.text.C_GRAY)
-    l.add("  ", pgclot.adapters.tui.text.C_DEF)
+    l.add_bold_raw(key, pgclot.adapters.tui.text.C_BLOOD)
+    l.add_raw(" ", pgclot.adapters.tui.text.C_DEF)
+    l.add_raw(desc, pgclot.adapters.tui.text.C_GRAY)
+    l.add_raw("  ", pgclot.adapters.tui.text.C_DEF)
 }
 
 priv fn build_status_hint(s: TuiAppState, cols: u64) -> pgclot.adapters.tui.text.Line {
     let st = pgclot.adapters.tui.text.Line.new()
     if s.filter_active {
-        st.add_bold("FILTER", pgclot.adapters.tui.text.C_BLOOD)
-        st.add(" Enter keeps, Esc clears, Ctrl-C quits", pgclot.adapters.tui.text.C_GRAY)
+        st.add_bold_raw("FILTER", pgclot.adapters.tui.text.C_BLOOD)
+        st.add_raw(" Enter keeps, Esc clears, Ctrl-C quits", pgclot.adapters.tui.text.C_GRAY)
         return st
     }
     match s.screen {
@@ -662,16 +682,17 @@ priv fn build_status_hint(s: TuiAppState, cols: u64) -> pgclot.adapters.tui.text
 
 /// The whole frame as text lines: tab bar, optional hairlines, body, status bar (pure read-borrow).
 pub fn TuiAppState.frame_lines(s: TuiAppState, cols: u64, rows: u64) -> Vec<pgclot.adapters.tui.text.Line> {
-    let out: Vec<pgclot.adapters.tui.text.Line> = []
     if rows == 0u64 {
-        return out
+        let empty: Vec<pgclot.adapters.tui.text.Line> = []
+        return empty
     }
+    let out = Vec.with_capacity<pgclot.adapters.tui.text.Line>(rows)
     let head = pgclot.adapters.tui.text.Line.new()
     if cols >= 82u64 {
-        head.add_bold("◆", pgclot.adapters.tui.text.C_BLOOD)
-        head.add_bold(" pgclot", pgclot.adapters.tui.text.C_DEF)
-        head.add_bold(".", pgclot.adapters.tui.text.C_BLOOD)
-        head.add("  ", pgclot.adapters.tui.text.C_DEF)
+        head.add_bold_raw("◆", pgclot.adapters.tui.text.C_BLOOD)
+        head.add_bold_raw(" pgclot", pgclot.adapters.tui.text.C_DEF)
+        head.add_bold_raw(".", pgclot.adapters.tui.text.C_BLOOD)
+        head.add_raw("  ", pgclot.adapters.tui.text.C_DEF)
     }
     tab(mut head, "[1] Tree", s.screen == Screen.Tree)
     tab(mut head, "[2] Diff", s.screen == Screen.Diff)
@@ -681,13 +702,13 @@ pub fn TuiAppState.frame_lines(s: TuiAppState, cols: u64, rows: u64) -> Vec<pgcl
     let used = head.width()
     let rlen = pgclot.adapters.tui.text.display_width(right)
     if cols > used + rlen {
-        head.add(pgclot.adapters.tui.text.repeat(" ", cols - used - rlen), pgclot.adapters.tui.text.C_DEF)
-        head.add("[?] ", pgclot.adapters.tui.text.C_BLOOD)
-        head.add("Help  ", pgclot.adapters.tui.text.C_GRAY)
-        head.add("[q] ", pgclot.adapters.tui.text.C_BLOOD)
-        head.add("Quit", pgclot.adapters.tui.text.C_GRAY)
+        head.add_owned(pgclot.adapters.tui.text.spaces(cols - used - rlen), pgclot.adapters.tui.text.C_DEF)
+        head.add_raw("[?] ", pgclot.adapters.tui.text.C_BLOOD)
+        head.add_raw("Help  ", pgclot.adapters.tui.text.C_GRAY)
+        head.add_raw("[q] ", pgclot.adapters.tui.text.C_BLOOD)
+        head.add_raw("Quit", pgclot.adapters.tui.text.C_GRAY)
     }
-    out.push(head.fit(cols))
+    out.push(head.fit_owned(cols))
     let (top_rule, bot_rule, body) = frame_body_height(rows)
     if top_rule {
         out.push(pgclot.adapters.tui.text.hairline(cols))
@@ -696,11 +717,11 @@ pub fn TuiAppState.frame_lines(s: TuiAppState, cols: u64, rows: u64) -> Vec<pgcl
         let h = help_lines()
         let max_hs = if h.len() > body { h.len() - body } else { 0u64 }
         let start = if s.help_scroll > max_hs { max_hs } else { s.help_scroll }
-        let fixed: Vec<pgclot.adapters.tui.text.Line> = []
+        let fixed = Vec.with_capacity<pgclot.adapters.tui.text.Line>(body)
         let i = 0u64
         while i < body {
             let hi = start + i
-            fixed.push(if hi < h.len() { h[hi].clone_line() } else { pgclot.adapters.tui.text.Line.new() })
+            fixed.push(if hi < h.len() { h[hi].clone_line().fit_owned(cols) } else { pgclot.adapters.tui.text.Line.new().fit_owned(cols) })
             i += 1u64
         }
         fixed
@@ -712,10 +733,15 @@ pub fn TuiAppState.frame_lines(s: TuiAppState, cols: u64, rows: u64) -> Vec<pgcl
             .History => s.history.lines(cols, body, s.filter_active),
         }
     }
-    let i = 0u64
-    while i < body {
-        if i < lines.len() { out.push(lines[i].fit(cols)) } else { out.push(pgclot.adapters.tui.text.Line.new().fit(cols)) }
-        i += 1u64
+    let pushed = 0u64
+    for ln in move lines {
+        if pushed >= body { break }
+        out.push(ln.fit_owned(cols))
+        pushed += 1u64
+    }
+    while pushed < body {
+        out.push(pgclot.adapters.tui.text.Line.new().fit_owned(cols))
+        pushed += 1u64
     }
     if bot_rule {
         out.push(pgclot.adapters.tui.text.hairline(cols))
@@ -723,17 +749,17 @@ pub fn TuiAppState.frame_lines(s: TuiAppState, cols: u64, rows: u64) -> Vec<pgcl
     if rows >= 2u64 {
         let st = if s.status_message.len() > 0u64 {
             let l = pgclot.adapters.tui.text.Line.new()
-            l.add_bold("● ", pgclot.adapters.tui.text.C_YELLOW)
-            l.add_bold(pgclot.adapters.tui.text.sanitize(s.status_message), pgclot.adapters.tui.text.C_YELLOW)
+            l.add_bold_raw("● ", pgclot.adapters.tui.text.C_YELLOW)
+            l.add_bold(s.status_message, pgclot.adapters.tui.text.C_YELLOW)
             l
         } else {
             build_status_hint(s, cols)
         }
-        out.push(st.fit(cols))
+        out.push(st.fit_owned(cols))
     }
     if s.ascii {
-        let folded: Vec<pgclot.adapters.tui.text.Line> = []
-        for l in out {
+        let folded = Vec.with_capacity<pgclot.adapters.tui.text.Line>(out.len())
+        for l in move out {
             folded.push(l.to_ascii())
         }
         return folded

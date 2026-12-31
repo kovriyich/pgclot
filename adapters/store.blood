@@ -65,8 +65,31 @@ pub fn error_exit_code(err: StoreError) -> i32 {
     }
 }
 
+@derive(Copy, Eq)
+pub struct IndexStatKey {
+    pub dev: u64,
+    pub inode: u64,
+    pub inode_hi: u64,
+    pub len: u64,
+    pub modified_ns: i64,
+    pub changed_ns: i64,
+}
+
+pub fn stat_key_of(st: std.sys.Stat) -> IndexStatKey {
+    IndexStatKey {
+        dev: st.dev,
+        inode: st.inode,
+        inode_hi: st.inode_hi,
+        len: st.len,
+        modified_ns: st.modified.ns,
+        changed_ns: st.changed.ns,
+    }
+}
+
 pub linear struct Store {
     pub dir: str,
+    priv cached_stat: Option<IndexStatKey>,
+    priv cached_index: Option<Index>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -465,7 +488,7 @@ pub fn read_blob_bytes(dir: str, run_id: i64) -> str needs { std.sys.Fs } fails 
         },
     }
     try {
-        bytes.to_str()?
+        bytes.into_str()?
     } catch {
         _ => fail corrupt("blob for run #${run_id} is not valid UTF-8"),
     }
@@ -651,13 +674,17 @@ pub fn unlock_opt(move g: Option<LockGuard>) needs { std.sys.Fs } {
 // JSON serialization & deserialization of `index.json`
 // ---------------------------------------------------------------------------------------------
 
-priv fn push_f64_clean(mut out: std.bytes.Bytes, x: f64, fallback: f64) {
-    let v = if std.f64.is_finite(x) {
+priv fn clean_f64(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) {
         if x == 0.0 { 0.0 } else { x }
     } else {
         fallback
     }
-    let tmp: str = ""
+}
+
+priv fn push_f64_clean(mut out: std.bytes.Bytes, mut tmp: str, x: f64, fallback: f64) {
+    let v = clean_f64(x, fallback)
+    tmp.clear()
     std.text.push_f64_shortest(mut tmp, v)
     out.push_str(tmp)
 }
@@ -667,7 +694,9 @@ priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
 }
 
 pub fn serialize_index(idx: Index) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(256u64 + idx.runs.len() * 192u64)
+    let cap = 256u64 + idx.queries.len() * 160u64 + idx.runs.len() * 384u64 + idx.tags.len() * 96u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    let tmp: str = ""
     out.push_str("{\"schema_version\":")
     out.push_i64(idx.schema_version)
     out.push_str(",\"next_run_id\":")
@@ -716,9 +745,9 @@ pub fn serialize_index(idx: Index) -> std.bytes.Bytes {
         out.push_str(",\"git_rev\":")
         push_json_str(mut out, r.git_rev)
         out.push_str(",\"execution_ms\":")
-        push_f64_clean(mut out, r.execution_ms, 0.0)
+        push_f64_clean(mut out, mut tmp, r.execution_ms, 0.0)
         out.push_str(",\"planning_ms\":")
-        push_f64_clean(mut out, r.planning_ms, 0.0)
+        push_f64_clean(mut out, mut tmp, r.planning_ms, 0.0)
         out.push_str(",\"total_buffers\":")
         out.push_i64(r.total_buffers)
         out.push_str(",\"shared_read_blocks\":")
@@ -726,7 +755,7 @@ pub fn serialize_index(idx: Index) -> std.bytes.Bytes {
         out.push_str(",\"temp_written_blocks\":")
         out.push_i64(r.temp_written_blocks)
         out.push_str(",\"max_row_skew\":")
-        push_f64_clean(mut out, r.max_row_skew, 1.0)
+        push_f64_clean(mut out, mut tmp, r.max_row_skew, 1.0)
         out.push_str(",\"node_count\":")
         out.push_i64(r.node_count)
         out.push_str(",\"critical_advice_count\":")
@@ -756,69 +785,370 @@ pub fn serialize_index(idx: Index) -> std.bytes.Bytes {
     out
 }
 
-priv fn req_i64(node: std.json.DocNode, key: str) -> i64 fails { StoreError } {
-    let .Some(v) = node.get(key) else {
-        fail corrupt("missing integer field '${key}'")
+priv fn bytes_eq(a: [u8], b: str) -> bool {
+    let bs: [u8] = b
+    if a.len() != bs.len() {
+        return false
     }
-    let .Some(n) = v.as_i64() else {
-        fail corrupt("field '${key}' is not an integer")
-    }
-    n
-}
-
-priv fn req_f64(node: std.json.DocNode, key: str) -> f64 fails { StoreError } {
-    let .Some(v) = node.get(key) else {
-        fail corrupt("missing number field '${key}'")
-    }
-    if v.as_f64() is .Some(f) {
-        if !std.f64.is_finite(f) {
-            fail corrupt("field '${key}' is not finite")
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != bs[i] {
+            return false
         }
-        return f
+        i += 1u64
     }
-    if v.as_i64() is .Some(n) {
-        return n.to_f64()
-    }
-    fail corrupt("field '${key}' is not a number")
+    true
 }
 
-priv fn req_str(node: std.json.DocNode, key: str) -> str fails { StoreError } {
-    let .Some(v) = node.get(key) else {
-        fail corrupt("missing string field '${key}'")
+priv fn cur_i64(c: std.json.Cursor, key: str) -> i64 fails { StoreError } {
+    try {
+        c.as_i64()?
+    } catch {
+        _ => fail corrupt("field '${key}' is not an integer"),
     }
-    let .Some(s) = v.as_str() else {
-        fail corrupt("field '${key}' is not a string")
-    }
-    s
 }
 
-priv fn req_bool(node: std.json.DocNode, key: str) -> bool fails { StoreError } {
-    let .Some(v) = node.get(key) else {
-        fail corrupt("missing boolean field '${key}'")
+priv fn cur_f64(c: std.json.Cursor, key: str) -> f64 fails { StoreError } {
+    let f = try {
+        c.as_f64()?
+    } catch {
+        _ => fail corrupt("field '${key}' is not a number"),
     }
-    let .Some(b) = v.as_bool() else {
-        fail corrupt("field '${key}' is not a boolean")
+    if !std.f64.is_finite(f) {
+        fail corrupt("field '${key}' is not finite")
     }
-    b
+    f
 }
 
-pub fn parse_index_bytes(bytes: [u8]) -> Index fails { StoreError } {
-    let doc = try {
-        std.json.Doc.parse_bytes(bytes)?
+priv fn cur_str(c: std.json.Cursor, key: str) -> str fails { StoreError } {
+    try {
+        c.as_str()?
+    } catch {
+        _ => fail corrupt("field '${key}' is not a string"),
+    }
+}
+
+priv fn cur_bool(c: std.json.Cursor, key: str) -> bool fails { StoreError } {
+    try {
+        c.as_bool()?
+    } catch {
+        _ => fail corrupt("field '${key}' is not a boolean"),
+    }
+}
+
+priv fn cur_kind(c: std.json.Cursor) -> std.json.Kind fails { StoreError } {
+    try {
+        c.kind()?
     } catch {
         _ => fail corrupt("invalid JSON in index.json"),
     }
-    let root = doc.root()
-    if !root.is_object() {
+}
+
+priv fn next_field_or_corrupt(mut c: std.json.Cursor) -> Option<std.json.Field> fails { StoreError } {
+    try {
+        c.next_field()?
+    } catch {
+        _ => fail corrupt("invalid JSON in index.json"),
+    }
+}
+
+priv fn next_elem_or_corrupt(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { StoreError } {
+    try {
+        c.next_elem()?
+    } catch {
+        _ => fail corrupt("invalid JSON in index.json"),
+    }
+}
+
+priv fn has_backslash(b: [u8]) -> bool {
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        if b[i] == '\\' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn decode_escaped_key(raw: [u8]) -> str fails { StoreError } {
+    let buf = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    buf.push_byte('"')
+    buf.push_bytes(raw)
+    buf.push_byte('"')
+    let at = 0u64
+    try {
+        std.json.get_str(buf.view_of(), mut at)?
+    } catch {
+        _ => fail corrupt("invalid escaped JSON key in index.json"),
+    }
+}
+
+priv fn parse_query_entry(mut c: std.json.Cursor) -> QueryRecord fails { StoreError } {
+    if cur_kind(c)? != .Object {
+        fail corrupt("query entry must be an object")
+    }
+    let fingerprint: str = ""
+    let fp_source_raw: str = ""
+    let label: str = ""
+    let sample_sql: str = ""
+    let created_at_ns = 0i64
+    let last_seen_at_ns = 0i64
+    let seen = 0u32
+    let decoded_key: str = ""
+    while next_field_or_corrupt(mut c)? is .Some(f) {
+        let k: [u8] = if has_backslash(f.key_raw) {
+            decoded_key = decode_escaped_key(f.key_raw)?
+            decoded_key
+        } else {
+            f.key_raw
+        }
+        let klen = k.len()
+        if klen == 11u64 && bytes_eq(k, "fingerprint") {
+            fingerprint = cur_str(f.value, "fingerprint")?
+            seen = seen | 1u32
+        } else if klen == 9u64 && bytes_eq(k, "fp_source") {
+            fp_source_raw = cur_str(f.value, "fp_source")?
+            seen = seen | 2u32
+        } else if klen == 5u64 && bytes_eq(k, "label") {
+            label = cur_str(f.value, "label")?
+            seen = seen | 4u32
+        } else if klen == 10u64 && bytes_eq(k, "sample_sql") {
+            sample_sql = cur_str(f.value, "sample_sql")?
+            seen = seen | 8u32
+        } else if klen == 13u64 && bytes_eq(k, "created_at_ns") {
+            created_at_ns = cur_i64(f.value, "created_at_ns")?
+            seen = seen | 16u32
+        } else if klen == 15u64 && bytes_eq(k, "last_seen_at_ns") {
+            last_seen_at_ns = cur_i64(f.value, "last_seen_at_ns")?
+            seen = seen | 32u32
+        }
+    }
+    if seen != 0x3Fu32 {
+        fail corrupt("missing required field in query entry")
+    }
+    if fingerprint.is_empty() {
+        fail corrupt("query fingerprint must not be empty")
+    }
+    let fp_source = parse_fp_source(fp_source_raw)?
+    QueryRecord {
+        fingerprint: fingerprint,
+        fp_source: fp_source,
+        label: label,
+        sample_sql: sample_sql,
+        created_at_ns: created_at_ns,
+        last_seen_at_ns: last_seen_at_ns,
+    }
+}
+
+priv fn parse_run_entry(mut c: std.json.Cursor) -> RunRecord fails { StoreError } {
+    if cur_kind(c)? != .Object {
+        fail corrupt("run entry must be an object")
+    }
+    let id = 0i64
+    let query_fingerprint: str = ""
+    let created_at_ns = 0i64
+    let source: str = ""
+    let input_format: str = ""
+    let is_analyzed = false
+    let pg_version: str = ""
+    let label: str = ""
+    let git_rev: str = ""
+    let execution_ms = 0.0
+    let planning_ms = 0.0
+    let total_buffers = 0i64
+    let shared_read_blocks = 0i64
+    let temp_written_blocks = 0i64
+    let max_row_skew = 1.0
+    let node_count = 0i64
+    let critical_advice_count = 0i64
+    let raw_bytes = 0i64
+    let seen = 0u32
+    let decoded_key: str = ""
+    while next_field_or_corrupt(mut c)? is .Some(f) {
+        let k: [u8] = if has_backslash(f.key_raw) {
+            decoded_key = decode_escaped_key(f.key_raw)?
+            decoded_key
+        } else {
+            f.key_raw
+        }
+        let klen = k.len()
+        if klen == 2u64 && bytes_eq(k, "id") {
+            id = cur_i64(f.value, "id")?
+            seen = seen | 1u32
+        } else if klen == 17u64 && bytes_eq(k, "query_fingerprint") {
+            query_fingerprint = cur_str(f.value, "query_fingerprint")?
+            seen = seen | 2u32
+        } else if klen == 13u64 {
+            if bytes_eq(k, "created_at_ns") {
+                created_at_ns = cur_i64(f.value, "created_at_ns")?
+                seen = seen | 4u32
+            } else if bytes_eq(k, "total_buffers") {
+                total_buffers = cur_i64(f.value, "total_buffers")?
+                seen = seen | 2048u32
+            }
+        } else if klen == 6u64 && bytes_eq(k, "source") {
+            source = cur_str(f.value, "source")?
+            seen = seen | 8u32
+        } else if klen == 12u64 {
+            if bytes_eq(k, "input_format") {
+                input_format = cur_str(f.value, "input_format")?
+                seen = seen | 16u32
+            } else if bytes_eq(k, "execution_ms") {
+                execution_ms = cur_f64(f.value, "execution_ms")?
+                seen = seen | 512u32
+            } else if bytes_eq(k, "max_row_skew") {
+                max_row_skew = cur_f64(f.value, "max_row_skew")?
+                seen = seen | 16384u32
+            }
+        } else if klen == 11u64 {
+            if bytes_eq(k, "is_analyzed") {
+                is_analyzed = cur_bool(f.value, "is_analyzed")?
+                seen = seen | 32u32
+            } else if bytes_eq(k, "planning_ms") {
+                planning_ms = cur_f64(f.value, "planning_ms")?
+                seen = seen | 1024u32
+            }
+        } else if klen == 10u64 {
+            if bytes_eq(k, "pg_version") {
+                pg_version = cur_str(f.value, "pg_version")?
+                seen = seen | 64u32
+            } else if bytes_eq(k, "node_count") {
+                node_count = cur_i64(f.value, "node_count")?
+                seen = seen | 32768u32
+            }
+        } else if klen == 5u64 && bytes_eq(k, "label") {
+            label = cur_str(f.value, "label")?
+            seen = seen | 128u32
+        } else if klen == 7u64 && bytes_eq(k, "git_rev") {
+            git_rev = cur_str(f.value, "git_rev")?
+            seen = seen | 256u32
+        } else if klen == 18u64 && bytes_eq(k, "shared_read_blocks") {
+            shared_read_blocks = cur_i64(f.value, "shared_read_blocks")?
+            seen = seen | 4096u32
+        } else if klen == 19u64 && bytes_eq(k, "temp_written_blocks") {
+            temp_written_blocks = cur_i64(f.value, "temp_written_blocks")?
+            seen = seen | 8192u32
+        } else if klen == 21u64 && bytes_eq(k, "critical_advice_count") {
+            critical_advice_count = cur_i64(f.value, "critical_advice_count")?
+            seen = seen | 65536u32
+        } else if klen == 9u64 && bytes_eq(k, "raw_bytes") {
+            raw_bytes = cur_i64(f.value, "raw_bytes")?
+            seen = seen | 131072u32
+        }
+    }
+    if seen != 0x3FFFFu32 {
+        fail corrupt("missing required field in run entry")
+    }
+    RunRecord {
+        id: id,
+        query_fingerprint: query_fingerprint,
+        created_at_ns: created_at_ns,
+        source: source,
+        input_format: input_format,
+        is_analyzed: is_analyzed,
+        pg_version: pg_version,
+        label: label,
+        git_rev: git_rev,
+        execution_ms: execution_ms,
+        planning_ms: planning_ms,
+        total_buffers: total_buffers,
+        shared_read_blocks: shared_read_blocks,
+        temp_written_blocks: temp_written_blocks,
+        max_row_skew: max_row_skew,
+        node_count: node_count,
+        critical_advice_count: critical_advice_count,
+        raw_bytes: raw_bytes,
+    }
+}
+
+priv fn parse_tag_entry(mut c: std.json.Cursor) -> TagRecord fails { StoreError } {
+    if cur_kind(c)? != .Object {
+        fail corrupt("tag entry must be an object")
+    }
+    let tag: str = ""
+    let query_fingerprint: str = ""
+    let run_id = 0i64
+    let updated_at_ns = 0i64
+    let seen = 0u32
+    let decoded_key: str = ""
+    while next_field_or_corrupt(mut c)? is .Some(f) {
+        let k: [u8] = if has_backslash(f.key_raw) {
+            decoded_key = decode_escaped_key(f.key_raw)?
+            decoded_key
+        } else {
+            f.key_raw
+        }
+        let klen = k.len()
+        if klen == 3u64 && bytes_eq(k, "tag") {
+            tag = cur_str(f.value, "tag")?
+            seen = seen | 1u32
+        } else if klen == 17u64 && bytes_eq(k, "query_fingerprint") {
+            query_fingerprint = cur_str(f.value, "query_fingerprint")?
+            seen = seen | 2u32
+        } else if klen == 6u64 && bytes_eq(k, "run_id") {
+            run_id = cur_i64(f.value, "run_id")?
+            seen = seen | 4u32
+        } else if klen == 13u64 && bytes_eq(k, "updated_at_ns") {
+            updated_at_ns = cur_i64(f.value, "updated_at_ns")?
+            seen = seen | 8u32
+        }
+    }
+    if seen != 0xFu32 {
+        fail corrupt("missing required field in tag entry")
+    }
+    TagRecord {
+        tag: tag,
+        query_fingerprint: query_fingerprint,
+        run_id: run_id,
+        updated_at_ns: updated_at_ns,
+    }
+}
+
+pub fn parse_index_bytes(bytes: [u8]) -> Index fails { StoreError } {
+    let root = std.json.Cursor.new(bytes)
+    if cur_kind(root)? != .Object {
         fail corrupt("index.json root must be a JSON object")
+    }
+    let sv_cur: Option<std.json.Cursor> = .None
+    let next_id_cur: Option<std.json.Cursor> = .None
+    let q_cur: Option<std.json.Cursor> = .None
+    let r_cur: Option<std.json.Cursor> = .None
+    let t_cur: Option<std.json.Cursor> = .None
+    let decoded_key: str = ""
+    while next_field_or_corrupt(mut root)? is .Some(f) {
+        let k: [u8] = if has_backslash(f.key_raw) {
+            decoded_key = decode_escaped_key(f.key_raw)?
+            decoded_key
+        } else {
+            f.key_raw
+        }
+        let klen = k.len()
+        if klen == 14u64 && bytes_eq(k, "schema_version") {
+            sv_cur = .Some(f.value)
+        } else if klen == 11u64 && bytes_eq(k, "next_run_id") {
+            next_id_cur = .Some(f.value)
+        } else if klen == 7u64 && bytes_eq(k, "queries") {
+            q_cur = .Some(f.value)
+        } else if klen == 4u64 && bytes_eq(k, "runs") {
+            r_cur = .Some(f.value)
+        } else if klen == 4u64 && bytes_eq(k, "tags") {
+            t_cur = .Some(f.value)
+        }
+    }
+    if !root.at_end() {
+        fail corrupt("invalid JSON in index.json")
     }
 
     // Check schema_version FIRST so newer schemas never masquerade as Corrupt.
-    let .Some(sv_node) = root.get("schema_version") else {
+    let .Some(svc) = sv_cur else {
         fail corrupt("missing schema_version in index.json")
     }
-    let .Some(schema_version) = sv_node.as_i64() else {
-        fail corrupt("schema_version is not an integer")
+    let schema_version = try {
+        svc.as_i64()?
+    } catch {
+        _ => fail corrupt("schema_version is not an integer"),
     }
     if schema_version > SUPPORTED_SCHEMA_VERSION {
         fail StoreError.SchemaNewer { found: schema_version, supported: SUPPORTED_SCHEMA_VERSION }
@@ -827,135 +1157,84 @@ pub fn parse_index_bytes(bytes: [u8]) -> Index fails { StoreError } {
         fail corrupt("invalid schema_version ${schema_version}")
     }
 
-    let next_run_id = req_i64(root, "next_run_id")?
+    let .Some(nic) = next_id_cur else {
+        fail corrupt("missing integer field 'next_run_id'")
+    }
+    let next_run_id = cur_i64(nic, "next_run_id")?
     if next_run_id < 1i64 {
         fail corrupt("next_run_id must be >= 1, got ${next_run_id}")
     }
 
-    let .Some(q_arr) = root.get("queries") else {
+    let .Some(qc) = q_cur else {
         fail corrupt("missing 'queries' array in index.json")
     }
-    if !q_arr.is_array() {
+    if cur_kind(qc)? != .Array {
         fail corrupt("'queries' must be an array")
     }
     let queries: Vec<QueryRecord> = []
     let query_fps: Set<str> = Set.new()
-    let qi = 0u64
-    while qi < q_arr.len() {
-        let .Some(qn) = q_arr.at(qi) else { break }
-        if !qn.is_object() {
-            fail corrupt("query entry must be an object")
+    while next_elem_or_corrupt(mut qc)? is .Some(qn) {
+        let qc_item = qn
+        let q = parse_query_entry(mut qc_item)?
+        if !query_fps.insert(q.fingerprint.clone()) {
+            fail corrupt("duplicate query fingerprint '${q.fingerprint}'")
         }
-        let fp = req_str(qn, "fingerprint")?
-        if fp.is_empty() {
-            fail corrupt("query fingerprint must not be empty")
-        }
-        if !query_fps.insert(fp.clone()) {
-            fail corrupt("duplicate query fingerprint '${fp}'")
-        }
-        let fp_source = parse_fp_source(req_str(qn, "fp_source")?)?
-        queries.push(QueryRecord {
-            fingerprint: fp,
-            fp_source: fp_source,
-            label: req_str(qn, "label")?,
-            sample_sql: req_str(qn, "sample_sql")?,
-            created_at_ns: req_i64(qn, "created_at_ns")?,
-            last_seen_at_ns: req_i64(qn, "last_seen_at_ns")?,
-        })
-        qi += 1u64
+        queries.push(move q)
     }
 
-    let .Some(r_arr) = root.get("runs") else {
+    let .Some(rc) = r_cur else {
         fail corrupt("missing 'runs' array in index.json")
     }
-    if !r_arr.is_array() {
+    if cur_kind(rc)? != .Array {
         fail corrupt("'runs' must be an array")
     }
     let runs: Vec<RunRecord> = []
     let run_fp_by_id: Map<i64, str> = Map.new()
     let hard_max = pgclot_core.model.HARD_MAX_INPUT_BYTES.to_i64()
-    let ri = 0u64
-    while ri < r_arr.len() {
-        let .Some(rn) = r_arr.at(ri) else { break }
-        if !rn.is_object() {
-            fail corrupt("run entry must be an object")
+    while next_elem_or_corrupt(mut rc)? is .Some(rn) {
+        let rc_item = rn
+        let r = parse_run_entry(mut rc_item)?
+        if r.id < 1i64 {
+            fail corrupt("run id must be >= 1, got ${r.id}")
         }
-        let id = req_i64(rn, "id")?
-        if id < 1i64 {
-            fail corrupt("run id must be >= 1, got ${id}")
+        if r.id >= next_run_id {
+            fail corrupt("run id ${r.id} must be < next_run_id (${next_run_id})")
         }
-        if id >= next_run_id {
-            fail corrupt("run id ${id} must be < next_run_id (${next_run_id})")
+        if run_fp_by_id.contains(r.id) {
+            fail corrupt("duplicate run id ${r.id}")
         }
-        if run_fp_by_id.contains(id) {
-            fail corrupt("duplicate run id ${id}")
+        if !query_fps.contains(r.query_fingerprint) {
+            fail corrupt("run #${r.id} references unknown query '${r.query_fingerprint}'")
         }
-        let qfp = req_str(rn, "query_fingerprint")?
-        if !query_fps.contains(qfp) {
-            fail corrupt("run #${id} references unknown query '${qfp}'")
+        if r.raw_bytes < 0i64 || r.raw_bytes > hard_max {
+            fail corrupt("run #${r.id} has out-of-range raw_bytes ${r.raw_bytes}")
         }
-        let raw_bytes = req_i64(rn, "raw_bytes")?
-        if raw_bytes < 0i64 || raw_bytes > hard_max {
-            fail corrupt("run #${id} has out-of-range raw_bytes ${raw_bytes}")
-        }
-        run_fp_by_id.insert(id, qfp.clone())
-        runs.push(RunRecord {
-            id: id,
-            query_fingerprint: qfp,
-            created_at_ns: req_i64(rn, "created_at_ns")?,
-            source: req_str(rn, "source")?,
-            input_format: req_str(rn, "input_format")?,
-            is_analyzed: req_bool(rn, "is_analyzed")?,
-            pg_version: req_str(rn, "pg_version")?,
-            label: req_str(rn, "label")?,
-            git_rev: req_str(rn, "git_rev")?,
-            execution_ms: req_f64(rn, "execution_ms")?,
-            planning_ms: req_f64(rn, "planning_ms")?,
-            total_buffers: req_i64(rn, "total_buffers")?,
-            shared_read_blocks: req_i64(rn, "shared_read_blocks")?,
-            temp_written_blocks: req_i64(rn, "temp_written_blocks")?,
-            max_row_skew: req_f64(rn, "max_row_skew")?,
-            node_count: req_i64(rn, "node_count")?,
-            critical_advice_count: req_i64(rn, "critical_advice_count")?,
-            raw_bytes: raw_bytes,
-        })
-        ri += 1u64
+        run_fp_by_id.insert(r.id, r.query_fingerprint.clone())
+        runs.push(move r)
     }
 
-    let .Some(t_arr) = root.get("tags") else {
+    let .Some(tc) = t_cur else {
         fail corrupt("missing 'tags' array in index.json")
     }
-    if !t_arr.is_array() {
+    if cur_kind(tc)? != .Array {
         fail corrupt("'tags' must be an array")
     }
     let tags: Vec<TagRecord> = []
     let tag_keys: Set<str> = Set.new()
-    let ti = 0u64
-    while ti < t_arr.len() {
-        let .Some(tn) = t_arr.at(ti) else { break }
-        if !tn.is_object() {
-            fail corrupt("tag entry must be an object")
-        }
-        let tag = req_str(tn, "tag")?
-        let qfp = req_str(tn, "query_fingerprint")?
-        let rid = req_i64(tn, "run_id")?
-        let key = "${tag}\0${qfp}"
+    while next_elem_or_corrupt(mut tc)? is .Some(tn) {
+        let tc_item = tn
+        let t = parse_tag_entry(mut tc_item)?
+        let key = "${t.tag}\0${t.query_fingerprint}"
         if !tag_keys.insert(key) {
-            fail corrupt("duplicate tag '${tag}' for query '${qfp}'")
+            fail corrupt("duplicate tag '${t.tag}' for query '${t.query_fingerprint}'")
         }
-        let .Some(run_fp) = run_fp_by_id.lookup(rid) else {
-            fail corrupt("tag '${tag}' references missing run #${rid}")
+        let .Some(run_fp) = run_fp_by_id.lookup(t.run_id) else {
+            fail corrupt("tag '${t.tag}' references missing run #${t.run_id}")
         }
-        if run_fp != qfp {
-            fail corrupt("tag '${tag}' query_fingerprint '${qfp}' does not match run #${rid} fingerprint '${run_fp}'")
+        if run_fp != t.query_fingerprint {
+            fail corrupt("tag '${t.tag}' query_fingerprint '${t.query_fingerprint}' does not match run #${t.run_id} fingerprint '${run_fp}'")
         }
-        tags.push(TagRecord {
-            tag: tag,
-            query_fingerprint: qfp,
-            run_id: rid,
-            updated_at_ns: req_i64(tn, "updated_at_ns")?,
-        })
-        ti += 1u64
+        tags.push(move t)
     }
 
     Index {
@@ -967,10 +1246,10 @@ pub fn parse_index_bytes(bytes: [u8]) -> Index fails { StoreError } {
     }
 }
 
-pub fn read_index_with_limit(dir: str, max_bytes: u64) -> Index needs { std.sys.Fs } fails { StoreError } {
+priv fn read_index_with_stat(dir: str, max_bytes: u64) -> (IndexStatKey, Index) needs { std.sys.Fs } fails { StoreError } {
     let path = index_path_of(dir)
-    let bytes = try {
-        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadNonBlockNoFollow, 0o600u32)?
     } catch {
         e => {
             if e.kind is .NotFound {
@@ -982,11 +1261,108 @@ pub fn read_index_with_limit(dir: str, max_bytes: u64) -> Index needs { std.sys.
             fail io_err(e)
         },
     }
-    parse_index_bytes(bytes.view_of())?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => fail io_err(e),
+    }
+    if !(st.kind is .File) {
+        fail corrupt("index.json exceeds ${max_bytes} bytes limit or is not a regular file")
+    }
+    if st.len > max_bytes {
+        fail corrupt("index.json exceeds ${max_bytes} bytes limit or is not a regular file")
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+    } catch {
+        e => {
+            if e.kind is .Invalid {
+                fail corrupt("index.json exceeds ${max_bytes} bytes limit or is not a regular file")
+            }
+            fail io_err(e)
+        },
+    }
+    let idx = parse_index_bytes(bytes.view_of())?
+    (stat_key_of(st), idx)
+}
+
+pub fn read_index_with_limit(dir: str, max_bytes: u64) -> Index needs { std.sys.Fs } fails { StoreError } {
+    let (_st, idx) = read_index_with_stat(dir, max_bytes)?
+    idx
 }
 
 pub fn read_index(dir: str) -> Index needs { std.sys.Fs } fails { StoreError } {
     read_index_with_limit(dir, INDEX_MAX_BYTES)?
+}
+
+/// Takes the validated `Index` under an active lock, reusing the cached parse when `index.json`'s
+/// `(dev, inode, inode_hi, len, mtime, ctime)` is unchanged on a real POSIX filesystem (`inode != 0`).
+pub fn take_index_locked(mut store: Store, max_bytes: u64) -> (Option<IndexStatKey>, Index) needs { std.sys.Fs } fails { StoreError } {
+    let ip = index_path_of(store.dir)
+    let st_opt = lstat_opt(ip)?
+    let .Some(st) = st_opt else {
+        store.cached_stat = .None
+        store.cached_index = .None
+        fail corrupt("index.json is missing at '${ip}'")
+    }
+    if st.kind is .Symlink {
+        store.cached_stat = .None
+        store.cached_index = .None
+        fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
+    }
+    if !(st.kind is .File) || st.len > max_bytes {
+        store.cached_stat = .None
+        store.cached_index = .None
+        fail corrupt("index.json exceeds ${max_bytes} bytes limit or is not a regular file")
+    }
+    let key = stat_key_of(st)
+    if key.inode != 0u64 && store.cached_stat == .Some(key) {
+        let taken = std.mem.replace(mut store.cached_index, .None)
+        store.cached_stat = .None
+        if taken is .Some(idx) {
+            return (.Some(key), idx)
+        }
+    }
+    store.cached_stat = .None
+    store.cached_index = .None
+    if key.inode == 0u64 && max_bytes == INDEX_MAX_BYTES {
+        return (.None, read_index(store.dir)?)
+    }
+    let (k2, idx) = read_index_with_stat(store.dir, max_bytes)?
+    let sk: Option<IndexStatKey> = if k2.inode != 0u64 { .Some(k2) } else { .None }
+    (sk, idx)
+}
+
+/// Restores an unmodified `Index` back into `store` after a read-only locked operation.
+pub fn restore_index(mut store: Store, stat_key: Option<IndexStatKey>, move idx: Index) {
+    if stat_key is .Some(k) {
+        if k.inode != 0u64 {
+            store.cached_stat = .Some(k)
+            store.cached_index = .Some(idx)
+            return
+        }
+    }
+    store.cached_stat = .None
+    store.cached_index = .None
+}
+
+/// Records a freshly written `Index` in `store`'s cache under the active `.Exclusive` lock.
+pub fn cache_written_index(mut store: Store, move idx: Index) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(index_path_of(store.dir))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if st_opt is .Some(st) {
+        if st.kind is .File && st.inode != 0u64 {
+            store.cached_stat = .Some(stat_key_of(st))
+            store.cached_index = .Some(idx)
+            return
+        }
+    }
+    store.cached_stat = .None
+    store.cached_index = .None
 }
 
 pub fn write_index(dir: str, idx: Index) needs { std.sys.Fs } fails { StoreError } {
@@ -1021,21 +1397,24 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails 
     }
     if fast_ok {
         let g = lock_shared_opt(dir)?
-        let res: std.Result<(), StoreError> = try {
-            let _ = read_index(dir)?
-            std.Result.Ok(())
+        let res: std.Result<(IndexStatKey, Index), StoreError> = try {
+            std.Result.Ok(read_index_with_stat(dir, INDEX_MAX_BYTES)?)
         } catch {
             e => std.Result.Err(e),
         }
         unlock_opt(move g)
-        if res is .Err(e) {
-            fail e
+        match res {
+            .Ok((st_key, idx)) => {
+                let cs: Option<IndexStatKey> = if st_key.inode != 0u64 { .Some(st_key) } else { .None }
+                let ci: Option<Index> = if st_key.inode != 0u64 { .Some(idx) } else { .None }
+                return Store { dir: dir, cached_stat: cs, cached_index: ci }
+            },
+            .Err(e) => fail e,
         }
-        return Store { dir: dir }
     }
 
     let guard = lock_exclusive(dir)?
-    let init_res: std.Result<(), StoreError> = try {
+    let init_res: std.Result<(Option<IndexStatKey>, Option<Index>), StoreError> = try {
         let st = lstat_opt(ip)?
         if st is .Some(s) {
             if s.kind is .Symlink {
@@ -1047,17 +1426,32 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails 
             if (s.mode & 0o777u16) != 0o600u16 {
                 chmod_nofollow(ip, 0o600u32)?
             }
-            let _ = read_index(dir)?
+            let (st_key, idx) = read_index_with_stat(dir, INDEX_MAX_BYTES)?
+            if st_key.inode != 0u64 {
+                std.Result.Ok((.Some(st_key), .Some(idx)))
+            } else {
+                std.Result.Ok((.None, .None))
+            }
         } else {
-            write_index(dir, empty_index())?
+            let empty = empty_index()
+            write_index(dir, empty)?
+            let st_after = lstat_opt(ip)?
+            if st_after is .Some(sa) {
+                if sa.kind is .File && sa.inode != 0u64 {
+                    std.Result.Ok((.Some(stat_key_of(sa)), .Some(empty)))
+                } else {
+                    std.Result.Ok((.None, .None))
+                }
+            } else {
+                std.Result.Ok((.None, .None))
+            }
         }
-        std.Result.Ok(())
     } catch {
         e => std.Result.Err(e),
     }
     LockGuard.unlock(move guard)
     match init_res {
-        .Ok(_) => Store { dir: dir },
+        .Ok((cs, ci)) => Store { dir: dir, cached_stat: cs, cached_index: ci },
         .Err(e) => fail e.clone(),
     }
 }
@@ -1076,7 +1470,7 @@ pub fn Store.open_existing_with_limit(path: str, max_index_bytes: u64) -> Option
     }
 
     let g = lock_shared_opt(dir)?
-    let res: std.Result<bool, StoreError> = try {
+    let res: std.Result<Option<(IndexStatKey, Index)>, StoreError> = try {
         // Check `index.json` BEFORE `blobs/`: cold `Store.open` always creates `blobs/` before
         // publishing `index.json`, so observing `index.json` guarantees `blobs/` already exists
         // even when `.lock` did not exist yet (`g` is `.None`).
@@ -1093,7 +1487,7 @@ pub fn Store.open_existing_with_limit(path: str, max_index_bytes: u64) -> Option
             }
         }
         match ist {
-            .None => std.Result.Ok(false),
+            .None => std.Result.Ok(.None),
             .Some(is) => {
                 if is.kind is .Symlink {
                     fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
@@ -1104,8 +1498,8 @@ pub fn Store.open_existing_with_limit(path: str, max_index_bytes: u64) -> Option
                 if blobs_st.is_none() {
                     fail corrupt("blobs directory '${blobs}' is missing")
                 }
-                let _ = read_index_with_limit(dir, max_index_bytes)?
-                std.Result.Ok(true)
+                let pair = read_index_with_stat(dir, max_index_bytes)?
+                std.Result.Ok(.Some(pair))
             },
         }
     } catch {
@@ -1113,8 +1507,12 @@ pub fn Store.open_existing_with_limit(path: str, max_index_bytes: u64) -> Option
     }
     unlock_opt(move g)
     match res {
-        .Ok(true) => .Some(Store { dir: dir }),
-        .Ok(false) => .None,
+        .Ok(.Some((st_key, idx))) => {
+            let cs: Option<IndexStatKey> = if st_key.inode != 0u64 { .Some(st_key) } else { .None }
+            let ci: Option<Index> = if st_key.inode != 0u64 { .Some(idx) } else { .None }
+            .Some(Store { dir: dir, cached_stat: cs, cached_index: ci })
+        },
+        .Ok(.None) => .None,
         .Err(e) => fail e.clone(),
     }
 }
@@ -1125,7 +1523,7 @@ pub fn Store.open_existing(path: str) -> Option<Store> needs { std.sys.Fs, std.s
 }
 
 pub fn Store.close(move store: Store) {
-    let Store { dir: _d } = store
+    let Store { dir: _d, cached_stat: _s, cached_index: _i } = store
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1235,21 +1633,30 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
     }
 
     // 2. Redact FIRST, then truncate sample_sql to 8 KiB on a UTF-8 boundary.
-    let stored_raw = req.raw_input.clone()
-    let stored_sql = req.sample_sql.clone()
-    if req.redact_mode == .LiteralsOnly {
+    // Avoid copying `req.raw_input` (up to 64 MiB) when no redaction is requested.
+    let redacted_raw: Option<str> = if req.redact_mode == .LiteralsOnly {
         let input_fmt = req.analysis.input_format.clone()
-        stored_raw = try {
+        let rr = try {
             pgclot_core.redact_raw_input_for_save(req.raw_input, input_fmt, pgclot_core.model.HARD_MAX_INPUT_BYTES)?
         } catch {
             e => fail StoreError.InvalidArgs { message: pgclot_core.model.CoreError.display(e) },
         }
-        stored_sql = pgclot_core.redact_sql_for_save(req.sample_sql)
+        .Some(rr)
+    } else {
+        .None
     }
-    if stored_raw.len() > pgclot_core.model.HARD_MAX_INPUT_BYTES {
-        fail StoreError.InvalidArgs { message: "stored plan exceeds ${pgclot_core.model.HARD_MAX_INPUT_BYTES} bytes limit (${stored_raw.len()} bytes)" }
+    let stored_raw_len = match redacted_raw {
+        .Some(s) => s.len(),
+        .None => req.raw_input.len(),
     }
-    stored_sql = truncate_utf8(stored_sql, MAX_SAMPLE_SQL_BYTES)
+    if stored_raw_len > pgclot_core.model.HARD_MAX_INPUT_BYTES {
+        fail StoreError.InvalidArgs { message: "stored plan exceeds ${pgclot_core.model.HARD_MAX_INPUT_BYTES} bytes limit (${stored_raw_len} bytes)" }
+    }
+    let stored_sql = if req.redact_mode == .LiteralsOnly {
+        truncate_utf8(pgclot_core.redact_sql_for_save(req.sample_sql), MAX_SAMPLE_SQL_BYTES)
+    } else {
+        truncate_utf8(req.sample_sql, MAX_SAMPLE_SQL_BYTES)
+    }
 
     let fp = req.analysis.meta.query_fingerprint.clone()
     let fp_source = req.analysis.meta.fp_source
@@ -1259,12 +1666,12 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
     let shared_read = sat_i64(req.analysis.summary.buffers.shared_read)
     let temp_written = sat_i64(req.analysis.summary.buffers.temp_written)
     let node_count = req.analysis.summary.node_count.to_i64()
-    let max_skew = max_row_skew_of(req.analysis.nodes)
+    let max_skew = clean_f64(max_row_skew_of(req.analysis.nodes), 1.0)
     let critical = critical_advice_count_of(req.analysis.advices)
-    let exec_ms = req.analysis.summary.execution_ms
-    let plan_ms = req.analysis.summary.planning_ms
+    let exec_ms = clean_f64(req.analysis.summary.execution_ms, 0.0)
+    let plan_ms = clean_f64(req.analysis.summary.planning_ms, 0.0)
     let pg_version = req.analysis.meta.pg_version.clone()
-    let new_bytes = sat_i64(stored_raw.len())
+    let new_bytes = sat_i64(stored_raw_len)
     let tag_opt = req.tag.clone()
     let force_tag = req.force_tag
     let now_ns = std.sys.Clock.wall().ns
@@ -1273,7 +1680,7 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
     let guard = lock_exclusive(dir)?
     let out: std.Result<(SaveResult, Vec<i64>), StoreError> = try {
         check_blobs_dir(dir)?
-        let idx = read_index(dir)?
+        let (_stat_key, idx) = take_index_locked(mut store, INDEX_MAX_BYTES)?
 
         if tag_opt is .Some(tag_name) {
             if !force_tag {
@@ -1414,19 +1821,21 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
                 }
             }
             if victim_ids.len() > 0u64 {
-                let kept_runs: Vec<RunRecord> = []
+                let old_runs = std.mem.take(mut idx.runs)
+                let kept_runs = Vec.with_capacity<RunRecord>(old_runs.len() - victim_ids.len())
                 let live_fps: Set<str> = Set.new()
-                for r in idx.runs {
+                for r in move old_runs {
                     if !victim_set.contains(r.id) {
                         live_fps.insert(r.query_fingerprint.clone())
-                        kept_runs.push(r.clone())
+                        kept_runs.push(move r)
                     }
                 }
                 idx.runs = kept_runs
-                let kept_queries: Vec<QueryRecord> = []
-                for q in idx.queries {
+                let old_queries = std.mem.take(mut idx.queries)
+                let kept_queries = Vec.with_capacity<QueryRecord>(old_queries.len())
+                for q in move old_queries {
                     if live_fps.contains(q.fingerprint) {
-                        kept_queries.push(q.clone())
+                        kept_queries.push(move q)
                     }
                 }
                 idx.queries = kept_queries
@@ -1440,8 +1849,12 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
         }
 
         // Write blob first, then atomically swap index.json.
-        write_atomic_0600(blob_path_of(dir, run_id), std.bytes.of_str(stored_raw).view_of())?
+        match redacted_raw {
+            .Some(s) => write_atomic_0600(blob_path_of(dir, run_id), s)?,
+            .None => write_atomic_0600(blob_path_of(dir, run_id), req.raw_input)?,
+        }
         write_atomic_0600(index_path_of(dir), serialized.view_of())?
+        cache_written_index(mut store, move idx)
 
         let sr = SaveResult {
             run_id: run_id,

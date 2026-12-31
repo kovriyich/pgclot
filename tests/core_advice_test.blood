@@ -275,7 +275,10 @@ test "HIGH-18: out-of-bounds parent_id and cte_def_node_id do not trap" {
     let p = analyze("[{\"Plan\":{\"Node Type\":\"CTE Scan\",\"CTE Name\":\"c\",\"Alias\":\"c\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Temp Written Blocks\":256}}]")?
     p.nodes[0].parent_rel = "Inner"
     p.nodes[0].parent_id = .Some(999u32)
-    p.nodes[0].cte_def_node_id = .Some(999u32)
+    let bx = p.nodes[0].take_or_init_details()
+    let sl = bx.view_of_mut()
+    sl[0u64].cte_def_node_id = .Some(999u32)
+    p.nodes[0].details = .Some(move bx)
     let a = pgclot_core.advice.evaluate_advice(p)
     assert count(a, "TEMP_DISK_SPILL") == 1u64
 }

@@ -35,22 +35,22 @@ priv fn same_buffers(s: pgclot_core.model.SummaryBuffers, b: pgclot_core.model.B
 test "buffers and io are cumulative and not multiplied by loops" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Nested Loop","Actual Total Time":100.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":1000,"Shared I/O Read Time":5.0,"Plans":[
         {"Node Type":"Index Scan","Parent Relationship":"Inner","Relation Name":"t","Index Name":"i","Actual Total Time":0.1,"Actual Rows":1,"Actual Loops":500,"Shared Hit Blocks":1000,"Shared I/O Read Time":5.0}]}}]"#)?
-    assert r.nodes[1].buffers_inclusive.shared_hit == 1000u64
-    assert approx(r.nodes[1].io_timing_inclusive_ms.shared_read, 5.0)
-    assert r.nodes[0].buffers_exclusive.shared_hit == 0u64
-    assert approx(r.nodes[1].io_timing_exclusive_ms.shared_read, 5.0)
+    assert r.nodes[1].buffers_inclusive().shared_hit == 1000u64
+    assert approx(r.nodes[1].io_timing_inclusive().shared_read, 5.0)
+    assert r.nodes[0].buffers_exclusive().shared_hit == 0u64
+    assert approx(r.nodes[1].io_timing_exclusive().shared_read, 5.0)
 }
 
 test "three level exclusive buffers and summary invariant" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":100,"Shared Read Blocks":18,"Plans":[
         {"Node Type":"Sort","Parent Relationship":"Outer","Actual Total Time":9.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":80,"Shared Read Blocks":18,"Plans":[
             {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":8.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":50,"Shared Read Blocks":10}]}]}}]"#)?
-    assert r.nodes[0].buffers_exclusive.shared_hit == 20u64
-    assert r.nodes[1].buffers_exclusive.shared_hit == 30u64
-    assert r.nodes[2].buffers_exclusive.shared_hit == 50u64
-    assert r.nodes[0].buffers_exclusive.shared_read == 0u64
-    assert r.nodes[1].buffers_exclusive.shared_read == 8u64
-    assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive)
+    assert r.nodes[0].buffers_exclusive().shared_hit == 20u64
+    assert r.nodes[1].buffers_exclusive().shared_hit == 30u64
+    assert r.nodes[2].buffers_exclusive().shared_hit == 50u64
+    assert r.nodes[0].buffers_exclusive().shared_read == 0u64
+    assert r.nodes[1].buffers_exclusive().shared_read == 8u64
+    assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive())
     assert approx(r.summary.buffers.shared_hit_ratio ?? 0.0, 100.0 / 118.0)
 }
 
@@ -67,24 +67,24 @@ test "shared hit ratio is none for zero reads and hits" {
 test "cte buffers and io are not double counted" {
     provide { std.sys.Host } {
         let r = fixture("06_cte_initplan_subplan.json")?
-        assert r.nodes[3].buffers_exclusive.shared_hit == 20u64
-        assert r.nodes[3].buffers_exclusive.shared_read == 0u64
-        assert r.nodes[3].buffers_exclusive.temp_written == 0u64
-        assert r.nodes[4].buffers_exclusive.shared_total() == 0u64
-        assert r.nodes[4].buffers_exclusive.temp_read == 256u64
-        assert r.nodes[4].buffers_exclusive.temp_written == 0u64
-        assert r.nodes[0].buffers_exclusive.total_blocks() == 0u64
+        assert r.nodes[3].buffers_exclusive().shared_hit == 20u64
+        assert r.nodes[3].buffers_exclusive().shared_read == 0u64
+        assert r.nodes[3].buffers_exclusive().temp_written == 0u64
+        assert r.nodes[4].buffers_exclusive().shared_total() == 0u64
+        assert r.nodes[4].buffers_exclusive().temp_read == 256u64
+        assert r.nodes[4].buffers_exclusive().temp_written == 0u64
+        assert r.nodes[0].buffers_exclusive().total_blocks() == 0u64
         assert r.summary.buffers.shared_read == 2045u64
-        assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive)
-        assert approx(r.nodes[1].io_timing_exclusive_ms.shared_read, 12.0)
-        assert approx(r.nodes[3].io_timing_exclusive_ms.shared_read, 0.0)
+        assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive())
+        assert approx(r.nodes[1].io_timing_exclusive().shared_read, 12.0)
+        assert approx(r.nodes[3].io_timing_exclusive().shared_read, 0.0)
         assert approx(r.summary.io_wall_ms, 12.0)
         assert r.summary.io_wall_ms <= r.summary.io_timing_ms.total_ms() + 0.000000001
-        assert r.nodes[16].buffers_exclusive.total_blocks() == 0u64
-        assert r.nodes[16].io_wall_ms == 0.0
+        assert r.nodes[16].buffers_exclusive().total_blocks() == 0u64
+        assert r.nodes[16].io_wall_ms() == 0.0
         // HIGH-8: #8 (orders) subtracts scalar InitPlan #6 (5 hit, 1 read)
-        assert r.nodes[8].buffers_exclusive.shared_hit == 35u64
-        assert r.nodes[8].buffers_exclusive.shared_read == 9u64
+        assert r.nodes[8].buffers_exclusive().shared_hit == 35u64
+        assert r.nodes[8].buffers_exclusive().shared_read == 9u64
     }
 }
 
@@ -92,7 +92,7 @@ test "cte io jitter keeps partial coverage" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Append","Actual Total Time":200.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":99.999,"Plans":[
         {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE c","CTE Name":"c","Relation Name":"t","Actual Total Time":50.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":100.000},
         {"Node Type":"CTE Scan","Parent Relationship":"Member","CTE Name":"c","Alias":"c","Actual Total Time":60.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":99.999}]}}]"#)?
-    assert approx(r.nodes[2].io_timing_exclusive_ms.total_ms(), 0.0)
+    assert approx(r.nodes[2].io_timing_exclusive().total_ms(), 0.0)
     assert approx(r.summary.io_wall_ms, 99.999)
     assert r.summary.io_wall_ms <= r.summary.io_timing_ms.total_ms() + 0.000000001
 }
@@ -100,9 +100,9 @@ test "cte io jitter keeps partial coverage" {
 test "parallel io wall time divides by participants" {
     provide { std.sys.Host } {
         let r = fixture("03_parallel_gather.json")?
-        assert r.nodes[2].parallel.effective_participants == 3u32
-        assert approx(r.nodes[2].io_timing_exclusive_ms.shared_read, 30.0)
-        assert approx(r.nodes[2].io_wall_ms, 10.0)
+        assert r.nodes[2].effective_participants() == 3u32
+        assert approx(r.nodes[2].io_timing_exclusive().shared_read, 30.0)
+        assert approx(r.nodes[2].io_wall_ms(), 10.0)
         assert approx(r.summary.io_timing_ms.shared_read, 30.0)
         assert approx(r.summary.io_wall_ms, 10.0)
     }
@@ -141,10 +141,10 @@ test "legacy and modern io timing flags with pg17 summary fields" {
 
 test "blcksz derived values and discard ratio" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"t","Actual Total Time":5.0,"Actual Rows":50,"Actual Loops":2,"Temp Written Blocks":128,"Temp Read Blocks":16,"Shared Read Blocks":2,"Rows Removed by Filter":200}}]"#)?
-    assert r.nodes[0].buffers_exclusive.temp_spill_bytes() == 1048576u64
+    assert r.nodes[0].buffers_exclusive().temp_spill_bytes() == 1048576u64
     assert r.summary.buffers.temp_spill_bytes == 1048576u64
-    assert r.nodes[0].buffers_exclusive.total_read_bytes() == 18u64 * 8192u64
-    assert r.nodes[0].buffers_exclusive.shared_total() == 2u64
+    assert r.nodes[0].buffers_exclusive().total_read_bytes() == 18u64 * 8192u64
+    assert r.nodes[0].buffers_exclusive().shared_total() == 2u64
     assert approx(pgclot_core.metrics.node_removed_filter_total(r.nodes[0]), 400.0)
     assert approx(pgclot_core.metrics.node_discard_ratio(r.nodes[0]), 400.0 / 500.0)
 }
@@ -155,7 +155,7 @@ test "bottleneck targets and estimate only ordering" {
         assert s.nodes[3].node_type == "Bitmap Index Scan"
         assert pgclot_core.metrics.bottleneck_target(s.nodes[3]) == "idx_events_status"
         assert pgclot_core.metrics.bottleneck_target(s.nodes[5]) == "events (idx_events_status)"
-        assert s.nodes[0].buffers_exclusive.temp_written == 512u64
+        assert s.nodes[0].buffers_exclusive().temp_written == 512u64
         let e = fixture("02_estimate_only.json")?
         assert !e.is_analyzed
         assert e.top_bottlenecks.len() == 2u64
@@ -174,9 +174,9 @@ test "bottleneck targets and estimate only ordering" {
 test "negative differences are clamped" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":10,"Shared I/O Read Time":1.0,"Plans":[
         {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":9.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":50,"Shared I/O Read Time":4.0}]}}]"#)?
-    assert r.nodes[0].buffers_exclusive.total_blocks() == 0u64
-    assert r.nodes[0].io_timing_exclusive_ms.total_ms() == 0.0
-    assert r.nodes[0].io_wall_ms == 0.0
+    assert r.nodes[0].buffers_exclusive().total_blocks() == 0u64
+    assert r.nodes[0].io_timing_exclusive().total_ms() == 0.0
+    assert r.nodes[0].io_wall_ms() == 0.0
 }
 
 test "all fixtures produce sane finite metrics" {
@@ -192,7 +192,7 @@ test "all fixtures produce sane finite metrics" {
             assert r.summary.node_count.to_u64() == r.nodes.len()
             assert r.summary.io_wall_ms == r.summary.io_wall_ms
             assert r.summary.io_wall_ms <= r.summary.io_timing_ms.total_ms() + 0.000000001
-            assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive)
+            assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive())
             assert r.top_bottlenecks.len() <= 10u64
             for n in r.nodes {
                 assert n.time.exclusive_ms >= 0.0
@@ -200,8 +200,8 @@ test "all fixtures produce sane finite metrics" {
                 assert n.time.time_pct <= 100.0
                 assert n.time.exclusive_ms == n.time.exclusive_ms
                 assert n.time.time_pct == n.time.time_pct
-                assert n.io_wall_ms == n.io_wall_ms
-                assert n.io_wall_ms >= 0.0
+                assert n.io_wall_ms() == n.io_wall_ms()
+                assert n.io_wall_ms() >= 0.0
             }
         }
         let big = fixture("07_partitions_250_nodes.json")?
@@ -225,9 +225,9 @@ priv fn chained_cte_json(root_io: str, extra: str) -> str {
 
 test "chained cte io does not leak into wall time" {
     let a = analyze(chained_cte_json("30.0", ""))?
-    assert a.nodes[2].cte_def_node_id == .Some(1u32)
-    assert a.nodes[2].io_timing_exclusive_ms.total_ms() == 0.0
-    assert approx(a.nodes[4].io_wall_ms, 10.0)
+    assert a.nodes[2].cte_def_node_id() == .Some(1u32)
+    assert a.nodes[2].io_timing_exclusive().total_ms() == 0.0
+    assert approx(a.nodes[4].io_wall_ms(), 10.0)
     assert approx(a.summary.io_wall_ms, 10.0)
     let extra = ",{\"Node Type\":\"CTE Scan\",\"Parent Relationship\":\"Member\",\"CTE Name\":\"b\",\"Alias\":\"b\",\"Actual Total Time\":30.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared I/O Read Time\":50.0}"
     let b = analyze(chained_cte_json("80.0", extra))?
@@ -239,15 +239,15 @@ test "HIGH-8: scalar initplan io timing is subtracted from referencing descendan
         {"Node Type":"Result","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 1 (returns $0)","Actual Total Time":3.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":10,"Shared I/O Read Time":2.5},
         {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"orders","Filter":"(user_id > $0)","Actual Total Time":10.0,"Actual Rows":10,"Actual Loops":1,"Shared Hit Blocks":40,"Shared I/O Read Time":7.0}]}}]"#)?
     assert approx(r.nodes[2].time.exclusive_ms, 7.0)
-    assert r.nodes[2].buffers_exclusive.shared_hit == 30u64
-    assert approx(r.nodes[2].io_timing_exclusive_ms.shared_read, 4.5)
-    assert approx(r.nodes[1].io_timing_exclusive_ms.shared_read, 2.5)
-    assert approx(r.nodes[0].io_timing_exclusive_ms.shared_read, 1.0)
+    assert r.nodes[2].buffers_exclusive().shared_hit == 30u64
+    assert approx(r.nodes[2].io_timing_exclusive().shared_read, 4.5)
+    assert approx(r.nodes[1].io_timing_exclusive().shared_read, 2.5)
+    assert approx(r.nodes[0].io_timing_exclusive().shared_read, 1.0)
     assert approx(r.summary.io_wall_ms, 8.0)
 }
 
 test "HIGH-11: negative io timing never produces negative summary io_wall_ms" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"t","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":-5.0}}]"#)?
     assert r.summary.io_wall_ms == 0.0
-    assert r.nodes[0].io_wall_ms == 0.0
+    assert r.nodes[0].io_wall_ms() == 0.0
 }

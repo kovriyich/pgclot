@@ -1,5 +1,7 @@
 namespace pgclot_core.diff
 
+priv const NO_PEER: u32 = 4294967295u32
+
 priv fn sat(a: u64, b: u64) -> u64 {
     std.u64.saturating_add(a, b)
 }
@@ -52,72 +54,33 @@ priv fn build_summary(
 // Advice diff
 // ---------------------------------------------------------------------------
 
-priv fn pair_key(
+priv fn write_advice_base_key(
+    mut kb: Vec<u8>,
+    a: pgclot_core.model.Advice,
     side_a: bool,
-    nid: u32,
-    peer_map: Vec<Option<u32>>,
-) -> str {
-    let idx = nid.to_u64()
-    if idx < peer_map.len() {
-        if peer_map[idx] is .Some(other) {
-            let out: str = "pair:"
-            let (x, y) = if side_a { (nid, other) } else { (other, nid) }
-            out.push_u64(x.to_u64())
-            out.push(":")
-            out.push_u64(y.to_u64())
-            return out
-        }
-    }
-    let out: str = if side_a { "unmatched_a:" } else { "unmatched_b:" }
-    out.push_u64(idx)
-    out
-}
-
-priv struct Keyed {
-    key: str,
-    adv: pgclot_core.model.AdviceRef,
-}
-
-priv fn build_keyed_from_advices(
-    advs: Vec<pgclot_core.model.Advice>,
-    side_a: bool,
-    peer_map: Vec<Option<u32>>,
-) -> Vec<Keyed> {
-    let out: Vec<Keyed> = std.Vec.with_capacity(advs.len())
-    let seen: std.BTreeMap<str, u64> = std.BTreeMap.new()
-    for a in advs {
-        let target: str = match a.node_id {
-            .None => "plan",
-            .Some(nid) => pair_key(side_a, nid, peer_map),
-        }
-        let key: str = a.code.clone()
-        key.push("|")
-        key.push(a.severity.as_str())
-        key.push("|")
-        key.push(target)
-        let occ = seen.get_cloned(key) ?? 0u64
-        seen.insert(key.clone(), occ + 1u64)
-        let full: str = key
-        full.push("#")
-        full.push_u64(occ)
-        out.push(Keyed {
-            key: full,
-            adv: pgclot_core.model.AdviceRef { code: a.code.clone(), severity: a.severity, node_id: a.node_id },
-        })
-    }
-    out
-}
-
-priv fn keyed_advices(
-    plan: pgclot_core.model.AnalysisResult,
-    side_a: bool,
-    peer_map: Vec<Option<u32>>,
-) -> Vec<Keyed> {
-    if plan.advices.len() > 0u64 {
-        build_keyed_from_advices(plan.advices, side_a, peer_map)
-    } else {
-        let computed = pgclot_core.advice.evaluate_advice(plan)
-        build_keyed_from_advices(computed, side_a, peer_map)
+    peer_map: [u32],
+) {
+    kb.clear()
+    kb.push_u32_le(a.code.len().to_u32())
+    kb.push_str(a.code)
+    kb.push_byte(a.severity.rank())
+    match a.node_id {
+        .None => kb.push_byte(0u8),
+        .Some(nid) => {
+            let idx = nid.to_u64()
+            if idx < peer_map.len() {
+                let other = peer_map[idx]
+                if other != NO_PEER {
+                    let (x, y) = if side_a { (nid, other) } else { (other, nid) }
+                    kb.push_byte(1u8)
+                    kb.push_u32_le(x)
+                    kb.push_u32_le(y)
+                    return
+                }
+            }
+            kb.push_byte(if side_a { 2u8 } else { 3u8 })
+            kb.push_u32_le(nid)
+        },
     }
 }
 
@@ -150,19 +113,119 @@ priv fn cmp_ref(a: pgclot_core.model.AdviceRef, b: pgclot_core.model.AdviceRef) 
     }
 }
 
-priv fn missing_from(src: Vec<Keyed>, other: Vec<Keyed>) -> Vec<pgclot_core.model.AdviceRef> {
-    let present: std.BTreeMap<str, bool> = std.BTreeMap.new()
-    for o in other {
-        present.insert(o.key.clone(), true)
+priv fn advices_to_sorted_refs(advs: Vec<pgclot_core.model.Advice>) -> Vec<pgclot_core.model.AdviceRef> {
+    let out: Vec<pgclot_core.model.AdviceRef> = std.Vec.with_capacity(advs.len())
+    for a in advs {
+        out.push(pgclot_core.model.AdviceRef {
+            code: a.code.clone(),
+            severity: a.severity,
+            node_id: a.node_id,
+        })
     }
-    let out: Vec<pgclot_core.model.AdviceRef> = []
-    for k in src {
-        if !present.contains(k.key) {
-            out.push(k.adv.clone())
+    out.sort_unstable_by { x, y => cmp_ref(x, y) }
+    out
+}
+
+priv fn diff_advice_lists(
+    advs_a: Vec<pgclot_core.model.Advice>,
+    advs_b: Vec<pgclot_core.model.Advice>,
+    na: u64,
+    nb: u64,
+    node_diffs: Vec<pgclot_core.model.NodeDiff>,
+) -> (Vec<pgclot_core.model.AdviceRef>, Vec<pgclot_core.model.AdviceRef>) {
+    if advs_a.len() == 0u64 && advs_b.len() == 0u64 {
+        return ([], [])
+    }
+    if advs_a.len() == 0u64 {
+        return (advices_to_sorted_refs(advs_b), [])
+    }
+    if advs_b.len() == 0u64 {
+        return ([], advices_to_sorted_refs(advs_a))
+    }
+
+    let a_to_b: Vec<u32> = std.Vec.filled(na, NO_PEER)
+    let b_to_a: Vec<u32> = std.Vec.filled(nb, NO_PEER)
+    let a2b = a_to_b.view_of_mut()
+    let b2a = b_to_a.view_of_mut()
+    let nds = node_diffs.view_of()
+    for i in 0..nds.len() {
+        if nds[i].node_a_id is .Some(aid) {
+            if nds[i].node_b_id is .Some(bid) {
+                let ai = aid.to_u64()
+                let bi = bid.to_u64()
+                if ai < a2b.len() {
+                    a2b[ai] = bid
+                }
+                if bi < b2a.len() {
+                    b2a[bi] = aid
+                }
+            }
         }
     }
-    out.sort_by { x, y => cmp_ref(x, y) }
-    out
+
+    // Single-map multiset diff keyed by base key (code, severity, peer_tag, peer_ids):
+    // counts[K] = (count_in_A, count_in_B).
+    let counts: std.Map<Vec<u8>, (u64, u64)> = std.Map.with_capacity(advs_a.len())
+    let kb: Vec<u8> = std.Vec.with_capacity(48u64)
+    let a_peer = a_to_b.view_of()
+    let b_peer = b_to_a.view_of()
+
+    for a in advs_a {
+        write_advice_base_key(mut kb, a, true, a_peer)
+        match counts.index_of_slice_opt(kb.view_of()) {
+            .Some(slot) => {
+                let prev = counts.values_view()[slot].0
+                counts.with_value_mut(slot) { v => v.0 = prev + 1u64 }
+            },
+            .None => counts.insert(kb.clone(), (1u64, 0u64)),
+        }
+    }
+
+    let added: Vec<pgclot_core.model.AdviceRef> = []
+    for b in advs_b {
+        write_advice_base_key(mut kb, b, false, b_peer)
+        match counts.index_of_slice_opt(kb.view_of()) {
+            .Some(slot) => {
+                let cur = counts.values_view()[slot]
+                counts.with_value_mut(slot) { v => v.1 = cur.1 + 1u64 }
+                if cur.1 >= cur.0 {
+                    added.push(pgclot_core.model.AdviceRef {
+                        code: b.code.clone(),
+                        severity: b.severity,
+                        node_id: b.node_id,
+                    })
+                }
+            },
+            .None => {
+                added.push(pgclot_core.model.AdviceRef {
+                    code: b.code.clone(),
+                    severity: b.severity,
+                    node_id: b.node_id,
+                })
+            },
+        }
+    }
+
+    let resolved: Vec<pgclot_core.model.AdviceRef> = []
+    for a in advs_a {
+        write_advice_base_key(mut kb, a, true, a_peer)
+        if counts.index_of_slice_opt(kb.view_of()) is .Some(slot) {
+            let rem_b = counts.values_view()[slot].1
+            if rem_b > 0u64 {
+                counts.with_value_mut(slot) { v => v.1 = rem_b - 1u64 }
+            } else {
+                resolved.push(pgclot_core.model.AdviceRef {
+                    code: a.code.clone(),
+                    severity: a.severity,
+                    node_id: a.node_id,
+                })
+            }
+        }
+    }
+
+    added.sort_unstable_by { x, y => cmp_ref(x, y) }
+    resolved.sort_unstable_by { x, y => cmp_ref(x, y) }
+    (added, resolved)
 }
 
 // ---------------------------------------------------------------------------
@@ -220,12 +283,13 @@ priv fn estimate_verdict(sum: pgclot_core.model.DiffSummary) -> pgclot_core.mode
     }
 }
 
-pub fn diff_plans(
+priv fn diff_plans_inner(
     plan_a: pgclot_core.model.AnalysisResult,
     ref_a: str,
     plan_b: pgclot_core.model.AnalysisResult,
     ref_b: str,
     opts: pgclot_core.model.DiffOptions,
+    clone_nodes: bool,
 ) -> pgclot_core.model.DiffResult {
     let mode: pgclot_core.model.DiffMode = if plan_a.is_analyzed && plan_b.is_analyzed {
         .Analyzed
@@ -237,26 +301,21 @@ pub fn diff_plans(
     let added: Vec<pgclot_core.model.AdviceRef> = []
     let resolved: Vec<pgclot_core.model.AdviceRef> = []
     if mode == .Analyzed {
-        let a_to_b: Vec<Option<u32>> = std.Vec.filled(plan_a.nodes.len(), .None)
-        let b_to_a: Vec<Option<u32>> = std.Vec.filled(plan_b.nodes.len(), .None)
-        for d in m.node_diffs {
-            if d.node_a_id is .Some(aid) {
-                if d.node_b_id is .Some(bid) {
-                    let ai = aid.to_u64()
-                    let bi = bid.to_u64()
-                    if ai < a_to_b.len() {
-                        a_to_b[ai] = .Some(bid)
-                    }
-                    if bi < b_to_a.len() {
-                        b_to_a[bi] = .Some(aid)
-                    }
-                }
-            }
+        let (a_out, r_out) = if plan_a.advices.len() > 0u64 && plan_b.advices.len() > 0u64 {
+            diff_advice_lists(plan_a.advices, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        } else if plan_a.advices.len() > 0u64 {
+            let computed_b = pgclot_core.advice.evaluate_advice(plan_b)
+            diff_advice_lists(plan_a.advices, computed_b, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        } else if plan_b.advices.len() > 0u64 {
+            let computed_a = pgclot_core.advice.evaluate_advice(plan_a)
+            diff_advice_lists(computed_a, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        } else {
+            let computed_a = pgclot_core.advice.evaluate_advice(plan_a)
+            let computed_b = pgclot_core.advice.evaluate_advice(plan_b)
+            diff_advice_lists(computed_a, computed_b, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
         }
-        let ka = keyed_advices(plan_a, true, a_to_b)
-        let kb = keyed_advices(plan_b, false, b_to_a)
-        added = missing_from(kb, ka)
-        resolved = missing_from(ka, kb)
+        added = a_out
+        resolved = r_out
     }
     let verdict = if mode == .Analyzed {
         analyzed_verdict(plan_a, plan_b, sum, added, resolved, opts)
@@ -268,6 +327,8 @@ pub fn diff_plans(
         regressions,
         shape_changes,
     } = move m
+    let empty_a: Vec<pgclot_core.model.PlanNode> = []
+    let empty_b: Vec<pgclot_core.model.PlanNode> = []
     pgclot_core.model.DiffResult {
         schema_version: pgclot_core.model.SCHEMA_VERSION,
         kind: "diff",
@@ -284,7 +345,109 @@ pub fn diff_plans(
         advice_resolved: resolved,
         regressions,
         node_diffs,
-        plan_a_nodes: plan_a.nodes.clone(),
-        plan_b_nodes: plan_b.nodes.clone(),
+        plan_a_nodes: if clone_nodes { plan_a.nodes.clone() } else { empty_a },
+        plan_b_nodes: if clone_nodes { plan_b.nodes.clone() } else { empty_b },
+    }
+}
+
+pub fn diff_plans(
+    plan_a: pgclot_core.model.AnalysisResult,
+    ref_a: str,
+    plan_b: pgclot_core.model.AnalysisResult,
+    ref_b: str,
+    opts: pgclot_core.model.DiffOptions,
+) -> pgclot_core.model.DiffResult {
+    diff_plans_inner(plan_a, ref_a, plan_b, ref_b, opts, true)
+}
+
+pub fn diff_plans_no_nodes(
+    plan_a: pgclot_core.model.AnalysisResult,
+    ref_a: str,
+    plan_b: pgclot_core.model.AnalysisResult,
+    ref_b: str,
+    opts: pgclot_core.model.DiffOptions,
+) -> pgclot_core.model.DiffResult {
+    diff_plans_inner(plan_a, ref_a, plan_b, ref_b, opts, false)
+}
+
+// Zero-clone owned diff: moves `plan_a.nodes`/`plan_b.nodes` into `DiffResult` when
+// `keep_nodes || mode == .Estimate`, or drops them immediately otherwise.
+pub fn diff_plans_owned(
+    move plan_a: pgclot_core.model.AnalysisResult,
+    ref_a: str,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    ref_b: str,
+    opts: pgclot_core.model.DiffOptions,
+    keep_nodes: bool,
+) -> pgclot_core.model.DiffResult {
+    let mode: pgclot_core.model.DiffMode = if plan_a.is_analyzed && plan_b.is_analyzed {
+        .Analyzed
+    } else {
+        .Estimate
+    }
+    let sum = build_summary(plan_a.summary, plan_b.summary)
+    let m = pgclot_core.diff_match.match_plans(plan_a, plan_b, opts, mode)
+    let added: Vec<pgclot_core.model.AdviceRef> = []
+    let resolved: Vec<pgclot_core.model.AdviceRef> = []
+    if mode == .Analyzed {
+        let (a_out, r_out) = if plan_a.advices.len() > 0u64 && plan_b.advices.len() > 0u64 {
+            diff_advice_lists(plan_a.advices, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        } else if plan_a.advices.len() > 0u64 {
+            let computed_b = pgclot_core.advice.evaluate_advice(plan_b)
+            diff_advice_lists(plan_a.advices, computed_b, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        } else if plan_b.advices.len() > 0u64 {
+            let computed_a = pgclot_core.advice.evaluate_advice(plan_a)
+            diff_advice_lists(computed_a, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        } else {
+            let computed_a = pgclot_core.advice.evaluate_advice(plan_a)
+            let computed_b = pgclot_core.advice.evaluate_advice(plan_b)
+            diff_advice_lists(computed_a, computed_b, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
+        }
+        added = a_out
+        resolved = r_out
+    }
+    let verdict = if mode == .Analyzed {
+        analyzed_verdict(plan_a, plan_b, sum, added, resolved, opts)
+    } else {
+        estimate_verdict(sum)
+    }
+    let pgclot_core.diff_match.MatchResult {
+        node_diffs,
+        regressions,
+        shape_changes,
+    } = move m
+    let pgclot_core.model.AnalysisResult {
+        redacted: red_a,
+        summary: sum_a,
+        nodes: nodes_a,
+        ..
+    } = move plan_a
+    let pgclot_core.model.AnalysisResult {
+        redacted: red_b,
+        summary: sum_b,
+        nodes: nodes_b,
+        ..
+    } = move plan_b
+    let need_nodes = keep_nodes || mode == .Estimate
+    let empty_a: Vec<pgclot_core.model.PlanNode> = []
+    let empty_b: Vec<pgclot_core.model.PlanNode> = []
+    pgclot_core.model.DiffResult {
+        schema_version: pgclot_core.model.SCHEMA_VERSION,
+        kind: "diff",
+        diff_mode: mode,
+        verdict,
+        redacted: red_a || red_b,
+        truncated: false,
+        omitted_nodes: 0u32,
+        a: pgclot_core.model.DiffPlanRef { ref_name: ref_a.clone(), summary: sum_a },
+        b: pgclot_core.model.DiffPlanRef { ref_name: ref_b.clone(), summary: sum_b },
+        diff_summary: sum,
+        shape_changes,
+        advice_added: added,
+        advice_resolved: resolved,
+        regressions,
+        node_diffs,
+        plan_a_nodes: if need_nodes { nodes_a } else { empty_a },
+        plan_b_nodes: if need_nodes { nodes_b } else { empty_b },
     }
 }

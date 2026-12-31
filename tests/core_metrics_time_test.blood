@@ -48,8 +48,8 @@ test "never executed nodes are zeroed and keep exact attribution" {
         assert n.rows.skew_factor == .None
         assert n.rows.skew_dir == .None
         assert n.attribution == .Some(.Exact)
-        assert n.buffers_inclusive.total_blocks() == 0u64
-        assert n.parallel.effective_participants == 1u32
+        assert n.buffers_inclusive().total_blocks() == 0u64
+        assert n.effective_participants() == 1u32
     }
 }
 
@@ -65,7 +65,7 @@ test "estimate only plan has no attribution skew or time" {
             assert n.time.inclusive_ms == 0.0
             assert n.time.exclusive_ms == 0.0
             assert n.time.time_pct == 0.0
-            assert n.parallel.effective_participants == 1u32
+            assert n.effective_participants() == 1u32
         }
     }
 }
@@ -75,13 +75,13 @@ test "parallel gather with leader participation" {
         let t = fixture_tree("03_parallel_gather.json")?
         let n = t.nodes[2]
         assert t.links[2].parallel_workers_ctx == 2u32
-        assert n.parallel.effective_participants == 3u32
+        assert n.effective_participants() == 3u32
         assert approx(n.time.worker_cpu_ms, 36.0)
         assert approx(n.time.inclusive_ms, 12.0)
-        assert n.parallel.max_worker_ms.is_some()
-        assert approx(n.parallel.max_worker_ms ?? 0.0, 11.7)
+        assert n.max_worker_ms().is_some()
+        assert approx(n.max_worker_ms() ?? 0.0, 11.7)
         assert t.links[1].parallel_workers_ctx == 0u32
-        assert t.nodes[1].parallel.effective_participants == 1u32
+        assert t.nodes[1].effective_participants() == 1u32
         assert approx(t.nodes[1].time.exclusive_ms, 2.0)
         assert approx(t.nodes[4].time.inclusive_ms, 4.0)
         assert approx(t.nodes[3].time.exclusive_ms, 1.0)
@@ -117,33 +117,33 @@ test "parallel edge cases from fixture" {
     provide { std.sys.Host } {
         let t = fixture_tree("04_parallel_edge_cases.json")?
         assert t.links[2].parallel_workers_ctx == 0u32
-        assert t.nodes[2].parallel.effective_participants == 1u32
-        assert t.nodes[4].parallel.effective_participants == 2u32
+        assert t.nodes[2].effective_participants() == 1u32
+        assert t.nodes[4].effective_participants() == 2u32
         assert approx(t.nodes[4].time.inclusive_ms, 5.0)
         assert approx(t.nodes[4].time.exclusive_ms, 3.0)
-        assert t.nodes[5].parallel.effective_participants == 2u32
+        assert t.nodes[5].effective_participants() == 2u32
         assert approx(t.nodes[5].time.inclusive_ms, 2.0)
-        assert t.nodes[7].parallel.effective_participants == 1u32
+        assert t.nodes[7].effective_participants() == 1u32
     }
 }
 
 test "single copy fallback and initplan under gather" {
     let a = tree_of(r#"[{"Plan":{"Node Type":"Gather","Single Copy":true,"Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":10}]}}]"#)?
-    assert a.nodes[1].parallel.effective_participants == 1u32
+    assert a.nodes[1].effective_participants() == 1u32
     let b = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":300}]}}]"#)?
-    assert b.nodes[1].parallel.effective_participants == 3u32
+    assert b.nodes[1].effective_participants() == 3u32
     let c = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":4,"Actual Total Time":50.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":5},
         {"Node Type":"Result","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 1 (returns $0)","Actual Total Time":0.5,"Actual Rows":1,"Actual Loops":500},
         {"Node Type":"Result","Parent Relationship":"SubPlan","Subplan Name":"SubPlan 1","Actual Total Time":0.25,"Actual Rows":1,"Actual Loops":500}]}}]"#)?
     assert c.links[1].parallel_workers_ctx == 4u32
     assert c.links[2].parallel_workers_ctx == 0u32
-    assert c.nodes[2].parallel.effective_participants == 1u32
+    assert c.nodes[2].effective_participants() == 1u32
     assert approx(c.nodes[2].time.inclusive_ms, 250.0)
     assert c.links[3].parallel_workers_ctx == 0u32
-    assert c.nodes[3].parallel.effective_participants == 1u32
+    assert c.nodes[3].effective_participants() == 1u32
     assert approx(c.nodes[3].time.inclusive_ms, 125.0)
 }
 
@@ -151,9 +151,9 @@ test "cpu subtraction inside gather" {
     provide { std.sys.Host } {
         let t = fixture_tree("05_nested_loop_and_parallel_nl.json")?
         assert contains_id(t.links[5].subtracted_child_ids, 6u32)
-        assert t.nodes[5].parallel.effective_participants == 3u32
+        assert t.nodes[5].effective_participants() == 3u32
         assert approx(t.nodes[5].time.exclusive_ms, 6.0)
-        assert t.nodes[4].parallel.effective_participants == 3u32
+        assert t.nodes[4].effective_participants() == 3u32
         assert approx(t.nodes[4].time.exclusive_ms, 3.0)
         assert approx(t.nodes[3].time.exclusive_ms, 6.0)
         assert approx(t.nodes[1].time.exclusive_ms, 5.0)
@@ -165,8 +165,8 @@ test "cte initplan is subtracted once in the first cte scan" {
         let t = fixture_tree("06_cte_initplan_subplan.json")?
         assert t.cte_initplan_ids.len() == 1u64
         assert t.cte_initplan_ids[0] == 1u32
-        assert t.nodes[3].cte_def_node_id == .Some(1u32)
-        assert t.nodes[4].cte_def_node_id == .Some(1u32)
+        assert t.nodes[3].cte_def_node_id() == .Some(1u32)
+        assert t.nodes[4].cte_def_node_id() == .Some(1u32)
         assert t.links[3].cte_subtract_def_id == .Some(1u32)
         assert t.links[4].cte_subtract_def_id == .None
         assert !contains_id(t.links[0].subtracted_child_ids, 1u32)
@@ -208,8 +208,8 @@ test "cte names resolve through the lexical scope stack" {
             {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Relation Name":"b","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
             {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1}]}]}}]"#)?
     assert sib.nodes[2].node_type == "Seq Scan"
-    assert sib.nodes[3].cte_def_node_id == .Some(2u32)
-    assert sib.nodes[6].cte_def_node_id == .Some(5u32)
+    assert sib.nodes[3].cte_def_node_id() == .Some(2u32)
+    assert sib.nodes[6].cte_def_node_id() == .Some(5u32)
     assert sib.links[3].cte_subtract_def_id == .Some(2u32)
     assert sib.links[6].cte_subtract_def_id == .Some(5u32)
     assert sib.cte_initplan_ids.len() == 2u64
@@ -219,8 +219,8 @@ test "cte names resolve through the lexical scope stack" {
         {"Node Type":"Subquery Scan","Parent Relationship":"Member","Actual Total Time":40.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
             {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Relation Name":"inner_t","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1},
             {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1}]}]}}]"#)?
-    assert sh.nodes[2].cte_def_node_id == .Some(1u32)
-    assert sh.nodes[5].cte_def_node_id == .Some(4u32)
+    assert sh.nodes[2].cte_def_node_id() == .Some(1u32)
+    assert sh.nodes[5].cte_def_node_id() == .Some(4u32)
 }
 
 test "param matching respects token boundaries and literals" {
@@ -270,12 +270,12 @@ test "pg18 fractional rows scale by loops" {
 test "participants saturate instead of trapping" {
     let a = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":4294967295,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":2}]}}]"#)?
-    assert a.nodes[1].parallel.effective_participants == 2u32
+    assert a.nodes[1].effective_participants() == 2u32
     assert approx(a.nodes[1].time.inclusive_ms, 4.0)
     let b = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":5,
          "Workers":[{"Worker Number":0,"Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":18446744073709551615},{"Worker Number":1,"Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":18446744073709551615}]}]}}]"#)?
-    assert b.nodes[1].parallel.effective_participants == 2u32
+    assert b.nodes[1].effective_participants() == 2u32
 }
 
 test "self-shadowing cte body resolves to the outer definition" {
@@ -285,8 +285,8 @@ test "self-shadowing cte body resolves to the outer definition" {
             {"Node Type":"CTE Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE x","CTE Name":"x","Alias":"x","Actual Total Time":60.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":60},
             {"Node Type":"CTE Scan","Parent Relationship":"Outer","CTE Name":"x","Alias":"x","Actual Total Time":80.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":80}]}]}}]"#
     let t = tree_of(js)?
-    assert t.nodes[3].cte_def_node_id == .Some(1u32)
-    assert t.nodes[4].cte_def_node_id == .Some(3u32)
+    assert t.nodes[3].cte_def_node_id() == .Some(1u32)
+    assert t.nodes[4].cte_def_node_id() == .Some(3u32)
     assert t.links[3].cte_subtract_def_id == .Some(1u32)
     assert t.links[4].cte_subtract_def_id == .Some(3u32)
     assert approx(t.nodes[3].time.exclusive_ms, 10.0)
@@ -294,8 +294,8 @@ test "self-shadowing cte body resolves to the outer definition" {
     assert approx(t.nodes[2].time.exclusive_ms, 10.0)
     assert t.cte_initplan_ids.len() == 2u64
     let r = pgclot_core.metrics.compute_metrics(parse(js)?)
-    assert r.nodes[3].buffers_exclusive.shared_hit == 10u64
-    assert r.nodes[4].buffers_exclusive.shared_hit == 20u64
+    assert r.nodes[3].buffers_exclusive().shared_hit == 10u64
+    assert r.nodes[4].buffers_exclusive().shared_hit == 20u64
 }
 
 test "nested initplan subtrees are not descendants" {
@@ -332,9 +332,9 @@ test "HIGH-9: cte materialization attributed to inner CTE Scan that covers buffe
     assert approx(t.nodes[2].time.exclusive_ms, 2.0)
     assert approx(t.nodes[4].time.exclusive_ms, 5.0)
     let r = pgclot_core.metrics.compute_metrics(parse(js)?)
-    assert r.nodes[2].buffers_exclusive.shared_read == 0u64
-    assert r.nodes[4].buffers_exclusive.shared_read == 0u64
-    assert r.nodes[1].buffers_exclusive.shared_read == 2000u64
+    assert r.nodes[2].buffers_exclusive().shared_read == 0u64
+    assert r.nodes[4].buffers_exclusive().shared_read == 0u64
+    assert r.nodes[1].buffers_exclusive().shared_read == 2000u64
 }
 
 test "HIGH-9: cte materialization works without BUFFERS using inclusive time" {
@@ -355,7 +355,168 @@ test "Low #7: cte subplan name strips trailing parenthesized suffix" {
         {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE my_cte (returns $0)","Relation Name":"t","Actual Total Time":20.0,"Actual Rows":1,"Actual Loops":1},
         {"Node Type":"CTE Scan","Parent Relationship":"Member","CTE Name":"my_cte","Alias":"my_cte","Actual Total Time":25.0,"Actual Rows":1,"Actual Loops":1}]}}]"#
     let t = tree_of(js)?
-    assert t.nodes[2].cte_def_node_id == .Some(1u32)
+    assert t.nodes[2].cte_def_node_id() == .Some(1u32)
     assert t.links[2].cte_subtract_def_id == .Some(1u32)
     assert approx(t.nodes[2].time.exclusive_ms, 5.0)
+}
+
+test "P2 #2: compute_metrics_from_flat handles empty and CSR-mismatched inputs without trapping" {
+    let empty_nodes: Vec<pgclot_core.model.PlanNode> = []
+    let empty_pool: Vec<u32> = []
+    let empty_start: Vec<u32> = []
+    let empty_len: Vec<u32> = []
+    let empty_triggers: Vec<pgclot_core.model.TriggerInfo> = []
+    let empty_settings: Vec<(str, str)> = []
+    let empty_flat = pgclot_core.parse_json.FlatParsedPlan {
+        input_format: "json",
+        nodes: empty_nodes,
+        child_pool: empty_pool,
+        child_start: empty_start,
+        child_len: empty_len,
+        has_actual: true,
+        planning_time_ms: .None,
+        execution_time_ms: .None,
+        query_identifier: .None,
+        planning_memory_used_kb: .None,
+        planning_memory_allocated_kb: .None,
+        serialization: .None,
+        triggers: empty_triggers,
+        jit: .None,
+        settings: empty_settings,
+        has_buffers: false,
+        has_io_timing: false,
+    }
+    let res_empty = pgclot_core.metrics.compute_metrics_from_flat(move empty_flat, .None)
+    assert res_empty.nodes.len() == 0u64
+    assert res_empty.summary.node_count == 0u32
+    assert res_empty.top_bottlenecks.len() == 0u64
+
+    // CSR-mismatched lengths (nodes.len() == 2, child_start/child_len empty)
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+    let valid_flat = pgclot_core.parse_json.parse_explain_json_flat(
+        r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[{"Node Type":"Seq Scan","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":1}]}}]"#,
+        opts,
+    )?
+    let bad_len_flat = pgclot_core.parse_json.FlatParsedPlan {
+        input_format: valid_flat.input_format,
+        nodes: valid_flat.nodes,
+        child_pool: [999u32],
+        child_start: [],
+        child_len: [],
+        has_actual: true,
+        planning_time_ms: .None,
+        execution_time_ms: .Some(5.0),
+        query_identifier: .None,
+        planning_memory_used_kb: .None,
+        planning_memory_allocated_kb: .None,
+        serialization: .None,
+        triggers: [],
+        jit: .None,
+        settings: [],
+        has_buffers: false,
+        has_io_timing: false,
+    }
+    let res_bad_len = pgclot_core.metrics.compute_metrics_from_flat(move bad_len_flat, .None)
+    assert res_bad_len.nodes.len() == 2u64
+
+    // Out-of-bounds CSR slice + out-of-range child ID
+    let valid_flat2 = pgclot_core.parse_json.parse_explain_json_flat(
+        r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[{"Node Type":"Seq Scan","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":1}]}}]"#,
+        opts,
+    )?
+    let bad_slice_flat = pgclot_core.parse_json.FlatParsedPlan {
+        input_format: valid_flat2.input_format,
+        nodes: valid_flat2.nodes,
+        child_pool: [999u32],
+        child_start: [99u32, 0u32],
+        child_len: [5u32, 1u32],
+        has_actual: true,
+        planning_time_ms: .None,
+        execution_time_ms: .Some(5.0),
+        query_identifier: .None,
+        planning_memory_used_kb: .None,
+        planning_memory_allocated_kb: .None,
+        serialization: .None,
+        triggers: [],
+        jit: .None,
+        settings: [],
+        has_buffers: false,
+        has_io_timing: false,
+    }
+    let res_bad_slice = pgclot_core.metrics.compute_metrics_from_flat(move bad_slice_flat, .None)
+    assert res_bad_slice.nodes.len() == 2u64
+
+    // Branching cyclic CSR with CTE InitPlan (count=30, child_pool=[0,0,1]) must terminate in O(N)
+    let cte_flat = pgclot_core.parse_json.parse_explain_json_flat(
+        r#"[{"Plan":{"Node Type":"Append","Actual Total Time":10.0,"Actual Rows":1,"Actual Loops":1,"Plans":[{"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE c","Relation Name":"t","Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1},{"Node Type":"CTE Scan","Parent Relationship":"Member","CTE Name":"c","Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1}]}}]"#,
+        opts,
+    )?
+    let cyc_nodes = cte_flat.nodes
+    while cyc_nodes.len() < 30u64 {
+        cyc_nodes.push(cyc_nodes[2].clone())
+    }
+    let cyc_starts: Vec<u32> = std.Vec.filled(30u64, 0u32)
+    let cyc_lens: Vec<u32> = std.Vec.filled(30u64, 0u32)
+    cyc_lens[0] = 3u32
+    let cyc_flat = pgclot_core.parse_json.FlatParsedPlan {
+        input_format: "json",
+        nodes: cyc_nodes,
+        child_pool: [0u32, 0u32, 1u32],
+        child_start: cyc_starts,
+        child_len: cyc_lens,
+        has_actual: true,
+        planning_time_ms: .None,
+        execution_time_ms: .Some(10.0),
+        query_identifier: .None,
+        planning_memory_used_kb: .None,
+        planning_memory_allocated_kb: .None,
+        serialization: .None,
+        triggers: [],
+        jit: .None,
+        settings: [],
+        has_buffers: false,
+        has_io_timing: false,
+    }
+    let res_cyc = pgclot_core.metrics.compute_metrics_from_flat(move cyc_flat, .None)
+    assert res_cyc.nodes.len() == 30u64
+}
+
+test "P2 #3: 1e308 * 10 overflow never produces NaN or Inf in exclusive_ms, time_pct, or budget JSON" {
+    let js = r#"[{"Plan":{"Node Type":"Limit","Actual Total Time":1e308,"Actual Rows":1e308,"Actual Loops":10,"Plan Rows":1,"Plans":[{"Node Type":"Seq Scan","Relation Name":"t","Actual Total Time":1e308,"Actual Rows":1e308,"Actual Loops":10,"Plan Rows":1}]}}]"#
+    let res = pgclot_core.analyze_input(js, pgclot_core.AnalyzeOptions.default())?
+    assert res.nodes.len() == 2u64
+    for nd in res.nodes {
+        assert std.f64.is_finite(nd.time.inclusive_ms)
+        assert std.f64.is_finite(nd.time.exclusive_ms)
+        assert std.f64.is_finite(nd.time.worker_cpu_ms)
+        assert std.f64.is_finite(nd.time.time_pct)
+        assert std.f64.is_finite(nd.time.inclusive_time_pct)
+        assert nd.time.time_pct >= 0.0 && nd.time.time_pct <= 100.0
+        assert nd.time.inclusive_time_pct >= 0.0 && nd.time.inclusive_time_pct <= 100.0
+        assert std.f64.is_finite(nd.rows.actual_total)
+        if nd.rows.skew_factor is .Some(sk) {
+            assert std.f64.is_finite(sk)
+        }
+    }
+    // Budget JSON Top-K serialization stays valid and NaN-free even if a caller injects NaN
+    let nan_plan = res.clone()
+    nan_plan.nodes[0].time.exclusive_ms = std.f64.NAN
+    let budgeted = pgclot_core.budget_json.serialize_analysis_json(nan_plan, .Some(512u64))?
+    assert !budgeted.contains("NaN")
+    assert !budgeted.contains("Infinity")
+    assert budgeted.starts_with("{") && budgeted.ends_with("}")
+}
+
+test "Minor residual: parallel.max_worker_ms clamps 1e308 * 10 worker overflow to finite" {
+    let js = r#"[{"Plan":{"Node Type":"Gather","Workers Planned":2,"Workers Launched":2,"Actual Total Time":10.0,"Actual Rows":100,"Actual Loops":1,"Plans":[{"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Parallel Aware":true,"Actual Total Time":10.0,"Actual Rows":50,"Actual Loops":10,"Workers":[{"Worker Number":0,"Actual Total Time":1e308,"Actual Loops":10},{"Worker Number":1,"Actual Total Time":5.0,"Actual Loops":2}]}]}}]"#
+    let res = pgclot_core.analyze_input(js, pgclot_core.AnalyzeOptions.default())?
+    assert res.nodes.len() == 2u64
+    let mw = res.nodes[1].max_worker_ms()
+    assert mw.is_some()
+    let mw_val = mw ?? -1.0
+    assert std.f64.is_finite(mw_val)
+    assert mw_val >= 0.0
+    let out_json = pgclot_core.budget_json.serialize_analysis_json(res, .None)?
+    assert !out_json.contains("Infinity")
+    assert !out_json.contains("NaN")
 }

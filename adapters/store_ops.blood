@@ -209,21 +209,28 @@ priv fn cmp_str_asc(a: str, b: str) -> Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-priv fn cmp_run_desc(a: pgclot.adapters.store.RunRecord, b: pgclot.adapters.store.RunRecord) -> Ordering {
-    if a.created_at_ns > b.created_at_ns {
+priv fn cmp_run_key_desc(a_ts: i64, a_id: i64, b_ts: i64, b_id: i64) -> Ordering {
+    if a_ts > b_ts {
         .Less
-    } else if a.created_at_ns < b.created_at_ns {
+    } else if a_ts < b_ts {
         .Greater
-    } else if a.id > b.id {
+    } else if a_id > b_id {
         .Less
-    } else if a.id < b.id {
+    } else if a_id < b_id {
         .Greater
     } else {
         .Equal
     }
 }
 
-priv fn cmp_run_asc(a: pgclot.adapters.store.RunRecord, b: pgclot.adapters.store.RunRecord) -> Ordering {
+@derive(Copy)
+priv struct PruneRunKey {
+    id: i64,
+    created_at_ns: i64,
+    raw_bytes: i64,
+}
+
+priv fn cmp_prune_key_asc(a: PruneRunKey, b: PruneRunKey) -> Ordering {
     if a.created_at_ns < b.created_at_ns {
         .Less
     } else if a.created_at_ns > b.created_at_ns {
@@ -333,27 +340,74 @@ priv fn tag_lookup_in_index(idx: pgclot.adapters.store.Index, fp: str, tag: str)
 }
 
 priv fn ordered_run_in_index(idx: pgclot.adapters.store.Index, fp_filter: Option<str>, offset: u64, what: str) -> i64 fails { pgclot.adapters.store.StoreError } {
-    let filtered: Vec<pgclot.adapters.store.RunRecord> = []
-    if fp_filter is .Some(fp) {
-        let resolved = resolve_fp_prefix_in_index(idx, fp)?
-        let .Some(full_fp) = resolved else {
-            fail not_found("no '${what}' run in history")
+    let target_fp: Option<str> = match fp_filter {
+        .Some(fp) => {
+            let resolved = resolve_fp_prefix_in_index(idx, fp)?
+            let .Some(full_fp) = resolved else {
+                fail not_found("no '${what}' run in history")
+            }
+            .Some(full_fp)
+        },
+        .None => .None,
+    }
+    // O(N) zero-clone top-1 / top-2 selection for `latest` (offset 0) and `prev` (offset 1).
+    let has0 = false
+    let ts0 = 0i64
+    let id0 = 0i64
+    let has1 = false
+    let ts1 = 0i64
+    let id1 = 0i64
+    for r in idx.runs {
+        let ok = match target_fp {
+            .Some(f) => r.query_fingerprint == f,
+            .None => true,
         }
-        for r in idx.runs {
-            if r.query_fingerprint == full_fp {
-                filtered.push(r.clone())
+        if ok {
+            if !has0 || cmp_run_key_desc(r.created_at_ns, r.id, ts0, id0) == .Less {
+                if has0 {
+                    has1 = true
+                    ts1 = ts0
+                    id1 = id0
+                }
+                has0 = true
+                ts0 = r.created_at_ns
+                id0 = r.id
+            } else if offset >= 1u64 && (!has1 || cmp_run_key_desc(r.created_at_ns, r.id, ts1, id1) == .Less) {
+                has1 = true
+                ts1 = r.created_at_ns
+                id1 = r.id
             }
         }
-    } else {
-        for r in idx.runs {
-            filtered.push(r.clone())
-        }
     }
-    if filtered.len() <= offset {
+    if offset == 0u64 {
+        if !has0 {
+            fail not_found("no '${what}' run in history")
+        }
+        return id0
+    }
+    if offset == 1u64 {
+        if !has1 {
+            fail not_found("no '${what}' run in history")
+        }
+        return id1
+    }
+    let indices: Vec<u64> = []
+    let i = 0u64
+    while i < idx.runs.len() {
+        let ok = match target_fp {
+            .Some(f) => idx.runs[i].query_fingerprint == f,
+            .None => true,
+        }
+        if ok {
+            indices.push(i)
+        }
+        i += 1u64
+    }
+    if indices.len() <= offset {
         fail not_found("no '${what}' run in history")
     }
-    filtered.sort_by(cmp_run_desc)
-    filtered[offset].id
+    indices.sort_by { a, b => cmp_run_key_desc(idx.runs[a].created_at_ns, idx.runs[a].id, idx.runs[b].created_at_ns, idx.runs[b].id) }
+    idx.runs[indices[offset]].id
 }
 
 pub fn resolve_in_index(
@@ -511,9 +565,15 @@ pub fn load_ref_run(
     let g = pgclot.adapters.store.lock_shared_opt(dir)?
     let res: std.Result<RawRunPayload, pgclot.adapters.store.StoreError> = try {
         pgclot.adapters.store.check_blobs_dir(dir)?
-        let idx = pgclot.adapters.store.read_index(dir)?
-        let run_id = resolve_in_index(idx, parsed, fp_filter)?
-        std.Result.Ok(read_payload_from_index(dir, idx, run_id)?)
+        let (stat_key, idx) = pgclot.adapters.store.take_index_locked(mut store, pgclot.adapters.store.INDEX_MAX_BYTES)?
+        let inner: std.Result<RawRunPayload, pgclot.adapters.store.StoreError> = try {
+            let run_id = resolve_in_index(idx, parsed, fp_filter)?
+            std.Result.Ok(read_payload_from_index(dir, idx, run_id)?)
+        } catch {
+            e => std.Result.Err(e),
+        }
+        pgclot.adapters.store.restore_index(mut store, stat_key, move idx)
+        inner
     } catch {
         e => std.Result.Err(e),
     }
@@ -543,24 +603,30 @@ pub fn load_two_runs(
     let g = pgclot.adapters.store.lock_shared_opt(dir)?
     let res: std.Result<(RawRunPayload, RawRunPayload), pgclot.adapters.store.StoreError> = try {
         pgclot.adapters.store.check_blobs_dir(dir)?
-        let idx = pgclot.adapters.store.read_index(dir)?
-        let id_a = resolve_in_index(idx, pa_ref, fp_filter)?
-        let id_b = resolve_in_index(idx, pb_ref, fp_filter)?
-        let pa = read_payload_from_index(dir, idx, id_a)?
-        let pb = if id_a == id_b {
-            RawRunPayload {
-                run_id: pa.run_id,
-                fp: pa.fp.clone(),
-                fp_source: pa.fp_source,
-                tags: pa.tags.clone(),
-                label: pa.label.clone(),
-                pg_version: pa.pg_version.clone(),
-                raw: pa.raw.clone(),
+        let (stat_key, idx) = pgclot.adapters.store.take_index_locked(mut store, pgclot.adapters.store.INDEX_MAX_BYTES)?
+        let inner: std.Result<(RawRunPayload, RawRunPayload), pgclot.adapters.store.StoreError> = try {
+            let id_a = resolve_in_index(idx, pa_ref, fp_filter)?
+            let id_b = resolve_in_index(idx, pb_ref, fp_filter)?
+            let pa = read_payload_from_index(dir, idx, id_a)?
+            let pb = if id_a == id_b {
+                RawRunPayload {
+                    run_id: pa.run_id,
+                    fp: pa.fp.clone(),
+                    fp_source: pa.fp_source,
+                    tags: pa.tags.clone(),
+                    label: pa.label.clone(),
+                    pg_version: pa.pg_version.clone(),
+                    raw: pa.raw.clone(),
+                }
+            } else {
+                read_payload_from_index(dir, idx, id_b)?
             }
-        } else {
-            read_payload_from_index(dir, idx, id_b)?
+            std.Result.Ok((pa, pb))
+        } catch {
+            e => std.Result.Err(e),
         }
-        std.Result.Ok((pa, pb))
+        pgclot.adapters.store.restore_index(mut store, stat_key, move idx)
+        inner
     } catch {
         e => std.Result.Err(e),
     }
@@ -582,27 +648,33 @@ pub fn load_run_pair_by_id(
     let g = pgclot.adapters.store.lock_shared_opt(dir)?
     let res: std.Result<(RawRunPayload, Option<RawRunPayload>), pgclot.adapters.store.StoreError> = try {
         pgclot.adapters.store.check_blobs_dir(dir)?
-        let idx = pgclot.adapters.store.read_index(dir)?
-        let pa = read_payload_from_index(dir, idx, id_a)?
-        let pb: Option<RawRunPayload> = match id_b {
-            .None => .None,
-            .Some(bid) => {
-                if bid == id_a {
-                    .Some(RawRunPayload {
-                        run_id: pa.run_id,
-                        fp: pa.fp.clone(),
-                        fp_source: pa.fp_source,
-                        tags: pa.tags.clone(),
-                        label: pa.label.clone(),
-                        pg_version: pa.pg_version.clone(),
-                        raw: pa.raw.clone(),
-                    })
-                } else {
-                    .Some(read_payload_from_index(dir, idx, bid)?)
-                }
-            },
+        let (stat_key, idx) = pgclot.adapters.store.take_index_locked(mut store, pgclot.adapters.store.INDEX_MAX_BYTES)?
+        let inner: std.Result<(RawRunPayload, Option<RawRunPayload>), pgclot.adapters.store.StoreError> = try {
+            let pa = read_payload_from_index(dir, idx, id_a)?
+            let pb: Option<RawRunPayload> = match id_b {
+                .None => .None,
+                .Some(bid) => {
+                    if bid == id_a {
+                        .Some(RawRunPayload {
+                            run_id: pa.run_id,
+                            fp: pa.fp.clone(),
+                            fp_source: pa.fp_source,
+                            tags: pa.tags.clone(),
+                            label: pa.label.clone(),
+                            pg_version: pa.pg_version.clone(),
+                            raw: pa.raw.clone(),
+                        })
+                    } else {
+                        .Some(read_payload_from_index(dir, idx, bid)?)
+                    }
+                },
+            }
+            std.Result.Ok((pa, pb))
+        } catch {
+            e => std.Result.Err(e),
         }
-        std.Result.Ok((pa, pb))
+        pgclot.adapters.store.restore_index(mut store, stat_key, move idx)
+        inner
     } catch {
         e => std.Result.Err(e),
     }
@@ -634,82 +706,122 @@ pub fn list_runs(
     let dir = store.dir.clone()
     let g = pgclot.adapters.store.lock_shared_opt(dir)?
     let res: std.Result<Vec<RunSummaryRow>, pgclot.adapters.store.StoreError> = try {
-        let idx = pgclot.adapters.store.read_index(dir)?
-        let out: Vec<RunSummaryRow> = []
-        let resolved_fp: Option<str> = .None
-        let missing_fp = false
-        if filter.fp is .Some(f) {
-            let match_fp = resolve_fp_prefix_in_index(idx, f)?
-            if match_fp is .Some(full_fp) {
-                resolved_fp = .Some(full_fp)
-            } else {
-                missing_fp = true
-            }
-        }
-        if !missing_fp {
-            let tag_match_ids: Option<Set<i64>> = match filter.tag {
-                .None => .None,
-                .Some(t) => {
-                    let s: Set<i64> = Set.new()
-                    for tr in idx.tags {
-                        if tr.tag == t {
-                            s.insert(tr.run_id)
-                        }
-                    }
-                    .Some(s)
-                },
-            }
-            let matched: Vec<pgclot.adapters.store.RunRecord> = []
-            for r in idx.runs {
-                let ok = true
-                if resolved_fp is .Some(f) {
-                    if r.query_fingerprint != f {
-                        ok = false
-                    }
+        let (stat_key, idx) = pgclot.adapters.store.take_index_locked(mut store, pgclot.adapters.store.INDEX_MAX_BYTES)?
+        let inner: std.Result<Vec<RunSummaryRow>, pgclot.adapters.store.StoreError> = try {
+            let out: Vec<RunSummaryRow> = []
+            let resolved_fp: Option<str> = .None
+            let missing_fp = false
+            if filter.fp is .Some(f) {
+                let match_fp = resolve_fp_prefix_in_index(idx, f)?
+                if match_fp is .Some(full_fp) {
+                    resolved_fp = .Some(full_fp)
+                } else {
+                    missing_fp = true
                 }
-                if ok {
-                    if tag_match_ids is .Some(ts) {
-                        if !ts.contains(r.id) {
+            }
+            if !missing_fp {
+                let tag_match_ids: Option<Set<i64>> = match filter.tag {
+                    .None => .None,
+                    .Some(t) => {
+                        let s: Set<i64> = Set.new()
+                        for tr in idx.tags {
+                            if tr.tag == t {
+                                s.insert(tr.run_id)
+                            }
+                        }
+                        .Some(s)
+                    },
+                }
+                let matched_idx: Vec<u64> = []
+                let ri = 0u64
+                while ri < idx.runs.len() {
+                    let r = idx.runs[ri]
+                    let ok = true
+                    if resolved_fp is .Some(f) {
+                        if r.query_fingerprint != f {
                             ok = false
                         }
                     }
+                    if ok {
+                        if tag_match_ids is .Some(ts) {
+                            if !ts.contains(r.id) {
+                                ok = false
+                            }
+                        }
+                    }
+                    if ok {
+                        matched_idx.push(ri)
+                    }
+                    ri += 1u64
                 }
-                if ok {
-                    matched.push(r.clone())
+                matched_idx.sort_by { a, b => cmp_run_key_desc(idx.runs[a].created_at_ns, idx.runs[a].id, idx.runs[b].created_at_ns, idx.runs[b].id) }
+                let lim = filter.limit.to_u64()
+                let emit_n = if matched_idx.len() < lim { matched_idx.len() } else { lim }
+                if emit_n > 0u64 {
+                    // Build O(1) lookup tables once instead of O(Q + T) linear scans per emitted row.
+                    let fp_sources: Map<str, pgclot_core.model.FpSource> = Map.new()
+                    for q in idx.queries {
+                        fp_sources.insert(q.fingerprint.clone(), q.fp_source)
+                    }
+                    let emit_pos: Map<i64, u64> = Map.new()
+                    let row_tags: Vec<Vec<str>> = Vec.with_capacity<Vec<str>>(emit_n)
+                    let k = 0u64
+                    while k < emit_n {
+                        emit_pos.insert(idx.runs[matched_idx[k]].id, k)
+                        row_tags.push([])
+                        k += 1u64
+                    }
+                    for tr in idx.tags {
+                        if emit_pos.lookup(tr.run_id) is .Some(pos) {
+                            row_tags[pos].push(tr.tag.clone())
+                        }
+                    }
+                    k = 0u64
+                    while k < emit_n {
+                        if row_tags[k].len() > 1u64 {
+                            row_tags[k].sort_by(cmp_str_asc)
+                        }
+                        k += 1u64
+                    }
+                    out = Vec.with_capacity<RunSummaryRow>(emit_n)
+                    let i = 0u64
+                    while i < emit_n {
+                        let r = idx.runs[matched_idx[i]]
+                        let .Some(fp_source) = fp_sources.lookup(r.query_fingerprint) else {
+                            fail pgclot.adapters.store.StoreError.Corrupt { message: "query '${r.query_fingerprint}' missing from index" }
+                        }
+                        let tags = std.mem.take(mut row_tags[i])
+                        out.push(RunSummaryRow {
+                            id: r.id,
+                            query_fingerprint: r.query_fingerprint.clone(),
+                            fp_source: fp_source,
+                            tags: tags,
+                            label: r.label.clone(),
+                            pg_version: r.pg_version.clone(),
+                            git_rev: r.git_rev.clone(),
+                            source: r.source.clone(),
+                            input_format: r.input_format.clone(),
+                            created_at_ns: r.created_at_ns,
+                            is_analyzed: r.is_analyzed,
+                            execution_ms: r.execution_ms,
+                            planning_ms: r.planning_ms,
+                            total_buffers: r.total_buffers,
+                            shared_read_blocks: r.shared_read_blocks,
+                            temp_written_blocks: r.temp_written_blocks,
+                            max_row_skew: r.max_row_skew,
+                            node_count: r.node_count,
+                            critical_advice_count: r.critical_advice_count,
+                        })
+                        i += 1u64
+                    }
                 }
             }
-            matched.sort_by(cmp_run_desc)
-            let lim = filter.limit.to_u64()
-            let i = 0u64
-            while i < matched.len() && i < lim {
-                let r = matched[i]
-                let fp_source = find_query_fp_source(idx, r.query_fingerprint)?
-                let tags = tags_of_run_in_index(idx, r.id)
-                out.push(RunSummaryRow {
-                    id: r.id,
-                    query_fingerprint: r.query_fingerprint.clone(),
-                    fp_source: fp_source,
-                    tags: tags,
-                    label: r.label.clone(),
-                    pg_version: r.pg_version.clone(),
-                    git_rev: r.git_rev.clone(),
-                    source: r.source.clone(),
-                    input_format: r.input_format.clone(),
-                    created_at_ns: r.created_at_ns,
-                    is_analyzed: r.is_analyzed,
-                    execution_ms: r.execution_ms,
-                    planning_ms: r.planning_ms,
-                    total_buffers: r.total_buffers,
-                    shared_read_blocks: r.shared_read_blocks,
-                    temp_written_blocks: r.temp_written_blocks,
-                    max_row_skew: r.max_row_skew,
-                    node_count: r.node_count,
-                    critical_advice_count: r.critical_advice_count,
-                })
-                i += 1u64
-            }
+            std.Result.Ok(out)
+        } catch {
+            e => std.Result.Err(e),
         }
-        std.Result.Ok(out)
+        pgclot.adapters.store.restore_index(mut store, stat_key, move idx)
+        inner
     } catch {
         e => std.Result.Err(e),
     }
@@ -756,7 +868,7 @@ pub fn assign_tag(
     let dir = store.dir.clone()
     let guard = pgclot.adapters.store.lock_exclusive(dir)?
     let res: std.Result<i64, pgclot.adapters.store.StoreError> = try {
-        let idx = pgclot.adapters.store.read_index(dir)?
+        let (_stat_key, idx) = pgclot.adapters.store.take_index_locked(mut store, pgclot.adapters.store.INDEX_MAX_BYTES)?
         let run_id = resolve_in_index(idx, parsed, fp_filter)?
         let .Some(ri) = find_run_index(idx, run_id) else {
             fail not_found("run #${run_id} not found")
@@ -786,6 +898,7 @@ pub fn assign_tag(
             })
         }
         pgclot.adapters.store.write_index(dir, idx)?
+        pgclot.adapters.store.cache_written_index(mut store, move idx)
         std.Result.Ok(run_id)
     } catch {
         e => std.Result.Err(e),
@@ -929,25 +1042,28 @@ pub fn prune_history(
     let guard = pgclot.adapters.store.lock_exclusive(dir)?
     let out: std.Result<(PruneResult, Vec<i64>, Set<i64>), pgclot.adapters.store.StoreError> = try {
         pgclot.adapters.store.check_blobs_dir(dir)?
-        let idx = pgclot.adapters.store.read_index_with_limit(dir, pgclot.adapters.store.INDEX_RECOVERY_MAX_BYTES)?
+        let (stat_key, idx) = pgclot.adapters.store.take_index_locked(mut store, pgclot.adapters.store.INDEX_RECOVERY_MAX_BYTES)?
 
         let tagged_ids: Set<i64> = Set.new()
         for t in idx.tags {
             tagged_ids.insert(t.run_id)
         }
 
-        let sorted: Vec<pgclot.adapters.store.RunRecord> = []
+        let n = idx.runs.len()
+        let sorted = Vec.with_capacity<PruneRunKey>(n)
         for r in idx.runs {
-            sorted.push(r.clone())
+            sorted.push(PruneRunKey {
+                id: r.id,
+                created_at_ns: r.created_at_ns,
+                raw_bytes: r.raw_bytes,
+            })
         }
-        sorted.sort_by(cmp_run_asc)
+        sorted.sort_by(cmp_prune_key_asc)
 
-        let n = sorted.len()
-        let marked: Vec<bool> = []
-        let eligible: Vec<bool> = []
+        let marked = Vec.filled<bool>(n, false)
+        let eligible = Vec.with_capacity<bool>(n)
         let i = 0u64
         while i < n {
-            marked.push(false)
             eligible.push(include_tagged || !tagged_ids.contains(sorted[i].id))
             i += 1u64
         }
@@ -1002,7 +1118,6 @@ pub fn prune_history(
         let victim_ids: Vec<i64> = []
         let victim_set: Set<i64> = Set.new()
         let live_ids: Set<i64> = Set.new()
-        let live_fps: Set<str> = Set.new()
         let deleted_bytes = 0i64
         let total_live = 0i64
         i = 0u64
@@ -1015,7 +1130,6 @@ pub fn prune_history(
                 deleted_bytes = pgclot.adapters.store.sat_add(deleted_bytes, r.raw_bytes)
             } else {
                 live_ids.insert(r.id)
-                live_fps.insert(r.query_fingerprint.clone())
             }
             i += 1u64
         }
@@ -1024,30 +1138,35 @@ pub fn prune_history(
         let deleted_tags = 0i64
         let deleted_queries = 0i64
         if deleted_runs > 0i64 {
-            let kept_runs: Vec<pgclot.adapters.store.RunRecord> = []
-            for r in idx.runs {
+            let old_runs = std.mem.take(mut idx.runs)
+            let kept_runs = Vec.with_capacity<pgclot.adapters.store.RunRecord>(old_runs.len() - victim_ids.len())
+            let live_fps: Set<str> = Set.new()
+            for r in move old_runs {
                 if !victim_set.contains(r.id) {
-                    kept_runs.push(r.clone())
+                    live_fps.insert(r.query_fingerprint.clone())
+                    kept_runs.push(move r)
                 }
             }
             idx.runs = kept_runs
 
             if include_tagged {
-                let kept_tags: Vec<pgclot.adapters.store.TagRecord> = []
-                for t in idx.tags {
+                let old_tags = std.mem.take(mut idx.tags)
+                let kept_tags = Vec.with_capacity<pgclot.adapters.store.TagRecord>(old_tags.len())
+                for t in move old_tags {
                     if victim_set.contains(t.run_id) {
                         deleted_tags += 1i64
                     } else {
-                        kept_tags.push(t.clone())
+                        kept_tags.push(move t)
                     }
                 }
                 idx.tags = kept_tags
             }
 
-            let kept_queries: Vec<pgclot.adapters.store.QueryRecord> = []
-            for q in idx.queries {
+            let old_queries = std.mem.take(mut idx.queries)
+            let kept_queries = Vec.with_capacity<pgclot.adapters.store.QueryRecord>(old_queries.len())
+            for q in move old_queries {
                 if live_fps.contains(q.fingerprint) {
-                    kept_queries.push(q.clone())
+                    kept_queries.push(move q)
                 } else {
                     deleted_queries += 1i64
                 }
@@ -1055,6 +1174,9 @@ pub fn prune_history(
             idx.queries = kept_queries
 
             pgclot.adapters.store.write_index(dir, idx)?
+            pgclot.adapters.store.cache_written_index(mut store, move idx)
+        } else {
+            pgclot.adapters.store.restore_index(mut store, stat_key, move idx)
         }
 
         let remaining = total_live - deleted_bytes

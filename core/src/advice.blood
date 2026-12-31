@@ -24,47 +24,26 @@ priv fn is_index_scan(t: str) -> bool {
         || t == "Parallel Index Only Scan"
 }
 
-// True if `node` equals `root` or lies inside the subtree rooted at `root`.
-priv fn in_subtree(nodes: Vec<pgclot_core.model.PlanNode>, node: u32, root: u32) -> bool {
+// Mark `node` and all of its ancestors in `marked`, stopping as soon as an
+// already-marked node is reached. Amortized O(N) total across all calls.
+priv fn mark_ancestors(
+    nodes: Vec<pgclot_core.model.PlanNode>,
+    node: u32,
+    mut marked: Vec<bool>,
+) {
+    let n = nodes.len()
     let cur: Option<u32> = .Some(node)
     let guard = 0u64
-    while guard <= nodes.len() {
-        match cur {
-            .Some(c) => {
-                if c == root {
-                    return true
-                }
-                let ci = c.to_u64()
-                if ci >= nodes.len() {
-                    return false
-                }
-                cur = nodes[ci].parent_id
-            },
-            .None => {
-                return false
-            },
+    while guard <= n {
+        let .Some(c) = cur else { return }
+        let ci = c.to_u64()
+        if ci >= n || marked[ci] {
+            return
         }
+        marked[ci] = true
+        cur = nodes[ci].parent_id
         guard += 1u64
     }
-    false
-}
-
-priv fn fired_in_def(
-    nodes: Vec<pgclot_core.model.PlanNode>,
-    out: Vec<pgclot_core.model.Advice>,
-    code: str,
-    def_id: u32,
-) -> bool {
-    for a in out {
-        if a.code == code {
-            if a.node_id is .Some(nid) {
-                if in_subtree(nodes, nid, def_id) {
-                    return true
-                }
-            }
-        }
-    }
-    false
 }
 
 priv fn cmp_advice(a: pgclot_core.model.Advice, b: pgclot_core.model.Advice) -> Ordering {
@@ -96,36 +75,22 @@ priv fn cmp_advice(a: pgclot_core.model.Advice, b: pgclot_core.model.Advice) -> 
     }
 }
 
-priv fn node_temp_spill(
+priv fn emit_temp_spill(
     n: pgclot_core.model.PlanNode,
-    nodes: Vec<pgclot_core.model.PlanNode>,
     mut res: Vec<pgclot_core.model.Advice>,
 ) {
-    let is_cte = n.node_type == "CTE Scan"
-    let hit = false
-    if is_cte {
-        hit = n.buffers_exclusive.temp_written >= 128u64
-        if hit {
-            if n.cte_def_node_id is .Some(d) {
-                if fired_in_def(nodes, res, "TEMP_DISK_SPILL", d) {
-                    hit = false
-                }
-            }
+    let tw = n.temp_written_excl()
+    let metric = if tw > 0u64 {
+        std.u64.saturating_mul(tw, pgclot_core.model.BLCKSZ).to_f64()
+    } else if n.details is .Some(db) {
+        let d = db.view()
+        if d.sort_space_type == .Some("Disk") {
+            std.u64.saturating_mul(d.sort_space_kb ?? 0u64, 1024u64).to_f64()
+        } else {
+            (d.hash_batches ?? 0u64).to_f64()
         }
     } else {
-        hit = n.details.sort_space_type == .Some("Disk")
-            || (n.details.hash_batches ?? 0u64) > 1u64
-            || n.buffers_exclusive.temp_written >= 128u64
-    }
-    if !hit {
-        return
-    }
-    let metric = if n.buffers_exclusive.temp_written > 0u64 {
-        n.buffers_exclusive.temp_spill_bytes().to_f64()
-    } else if n.details.sort_space_type == .Some("Disk") {
-        std.u64.saturating_mul(n.details.sort_space_kb ?? 0u64, 1024u64).to_f64()
-    } else {
-        (n.details.hash_batches ?? 0u64).to_f64()
+        0.0
     }
     res.push(mk(
         "TEMP_DISK_SPILL",
@@ -137,26 +102,59 @@ priv fn node_temp_spill(
     ))
 }
 
-priv fn node_low_cache(
+priv fn node_temp_spill_non_cte(
     n: pgclot_core.model.PlanNode,
-    nodes: Vec<pgclot_core.model.PlanNode>,
     mut res: Vec<pgclot_core.model.Advice>,
-) {
-    let excl_shared = n.buffers_exclusive.shared_total()
-    if !(n.time.time_pct >= 15.0 && n.buffers_exclusive.shared_read >= 1280u64 && excl_shared > 0u64) {
-        return
+) -> bool {
+    let det_hit = if n.details is .Some(db) {
+        let d = db.view()
+        d.sort_space_type == .Some("Disk") || (d.hash_batches ?? 0u64) > 1u64
+    } else {
+        false
     }
-    let ratio = n.buffers_exclusive.shared_hit.to_f64() / excl_shared.to_f64()
-    if !(ratio < 0.85) {
-        return
+    if !det_hit && n.temp_written_excl() < 128u64 {
+        return false
     }
-    if n.node_type == "CTE Scan" {
-        if n.cte_def_node_id is .Some(d) {
-            if fired_in_def(nodes, res, "LOW_BUFFER_CACHE_HIT", d) {
-                return
-            }
+    emit_temp_spill(n, mut res)
+    true
+}
+
+priv fn node_temp_spill_cte(
+    n: pgclot_core.model.PlanNode,
+    spill_in_sub: Vec<bool>,
+    mut res: Vec<pgclot_core.model.Advice>,
+) -> bool {
+    if n.temp_written_excl() < 128u64 {
+        return false
+    }
+    if n.cte_def_node_id() is .Some(d) {
+        let di = d.to_u64()
+        if di < spill_in_sub.len() && spill_in_sub[di] {
+            return false
         }
     }
+    emit_temp_spill(n, mut res)
+    true
+}
+
+priv fn check_low_cache_ratio(n: pgclot_core.model.PlanNode) -> Option<f64> {
+    let excl_shared = std.u64.saturating_add(n.shared_hit_excl, n.shared_read_excl)
+    if !(n.time.time_pct >= 15.0 && n.shared_read_excl >= 1280u64 && excl_shared > 0u64) {
+        return .None
+    }
+    let ratio = n.shared_hit_excl.to_f64() / excl_shared.to_f64()
+    if ratio < 0.85 {
+        .Some(ratio)
+    } else {
+        .None
+    }
+}
+
+priv fn emit_low_cache(
+    n: pgclot_core.model.PlanNode,
+    ratio: f64,
+    mut res: Vec<pgclot_core.model.Advice>,
+) {
     res.push(mk(
         "LOW_BUFFER_CACHE_HIT",
         .Warn,
@@ -165,6 +163,31 @@ priv fn node_low_cache(
         "A large share of blocks is read from outside shared_buffers. Consider a more selective access path or more shared_buffers.",
         ratio * 100.0,
     ))
+}
+
+priv fn node_low_cache_non_cte(
+    n: pgclot_core.model.PlanNode,
+    mut res: Vec<pgclot_core.model.Advice>,
+) -> bool {
+    let .Some(ratio) = check_low_cache_ratio(n) else { return false }
+    emit_low_cache(n, ratio, mut res)
+    true
+}
+
+priv fn node_low_cache_cte(
+    n: pgclot_core.model.PlanNode,
+    low_cache_in_sub: Vec<bool>,
+    mut res: Vec<pgclot_core.model.Advice>,
+) -> bool {
+    let .Some(ratio) = check_low_cache_ratio(n) else { return false }
+    if n.cte_def_node_id() is .Some(d) {
+        let di = d.to_u64()
+        if di < low_cache_in_sub.len() && low_cache_in_sub[di] {
+            return false
+        }
+    }
+    emit_low_cache(n, ratio, mut res)
+    true
 }
 
 priv fn eval_node(
@@ -179,7 +202,7 @@ priv fn eval_node(
         let removed = pgclot_core.metrics.node_removed_filter_total(n)
         let ratio = pgclot_core.metrics.node_discard_ratio(n)
         if removed >= 10000.0 && ratio >= 0.80 {
-            let excl_shared = n.buffers_exclusive.shared_total()
+            let excl_shared = std.u64.saturating_add(n.shared_hit_excl, n.shared_read_excl)
             let sev = if n.time.time_pct >= 15.0 || excl_shared >= 1280u64 {
                 pgclot_core.model.Severity.Critical
             } else {
@@ -270,19 +293,24 @@ priv fn eval_node(
         }
     }
     // #6 BITMAP_HEAP_LOSSY
-    if (n.node_type == "Bitmap Heap Scan" || n.node_type == "Parallel Bitmap Heap Scan") && (n.details.lossy_heap_blocks ?? 0u64) > 0u64 {
-        res.push(mk(
-            "BITMAP_HEAP_LOSSY",
-            .Warn,
-            .Some(n.id),
-            "Lossy bitmap heap scan",
-            "The bitmap did not fit in work_mem. Increase work_mem.",
-            (n.details.lossy_heap_blocks ?? 0u64).to_f64(),
-        ))
+    if n.node_type == "Bitmap Heap Scan" || n.node_type == "Parallel Bitmap Heap Scan" {
+        if n.details is .Some(db) {
+            let lhb = db.view().lossy_heap_blocks ?? 0u64
+            if lhb > 0u64 {
+                res.push(mk(
+                    "BITMAP_HEAP_LOSSY",
+                    .Warn,
+                    .Some(n.id),
+                    "Lossy bitmap heap scan",
+                    "The bitmap did not fit in work_mem. Increase work_mem.",
+                    lhb.to_f64(),
+                ))
+            }
+        }
     }
     // #7 INDEX_ONLY_HEAP_FETCHES
     if n.node_type == "Index Only Scan" || n.node_type == "Parallel Index Only Scan" {
-        let hf = n.details.heap_fetches ?? 0u64
+        let hf = if n.details is .Some(db) { db.view().heap_fetches ?? 0u64 } else { 0u64 }
         let frac = hf.to_f64() / fmax(n.rows.actual_total, 1.0)
         if hf >= 1000u64 && frac >= 0.25 {
             res.push(mk(
@@ -312,30 +340,34 @@ priv fn eval_node(
     }
     // #10 HIGH_IO_WAIT (node)
     if has_io && root_total_ms > 0.0 {
-        if n.io_wall_ms >= 10.0 && n.io_wall_ms / root_total_ms >= 0.40 {
+        let wall = n.io_wall_ms()
+        if wall >= 10.0 && wall / root_total_ms >= 0.40 {
             res.push(mk(
                 "HIGH_IO_WAIT",
                 .Warn,
                 .Some(n.id),
                 "Node dominated by I/O wait",
                 "The node spends most of the query time waiting on disk I/O. Reduce the number of pages read.",
-                (n.io_wall_ms / root_total_ms) * 100.0,
+                (wall / root_total_ms) * 100.0,
             ))
         }
     }
     // #13 PARALLEL_WORKERS_STARVED
     if n.node_type == "Gather" || n.node_type == "Gather Merge" {
-        if n.rows.loops > 0u64 && n.parallel.workers_planned > 0u32
-            && n.parallel.workers_launched < n.parallel.workers_planned
-        {
-            res.push(mk(
-                "PARALLEL_WORKERS_STARVED",
-                .Info,
-                .Some(n.id),
-                "Parallel workers not fully launched",
-                "Fewer parallel workers were launched than planned. The max_parallel_workers pool may be exhausted.",
-                (n.parallel.workers_planned - n.parallel.workers_launched).to_f64(),
-            ))
+        if n.rows.loops > 0u64 {
+            if n.parallel is .Some(pb) {
+                let pv = pb.view()
+                if pv.workers_planned > 0u32 && pv.workers_launched < pv.workers_planned {
+                    res.push(mk(
+                        "PARALLEL_WORKERS_STARVED",
+                        .Info,
+                        .Some(n.id),
+                        "Parallel workers not fully launched",
+                        "Fewer parallel workers were launched than planned. The max_parallel_workers pool may be exhausted.",
+                        (pv.workers_planned - pv.workers_launched).to_f64(),
+                    ))
+                }
+            }
         }
     }
 }
@@ -362,28 +394,47 @@ pub fn evaluate_advice(plan: pgclot_core.model.AnalysisResult) -> Vec<pgclot_cor
         0.0
     }
     let has_io = plan.has_io_timing || s.io_wall_ms > 0.0 || s.io_timing_ms.total_ms() > 0.0
+    let count = plan.nodes.len()
+    let cte_scans: Vec<u64> = []
+    let spill_nodes: Vec<u32> = []
+    let low_cache_nodes: Vec<u32> = []
 
     // Pass A: all non-CTE-Scan nodes (and node rules without CTE protection).
-    for i in 0..plan.nodes.len() {
-        let n = plan.nodes[i]
-        if n.rows.loops == 0u64 {
-            continue
-        }
-        if n.node_type != "CTE Scan" {
-            node_temp_spill(n, plan.nodes, mut res)
-            node_low_cache(n, plan.nodes, mut res)
-        }
-        eval_node(n, plan.nodes, root_total_ms, has_io, mut res)
-    }
-    // Pass B: CTE Scan nodes, suppressed by hits inside their CTE InitPlan subtree.
-    for i in 0..plan.nodes.len() {
+    for i in 0..count {
         let n = plan.nodes[i]
         if n.rows.loops == 0u64 {
             continue
         }
         if n.node_type == "CTE Scan" {
-            node_temp_spill(n, plan.nodes, mut res)
-            node_low_cache(n, plan.nodes, mut res)
+            cte_scans.push(i)
+        } else {
+            if node_temp_spill_non_cte(n, mut res) {
+                spill_nodes.push(n.id)
+            }
+            if node_low_cache_non_cte(n, mut res) {
+                low_cache_nodes.push(n.id)
+            }
+        }
+        eval_node(n, plan.nodes, root_total_ms, has_io, mut res)
+    }
+    // Pass B: CTE Scan nodes, suppressed in O(1) via bottom-up O(N) propagation arrays.
+    if cte_scans.len() > 0u64 {
+        let spill_in_sub: Vec<bool> = std.Vec.filled(count, false)
+        let low_cache_in_sub: Vec<bool> = std.Vec.filled(count, false)
+        for nid in spill_nodes {
+            mark_ancestors(plan.nodes, nid, mut spill_in_sub)
+        }
+        for nid in low_cache_nodes {
+            mark_ancestors(plan.nodes, nid, mut low_cache_in_sub)
+        }
+        for ci in cte_scans {
+            let n = plan.nodes[ci]
+            if node_temp_spill_cte(n, spill_in_sub, mut res) {
+                mark_ancestors(plan.nodes, n.id, mut spill_in_sub)
+            }
+            if node_low_cache_cte(n, low_cache_in_sub, mut res) {
+                mark_ancestors(plan.nodes, n.id, mut low_cache_in_sub)
+            }
         }
     }
 

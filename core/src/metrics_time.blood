@@ -18,12 +18,49 @@ pub struct TimeMetricsOutput {
     pub cte_initplan_ids: Vec<u32>,
 }
 
-priv fn fmax(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
+@derive(Copy)
+pub struct FlatNodeLink {
+    pub child_start: u32,
+    pub child_len: u32,
+    pub sub_start: u32,
+    pub sub_len: u32,
+    pub cte_subtract_def_id: Option<u32>,
+    pub parallel_workers_ctx: u32,
+    pub effective_participants: u32,
 }
 
+pub struct FlatTimeMetricsOutput {
+    pub nodes: Vec<pgclot_core.model.PlanNode>,
+    pub links: Vec<FlatNodeLink>,
+    pub child_pool: Vec<u32>,
+    pub sub_pool: Vec<u32>,
+    pub use_child_pool_for_sub: bool,
+    pub is_analyzed: bool,
+    pub root_total_ms: f64,
+    pub max_depth: u32,
+    pub cte_initplan_ids: Vec<u32>,
+    pub cte_owner_scan: Vec<Option<u32>>,
+}
+
+@inline(always)
+priv fn fmax(a: f64, b: f64) -> f64 {
+    if a >= b { a } else if b == b { b } else { a }
+}
+
+@inline(always)
 priv fn fclamp(x: f64, lo: f64, hi: f64) -> f64 {
-    if x < lo { lo } else if x > hi { hi } else { x }
+    if !(x == x) { lo } else if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline(always)
+priv fn clamp_finite_nonneg(x: f64) -> f64 {
+    if std.f64.is_finite(x) {
+        if x > 0.0 { x } else { 0.0 }
+    } else if x > 0.0 {
+        std.f64.MAX
+    } else {
+        0.0
+    }
 }
 
 priv fn is_wrapper(node_type: str) -> bool {
@@ -32,13 +69,14 @@ priv fn is_wrapper(node_type: str) -> bool {
         || node_type == "Memoize" || node_type == "Result"
 }
 
-priv fn has_at(s: str, pos: u64, lit: str) -> bool {
-    if pos + lit.len() > s.len() {
+priv fn has_at_bytes(b: [u8], pos: u64, lit: [u8]) -> bool {
+    let n = lit.len()
+    if pos + n > b.len() {
         return false
     }
     let i = 0u64
-    while i < lit.len() {
-        if s.byte(pos + i) != lit.byte(i) {
+    while i < n {
+        if b[pos + i] != lit[i] {
             return false
         }
         i += 1u64
@@ -46,18 +84,41 @@ priv fn has_at(s: str, pos: u64, lit: str) -> bool {
     true
 }
 
+@inline(always)
 priv fn is_digit(c: u8) -> bool {
     c >= '0' && c <= '9'
 }
 
+@inline(always)
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128u8
+}
+
+@inline(always)
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || is_digit(c) || c == '$'
+}
+
+priv fn tag_matches_bytes(b: [u8], at: u64, tag_at: u64, tag_len: u64) -> bool {
+    let i = 0u64
+    while i < tag_len {
+        if b[at + i] != b[tag_at + i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
 pub fn parse_initplan_params(subplan_name: str) -> Vec<str> {
     let out: Vec<str> = []
-    let n = subplan_name.len()
+    let b: [u8] = subplan_name
+    let n = b.len()
     let start = 0u64
     let found = false
     let i = 0u64
     while i < n && !found {
-        if has_at(subplan_name, i, "returns") {
+        if b[i] == 'r' && has_at_bytes(b, i, "returns") {
             start = i + 7u64
             found = true
         }
@@ -68,15 +129,13 @@ pub fn parse_initplan_params(subplan_name: str) -> Vec<str> {
     }
     let p = start
     while p < n {
-        if subplan_name.byte(p) == '$' {
+        if b[p] == '$' {
             let q = p + 1u64
-            while q < n && is_digit(subplan_name.byte(q)) {
+            while q < n && is_digit(b[q]) {
                 q += 1u64
             }
             if q > p + 1u64 {
-                let param: str = "$"
-                param.push(subplan_name[(p + 1u64)..q])
-                out.push(param)
+                out.push(subplan_name[p..q].clone())
             }
             p = q
         } else {
@@ -86,33 +145,271 @@ pub fn parse_initplan_params(subplan_name: str) -> Vec<str> {
     out
 }
 
-pub fn expr_contains_param(expr: str, param: str) -> bool {
-    if !expr.contains(param) {
+// Zero-allocation single-pass SQL expression scanner matching `sql_lex.tokenize(..., .Expression)`
+// semantics exactly for `$N` parameter tokens while skipping comments, strings, and identifiers.
+priv fn scan_expr_for_params(expr: str, has_single: bool, single_param: str, multi_params: Vec<str>) -> bool {
+    let b: [u8] = expr
+    let n = b.len()
+    // Fast pre-scan: 99%+ of expressions contain no '$' byte at all.
+    let has_dollar = false
+    let d_i = 0u64
+    while d_i < n {
+        if b[d_i] == '$' {
+            has_dollar = true
+            break
+        }
+        d_i += 1u64
+    }
+    if !has_dollar {
         return false
     }
-    let .Ok(tokens) = try pgclot_core.sql_lex.tokenize(expr, .Expression) else {
-        return false
-    }
-    for t in tokens {
-        if t.kind == .Param && t.text == param {
-            return true
+
+    let matched = false
+    let pos = 0u64
+    while pos < n {
+        let c = b[pos]
+        if c == '-' && pos + 1u64 < n && b[pos + 1u64] == '-' {
+            let p = pos + 2u64
+            while p < n && b[p] != '\n' {
+                p += 1u64
+            }
+            pos = p
+        } else if c == '/' && pos + 1u64 < n && b[pos + 1u64] == '*' {
+            let p = pos + 2u64
+            let depth = 1u32
+            while p < n && depth > 0u32 {
+                if p + 1u64 < n && b[p] == '/' && b[p + 1u64] == '*' {
+                    depth += 1u32
+                    p += 2u64
+                } else if p + 1u64 < n && b[p] == '*' && b[p + 1u64] == '/' {
+                    depth -= 1u32
+                    p += 2u64
+                } else {
+                    p += 1u64
+                }
+            }
+            if depth != 0u32 {
+                return false
+            }
+            pos = p
+        } else if c == '\'' {
+            let p = pos + 1u64
+            let closed = false
+            while p < n && !closed {
+                if b[p] == '\'' {
+                    if p + 1u64 < n && b[p + 1u64] == '\'' {
+                        p += 2u64
+                    } else {
+                        p += 1u64
+                        closed = true
+                    }
+                } else {
+                    p += 1u64
+                }
+            }
+            if !closed {
+                return false
+            }
+            pos = p
+        } else if (c == 'E' || c == 'e')
+            && (pos == 0u64 || !is_ident_cont(b[pos - 1u64]))
+            && pos + 1u64 < n && b[pos + 1u64] == '\''
+        {
+            let p = pos + 2u64
+            let closed = false
+            while p < n && !closed {
+                let ch = b[p]
+                if ch == '\\' {
+                    p = if p + 1u64 < n { p + 2u64 } else { p + 1u64 }
+                } else if ch == '\'' {
+                    if p + 1u64 < n && b[p + 1u64] == '\'' {
+                        p += 2u64
+                    } else {
+                        p += 1u64
+                        closed = true
+                    }
+                } else {
+                    p += 1u64
+                }
+            }
+            if !closed {
+                return false
+            }
+            pos = p
+        } else if (c == 'U' || c == 'u')
+            && (pos == 0u64 || !is_ident_cont(b[pos - 1u64]))
+            && pos + 2u64 < n && b[pos + 1u64] == '&' && (b[pos + 2u64] == '\'' || b[pos + 2u64] == '"')
+        {
+            let qch = b[pos + 2u64]
+            let p = pos + 3u64
+            let closed = false
+            while p < n && !closed {
+                if b[p] == qch {
+                    if p + 1u64 < n && b[p + 1u64] == qch {
+                        p += 2u64
+                    } else {
+                        p += 1u64
+                        closed = true
+                    }
+                } else {
+                    p += 1u64
+                }
+            }
+            if !closed {
+                return false
+            }
+            pos = p
+        } else if (c == 'B' || c == 'b' || c == 'X' || c == 'x' || c == 'N' || c == 'n')
+            && (pos == 0u64 || !is_ident_cont(b[pos - 1u64]))
+            && pos + 1u64 < n && b[pos + 1u64] == '\''
+        {
+            let p = pos + 2u64
+            let closed = false
+            while p < n && !closed {
+                if b[p] == '\'' {
+                    if p + 1u64 < n && b[p + 1u64] == '\'' {
+                        p += 2u64
+                    } else {
+                        p += 1u64
+                        closed = true
+                    }
+                } else {
+                    p += 1u64
+                }
+            }
+            if !closed {
+                return false
+            }
+            pos = p
+        } else if c == '"' {
+            let p = pos + 1u64
+            let closed = false
+            while p < n && !closed {
+                if b[p] == '"' {
+                    if p + 1u64 < n && b[p + 1u64] == '"' {
+                        p += 2u64
+                    } else {
+                        p += 1u64
+                        closed = true
+                    }
+                } else {
+                    p += 1u64
+                }
+            }
+            if !closed {
+                return false
+            }
+            pos = p
+        } else if c == '$' {
+            if pos + 1u64 >= n {
+                return false
+            }
+            let nxt = b[pos + 1u64]
+            if nxt == '$' {
+                let p = pos + 2u64
+                let found = 0u64
+                while p + 1u64 < n && found == 0u64 {
+                    if b[p] == '$' && b[p + 1u64] == '$' {
+                        found = p + 2u64
+                    } else {
+                        p += 1u64
+                    }
+                }
+                if found == 0u64 {
+                    return false
+                }
+                pos = found
+            } else if is_digit(nxt) {
+                let p = pos + 1u64
+                while p < n && is_digit(b[p]) {
+                    p += 1u64
+                }
+                if !matched {
+                    let tok_len = p - pos
+                    if has_single {
+                        let spb: [u8] = single_param
+                        if spb.len() == tok_len && has_at_bytes(b, pos, spb) {
+                            matched = true
+                        }
+                    } else {
+                        let mi = 0u64
+                        while mi < multi_params.len() {
+                            let pb: [u8] = multi_params[mi]
+                            if pb.len() == tok_len && has_at_bytes(b, pos, pb) {
+                                matched = true
+                                break
+                            }
+                            mi += 1u64
+                        }
+                    }
+                }
+                pos = p
+            } else if is_ident_start(nxt) {
+                let j = pos + 2u64
+                while j < n && is_ident_cont(b[j]) && b[j] != '$' {
+                    j += 1u64
+                }
+                if j < n && b[j] == '$' {
+                    let tag_len = j - (pos + 1u64)
+                    let k = j + 1u64
+                    let found = 0u64
+                    while k + tag_len + 2u64 <= n && found == 0u64 {
+                        if b[k] == '$'
+                            && b[k + tag_len + 1u64] == '$'
+                            && tag_matches_bytes(b, k + 1u64, pos + 1u64, tag_len)
+                        {
+                            found = k + tag_len + 2u64
+                        } else {
+                            k += 1u64
+                        }
+                    }
+                    if found == 0u64 {
+                        return false
+                    }
+                    pos = found
+                } else {
+                    return false
+                }
+            } else {
+                return false
+            }
+        } else if is_ident_start(c) {
+            let p = pos + 1u64
+            while p < n && is_ident_cont(b[p]) {
+                p += 1u64
+            }
+            pos = p
+        } else {
+            pos += 1u64
         }
     }
-    false
+    matched
 }
 
-priv fn opt_expr_has(o: Option<str>, param: str) -> bool {
+pub fn expr_contains_param(expr: str, param: str) -> bool {
+    let empty: Vec<str> = []
+    scan_expr_for_params(expr, true, param, empty)
+}
+
+priv fn expr_contains_any_param(expr: str, params: Vec<str>) -> bool {
+    if params.len() == 0u64 {
+        return false
+    }
+    scan_expr_for_params(expr, false, "", params)
+}
+
+priv fn opt_expr_has_any(o: Option<str>, params: Vec<str>) -> bool {
     if o is .Some(e) {
-        expr_contains_param(e, param)
+        expr_contains_any_param(e, params)
     } else {
         false
     }
 }
 
-priv fn opt_list_has(o: Option<Vec<str>>, param: str) -> bool {
+priv fn opt_list_has_any(o: Option<Vec<str>>, params: Vec<str>) -> bool {
     if o is .Some(list) {
         for e in list {
-            if expr_contains_param(e, param) {
+            if expr_contains_any_param(e, params) {
                 return true
             }
         }
@@ -122,230 +419,138 @@ priv fn opt_list_has(o: Option<Vec<str>>, param: str) -> bool {
     }
 }
 
-pub fn node_exprs_contain_param(d: pgclot_core.model.NodeDetails, param: str) -> bool {
-    opt_expr_has(d.filter, param) || opt_expr_has(d.index_cond, param)
-        || opt_expr_has(d.hash_cond, param) || opt_expr_has(d.merge_cond, param)
-        || opt_expr_has(d.join_filter, param) || opt_expr_has(d.recheck_cond, param)
-        || opt_expr_has(d.one_time_filter, param) || opt_list_has(d.sort_key, param)
-        || opt_list_has(d.group_key, param) || opt_expr_has(d.cache_key, param)
-        || opt_expr_has(d.function_call, param) || opt_list_has(d.output, param)
-}
-
-priv fn any_actual(n: pgclot_core.model.RawNode) -> bool {
-    if n.actual_loops.is_some() || n.actual_total_time.is_some() {
+priv fn node_exprs_contain_any_param(nd: pgclot_core.model.PlanNode, params: Vec<str>) -> bool {
+    if params.len() == 0u64 {
+        return false
+    }
+    if opt_expr_has_any(nd.filter, params) {
         return true
     }
-    for ch in n.plans {
-        if any_actual(ch) {
-            return true
+    match nd.details {
+        .None => false,
+        .Some(b) => {
+            let d = b.view()
+            opt_expr_has_any(d.index_cond, params)
+                || opt_expr_has_any(d.hash_cond, params) || opt_expr_has_any(d.merge_cond, params)
+                || opt_expr_has_any(d.join_filter, params) || opt_expr_has_any(d.recheck_cond, params)
+                || opt_expr_has_any(d.one_time_filter, params) || opt_list_has_any(d.sort_key, params)
+                || opt_list_has_any(d.group_key, params) || opt_expr_has_any(d.cache_key, params)
+                || opt_expr_has_any(d.function_call, params) || opt_list_has_any(d.output, params)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CTE resolution & helpers on flat Vec<PlanNode> + child_pool
+// ---------------------------------------------------------------------------
+
+priv fn is_cte_def_node(nd: pgclot_core.model.PlanNode) -> bool {
+    if nd.parent_rel != "InitPlan" {
+        return false
+    }
+    if nd.details is .Some(b) {
+        if b.view().subplan_name is .Some(sp) {
+            return sp.starts_with("CTE ")
         }
     }
     false
-}
-
-priv fn flatten(
-    n: pgclot_core.model.RawNode,
-    parent_id: Option<u32>,
-    depth: u32,
-    parent_rel: str,
-    logical_path: str,
-    w_in: u32,
-    sc_in: bool,
-    mut nodes: Vec<pgclot_core.model.PlanNode>,
-    mut links: Vec<NodeTreeLink>,
-    mut scs: Vec<bool>,
-) -> u32 {
-    let id = nodes.len().to_u32()
-    let is_gather = n.node_type == "Gather" || n.node_type == "Gather Merge"
-    let w = if is_gather { 0u32 } else { w_in }
-    let sc = if is_gather { false } else { sc_in }
-    nodes.push(pgclot_core.model.PlanNode {
-        id,
-        parent_id,
-        parent_rel: parent_rel.clone(),
-        depth,
-        node_type: n.node_type.clone(),
-        parallel_aware: n.parallel_aware,
-        single_copy: n.single_copy,
-        attribution: .None,
-        relation: n.relation_name.clone(),
-        schema: n.schema.clone(),
-        alias: n.alias.clone(),
-        index_name: n.index_name.clone(),
-        cte_name: n.cte_name.clone(),
-        subplan_name: n.subplan_name.clone(),
-        cte_def_node_id: .None,
-        logical_path: logical_path.clone(),
-        cost: pgclot_core.model.NodeCost { startup: n.startup_cost, total: n.total_cost },
-        rows: pgclot_core.model.NodeRows {
-            planned: n.plan_rows,
-            actual_per_loop: n.actual_rows ?? 0.0,
-            loops: n.actual_loops ?? 0u64,
-            actual_total: 0.0,
-            skew_factor: .None,
-            skew_dir: .None,
-        },
-        time: pgclot_core.model.NodeTime {
-            startup_ms: n.actual_startup_time ?? 0.0,
-            total_per_loop_ms: n.actual_total_time ?? 0.0,
-            inclusive_ms: 0.0,
-            exclusive_ms: 0.0,
-            worker_cpu_ms: 0.0,
-            time_pct: 0.0,
-            inclusive_time_pct: 0.0,
-            timing_clamped: false,
-        },
-        buffers_inclusive: n.buffers.clone(),
-        buffers_exclusive: pgclot_core.model.Buffers.zero(),
-        io_timing_inclusive_ms: n.io_timing,
-        io_timing_exclusive_ms: pgclot_core.model.IoTiming.zero(n.io_timing.io_legacy_combined),
-        io_wall_ms: 0.0,
-        wal: n.wal,
-        details: n.details.clone(),
-        parallel: pgclot_core.model.ParallelInfo {
-            workers_planned: n.workers_planned,
-            workers_launched: n.workers_launched,
-            effective_participants: 1u32,
-            max_worker_ms: .None,
-            workers: n.workers.clone(),
-        },
-        omitted_children: 0u32,
-    })
-    let no_children: Vec<u32> = []
-    let no_sub: Vec<u32> = []
-    links.push(NodeTreeLink {
-        node_id: id,
-        children_ids: no_children,
-        subtracted_child_ids: no_sub,
-        cte_subtract_def_id: .None,
-        parallel_workers_ctx: w,
-        effective_participants: 1u32,
-    })
-    scs.push(sc)
-    let child_ids: Vec<u32> = []
-    let wrapper = is_wrapper(n.node_type)
-    let n_member = 0u32
-    let n_init = 0u32
-    let n_sub = 0u32
-    for ch in n.plans {
-        let rel_raw = ch.parent_relationship ?? ""
-        let rel: str = if rel_raw.len() == 0u64 { "Outer" } else { rel_raw.clone() }
-        let is_outer = rel == "Outer"
-        let seg: str = ""
-        if rel == "Member" {
-            seg.push("Member[")
-            seg.push_u64(n_member.to_u64())
-            seg.push("]")
-            n_member += 1u32
-        } else if rel == "InitPlan" {
-            seg.push("InitPlan[")
-            seg.push_u64(n_init.to_u64())
-            seg.push("]")
-            n_init += 1u32
-        } else if rel == "SubPlan" {
-            seg.push("SubPlan[")
-            seg.push_u64(n_sub.to_u64())
-            seg.push("]")
-            n_sub += 1u32
-        } else {
-            seg.push(rel)
-        }
-        let cpath: str = ""
-        if wrapper && is_outer {
-            cpath.push(logical_path)
-        } else {
-            cpath.push(logical_path)
-            cpath.push("/")
-            cpath.push(seg)
-        }
-        let cw = 0u32
-        let csc = false
-        if is_gather {
-            if is_outer {
-                cw = n.workers_launched
-                csc = n.single_copy
-            }
-        } else {
-            cw = w
-            csc = sc
-        }
-        let cid = flatten(ch, .Some(id), depth + 1u32, rel, cpath, cw, csc, mut nodes, mut links, mut scs)
-        child_ids.push(cid)
-    }
-    links[id.to_u64()].children_ids = child_ids
-    id
-}
-
-priv fn is_cte_def(c: pgclot_core.model.RawNode) -> bool {
-    let rel = c.parent_relationship ?? ""
-    let sp = c.subplan_name ?? ""
-    rel == "InitPlan" && sp.starts_with("CTE ")
 }
 
 priv fn extract_cte_subplan_key(sp: str) -> str {
     if !sp.starts_with("CTE ") {
         return ""
     }
-    let rest = sp[4u64..sp.len()].trim()
-    let cut = rest.len()
+    let rest: view str = sp[4u64..sp.len()].trim_view()
+    let b: [u8] = rest
+    let cut = b.len()
     let i = 0u64
-    while i + 1u64 < rest.len() {
-        if rest.byte(i) == ' ' && rest.byte(i + 1u64) == '(' {
+    while i + 1u64 < b.len() {
+        if b[i] == ' ' && b[i + 1u64] == '(' {
             cut = i
             break
         }
         i += 1u64
     }
-    rest[0u64..cut].trim().clone()
+    rest[0u64..cut].trim_view().clone()
 }
 
-priv fn resolve_cte(
-    n: pgclot_core.model.RawNode,
+priv fn resolve_cte_flat(
     id: u32,
+    mut visited: Vec<bool>,
     mut scope: Vec<(str, u32)>,
     mut nodes: Vec<pgclot_core.model.PlanNode>,
     mut cte_ids: Vec<u32>,
-    links: Vec<NodeTreeLink>,
+    links: [FlatNodeLink],
+    child_pool: [u32],
 ) {
+    let count = nodes.len()
+    let id_u = id.to_u64()
+    if id_u >= count || links.len() != count || visited.len() != count || visited[id_u] {
+        return
+    }
+    visited[id_u] = true
     let frame_start = scope.len()
-    let k = 0u64
-    while k < n.plans.len() {
-        let ch = n.plans.get_view(k)
-        if ch is .Some(c) {
-            if is_cte_def(c) {
-                let sp = c.subplan_name ?? ""
-                let key = extract_cte_subplan_key(sp)
-                let cid = links[id.to_u64()].children_ids[k]
-                resolve_cte(c, cid, mut scope, mut nodes, mut cte_ids, links)
+    let pool_len = child_pool.len()
+    let cstart = links[id_u].child_start.to_u64()
+    let clen = links[id_u].child_len.to_u64()
+    let valid_kids = clen > 0u64 && cstart <= pool_len && clen <= pool_len - cstart
+    if valid_kids {
+        let k = 0u64
+        while k < clen {
+            let cid = child_pool[cstart + k]
+            let ci = cid.to_u64()
+            if ci < count && !visited[ci] && is_cte_def_node(nodes[ci]) {
+                let key = if nodes[ci].details is .Some(b) {
+                    match b.view().subplan_name {
+                        .Some(sp) => extract_cte_subplan_key(sp),
+                        .None => "",
+                    }
+                } else {
+                    ""
+                }
+                resolve_cte_flat(cid, mut visited, mut scope, mut nodes, mut cte_ids, links, child_pool)
                 scope.push((key, cid))
                 cte_ids.push(cid)
             }
+            k += 1u64
         }
-        k += 1u64
     }
-    if n.node_type == "CTE Scan" {
-        if n.cte_name is .Some(name) {
-            let j = scope.len()
-            while j > 0u64 {
-                let entry = scope[j - 1u64]
-                if entry.0 == name {
-                    nodes[id.to_u64()].cte_def_node_id = .Some(entry.1)
-                    break
+    if nodes[id_u].node_type == "CTE Scan" {
+        let found_def: Option<u32> = if nodes[id_u].details is .Some(b) {
+            if b.view().cte_name is .Some(name) {
+                let res: Option<u32> = .None
+                let j = scope.len()
+                while j > 0u64 {
+                    if scope[j - 1u64].0 == name {
+                        res = .Some(scope[j - 1u64].1)
+                        break
+                    }
+                    j -= 1u64
                 }
-                j -= 1u64
+                res
+            } else {
+                .None
             }
+        } else {
+            .None
+        }
+        if found_def is .Some(def_id) {
+            let bx = nodes[id_u].take_or_init_details()
+            let sl = bx.view_of_mut()
+            sl[0u64].cte_def_node_id = .Some(def_id)
+            nodes[id_u].details = .Some(move bx)
         }
     }
-    let m = 0u64
-    while m < n.plans.len() {
-        let ch = n.plans.get_view(m)
-        if ch is .Some(c) {
-            if !is_cte_def(c) {
-                let cid = links[id.to_u64()].children_ids[m]
-                resolve_cte(c, cid, mut scope, mut nodes, mut cte_ids, links)
+    if valid_kids {
+        let m = 0u64
+        while m < clen {
+            let cid = child_pool[cstart + m]
+            let ci = cid.to_u64()
+            if ci < count && !visited[ci] && !is_cte_def_node(nodes[ci]) {
+                resolve_cte_flat(cid, mut visited, mut scope, mut nodes, mut cte_ids, links, child_pool)
             }
+            m += 1u64
         }
-        m += 1u64
     }
     while scope.len() > frame_start {
         let _ = scope.pop() ?? ("", 0u32)
@@ -358,10 +563,7 @@ priv fn compute_participants(
     single_copy: bool,
     workers: Vec<pgclot_core.model.WorkerStats>,
 ) -> u32 {
-    if w == 0u32 {
-        return 1u32
-    }
-    if single_copy || loops == 1u64 {
+    if w == 0u32 || single_copy || loops == 1u64 {
         return 1u32
     }
     let any_loops = false
@@ -389,43 +591,48 @@ priv fn compute_participants(
     }
 }
 
-priv fn count_raw_nodes(n: pgclot_core.model.RawNode) -> u64 {
-    let total = 1u64
-    for ch in n.plans {
-        total += count_raw_nodes(ch)
-    }
-    total
-}
-
-priv fn find_param_descendant(
-    nodes: Vec<pgclot_core.model.PlanNode>,
-    links: Vec<NodeTreeLink>,
+priv fn find_param_descendant_flat(
+    nodes: [pgclot_core.model.PlanNode],
+    links: [FlatNodeLink],
+    child_pool: [u32],
     start: u32,
     params: Vec<str>,
     analyzed: bool,
 ) -> Option<u32> {
+    let count = nodes.len()
+    if params.len() == 0u64 || count == 0u64 || links.len() != count {
+        return .None
+    }
+    let pool_len = child_pool.len()
+    let visited: Vec<bool> = std.Vec.filled(count, false)
     let stack: Vec<u32> = [start]
     while stack.len() > 0u64 {
         let cur = stack.pop() ?? 0u32
         let ci = cur.to_u64()
+        if ci >= count || visited[ci] {
+            continue
+        }
+        visited[ci] = true
         if nodes[ci].parent_rel == "InitPlan" || (analyzed && nodes[ci].rows.loops == 0u64) {
             continue
         }
-        for p in params {
-            if node_exprs_contain_param(nodes[ci].details, p) {
-                return .Some(cur)
-            }
+        if node_exprs_contain_any_param(nodes[ci], params) {
+            return .Some(cur)
         }
-        let ch = links[ci].children_ids
-        let k = ch.len()
-        while k > 0u64 {
-            k -= 1u64
-            stack.push(ch[k])
+        let cstart = links[ci].child_start.to_u64()
+        let clen = links[ci].child_len.to_u64()
+        if clen > 0u64 && cstart <= pool_len && clen <= pool_len - cstart {
+            let k = clen
+            while k > 0u64 {
+                k -= 1u64
+                stack.push(child_pool[cstart + k])
+            }
         }
     }
     .None
 }
 
+@inline(always)
 priv fn min_u64(a: u64, b: u64) -> u64 {
     if a < b { a } else { b }
 }
@@ -461,12 +668,14 @@ priv fn cte_scan_coverage_tier(
     scan_w: u32,
     def_node: pgclot_core.model.PlanNode,
 ) -> (u8, u64, f64) {
-    let def_has_bufs = def_node.buffers_inclusive.total_blocks() > 0u64
-    let covers_bufs = bufs_cover(scan.buffers_inclusive, def_node.buffers_inclusive)
+    let scan_bufs = scan.buffers_inclusive()
+    let def_bufs = def_node.buffers_inclusive()
+    let def_has_bufs = def_bufs.total_blocks() > 0u64
+    let covers_bufs = bufs_cover(scan_bufs, def_bufs)
     let scan_t = if scan_w == 0u32 { scan.time.inclusive_ms } else { scan.time.worker_cpu_ms }
     let def_t = if scan_w == 0u32 { def_node.time.inclusive_ms } else { def_node.time.worker_cpu_ms }
     let covers_time = scan_t + 0.5 >= def_t
-    let covers_io = scan.io_timing_inclusive_ms.total_ms() + 0.5 >= def_node.io_timing_inclusive_ms.total_ms()
+    let covers_io = scan.io_timing_inclusive().total_ms() + 0.5 >= def_node.io_timing_inclusive().total_ms()
     let tier: u8 = if def_has_bufs {
         if covers_bufs && covers_time && covers_io {
             0u8
@@ -486,78 +695,251 @@ priv fn cte_scan_coverage_tier(
             3u8
         }
     }
-    let overlap = buf_overlap_blocks(scan.buffers_inclusive, def_node.buffers_inclusive)
+    let overlap = buf_overlap_blocks(scan_bufs, def_bufs)
     (tier, overlap, scan_t)
 }
 
-pub fn compute_tree_and_time(root: pgclot_core.model.RawPlanRoot) -> TimeMetricsOutput {
-    let est = count_raw_nodes(root.plan)
-    let nodes: Vec<pgclot_core.model.PlanNode> = std.Vec.with_capacity(est)
-    let links: Vec<NodeTreeLink> = std.Vec.with_capacity(est)
-    let scs: Vec<bool> = std.Vec.with_capacity(est)
-    let analyzed = any_actual(root.plan)
-    let _ = flatten(root.plan, .None, 0u32, "Root", "Root", 0u32, false, mut nodes, mut links, mut scs)
-    let scope: Vec<(str, u32)> = []
-    let cte_ids: Vec<u32> = []
-    resolve_cte(root.plan, 0u32, mut scope, mut nodes, mut cte_ids, links)
-    let count = nodes.len()
-    let max_depth = 0u32
-    for i in 0..count {
-        if nodes[i].depth > max_depth {
-            max_depth = nodes[i].depth
+// ---------------------------------------------------------------------------
+// Core flat metrics computation (decomposed into low-spill, low-trap phases)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn update_child_path_and_ctx(
+    mut child: pgclot_core.model.PlanNode,
+    mut child_link: FlatNodeLink,
+    parent_path: str,
+    wrapper: bool,
+    is_gather: bool,
+    g_workers: u32,
+    g_single: bool,
+    w: u32,
+    sc: bool,
+    mut n_member: u32,
+    mut n_init: u32,
+    mut n_sub: u32,
+    mut has_any_initplan: bool,
+    mut has_any_cte_def: bool,
+) -> bool {
+    if child.parent_rel.len() == 0u64 {
+        child.parent_rel = "Outer"
+    }
+    let is_outer = child.parent_rel == "Outer"
+    if !is_outer && child.parent_rel == "InitPlan" {
+        has_any_initplan = true
+        if child.details is .Some(b) {
+            if b.view().subplan_name is .Some(sp) && sp.starts_with("CTE ") {
+                has_any_cte_def = true
+            }
         }
     }
+    if wrapper && is_outer {
+        child.logical_path = parent_path.clone()
+    } else {
+        let cpath: str = parent_path.clone()
+        if child.parent_rel == "Member" {
+            cpath.push("/Member[")
+            cpath.push_u64(n_member.to_u64())
+            cpath.push("]")
+            n_member += 1u32
+        } else if child.parent_rel == "InitPlan" {
+            cpath.push("/InitPlan[")
+            cpath.push_u64(n_init.to_u64())
+            cpath.push("]")
+            n_init += 1u32
+        } else if child.parent_rel == "SubPlan" {
+            cpath.push("/SubPlan[")
+            cpath.push_u64(n_sub.to_u64())
+            cpath.push("]")
+            n_sub += 1u32
+        } else {
+            cpath.push("/")
+            cpath.push(child.parent_rel)
+        }
+        child.logical_path = cpath
+    }
+    if is_gather {
+        if is_outer {
+            child_link.parallel_workers_ctx = g_workers
+            g_single
+        } else {
+            child_link.parallel_workers_ctx = 0u32
+            false
+        }
+    } else {
+        child_link.parallel_workers_ctx = w
+        sc
+    }
+}
 
-    // Phase B: per-node inclusive time, participants, rows, skew
-    if analyzed {
-        for i in 0..count {
-            let loops = nodes[i].rows.loops
-            if loops == 0u64 {
-                nodes[i].buffers_inclusive = pgclot_core.model.Buffers.zero()
-                nodes[i].io_timing_inclusive_ms = pgclot_core.model.IoTiming.zero(nodes[i].io_timing_inclusive_ms.io_legacy_combined)
-                nodes[i].time.startup_ms = 0.0
-                nodes[i].time.total_per_loop_ms = 0.0
-                nodes[i].rows.actual_per_loop = 0.0
-                nodes[i].attribution = .Some(.Exact)
-                continue
-            }
-            let l = loops.to_f64()
-            let t = nodes[i].time.total_per_loop_ms
-            let w = links[i].parallel_workers_ctx
-            let p = compute_participants(loops, w, scs[i], nodes[i].parallel.workers)
-            let cpu = t * l
-            nodes[i].time.worker_cpu_ms = cpu
-            nodes[i].time.inclusive_ms = if w == 0u32 { cpu } else { cpu / p.to_f64() }
-            nodes[i].rows.actual_total = nodes[i].rows.actual_per_loop * l
-            nodes[i].parallel.effective_participants = p
-            links[i].effective_participants = p
-            nodes[i].attribution = .Some(.Exact)
-            let mw: Option<f64> = .None
-            let wi = 0u64
-            while wi < nodes[i].parallel.workers.len() {
-                let wk = nodes[i].parallel.workers[wi]
-                if wk.actual_total_time is .Some(wt) {
-                    let v = wt * (wk.actual_loops ?? 1u64).to_f64()
-                    mw = match mw {
-                        .Some(cur) => .Some(fmax(cur, v)),
-                        .None => .Some(v),
+@inline(never)
+priv fn phase_a_tree_paths(
+    mut nodes: Vec<pgclot_core.model.PlanNode>,
+    mut links: Vec<FlatNodeLink>,
+    mut scs: Vec<bool>,
+    child_pool: [u32],
+) -> (u32, bool, bool) {
+    let count = nodes.len()
+    if count == 0u64 || links.len() != count || scs.len() != count {
+        return (0u32, false, false)
+    }
+    let pool_len = child_pool.len()
+    let max_depth = 0u32
+    let has_any_initplan = false
+    let has_any_cte_def = false
+    nodes[0u64].parent_rel = "Root"
+    nodes[0u64].logical_path = "Root"
+    for i in 0..count {
+        let d = nodes[i].depth
+        if d > max_depth {
+            max_depth = d
+        }
+        let is_gather = nodes[i].node_type == "Gather" || nodes[i].node_type == "Gather Merge"
+        let w = if is_gather { 0u32 } else { links[i].parallel_workers_ctx }
+        let sc = if is_gather { false } else { scs[i] }
+        links[i].parallel_workers_ctx = w
+        scs[i] = sc
+
+        let clen = links[i].child_len.to_u64()
+        if clen > 0u64 {
+            let cstart = links[i].child_start.to_u64()
+            if cstart <= pool_len && clen <= pool_len - cstart {
+                let kids: [u32] = child_pool[cstart..(cstart + clen)]
+                let wrapper = is_wrapper(nodes[i].node_type)
+                let parent_path = nodes[i].logical_path.clone()
+                let g_workers = nodes[i].workers_launched()
+                let g_single = nodes[i].single_copy
+                let n_member = 0u32
+                let n_init = 0u32
+                let n_sub = 0u32
+                for cid in kids {
+                    let ci = cid.to_u64()
+                    if ci < count {
+                        let child_sc = update_child_path_and_ctx(
+                            mut nodes[ci],
+                            mut links[ci],
+                            parent_path,
+                            wrapper,
+                            is_gather,
+                            g_workers,
+                            g_single,
+                            w,
+                            sc,
+                            mut n_member,
+                            mut n_init,
+                            mut n_sub,
+                            mut has_any_initplan,
+                            mut has_any_cte_def,
+                        )
+                        scs[ci] = child_sc
                     }
                 }
-                wi += 1u64
             }
-            nodes[i].parallel.max_worker_ms = mw
-            let raw_a = nodes[i].rows.actual_per_loop
-            let raw_p = nodes[i].rows.planned
-            let pp = fmax(raw_p, 1.0)
-            let aa = fmax(raw_a, 1.0)
-            nodes[i].rows.skew_factor = .Some(fmax(aa / pp, pp / aa))
-            nodes[i].rows.skew_dir = if raw_a > raw_p {
-                .Some(.Under)
-            } else if raw_a < raw_p {
-                .Some(.Over)
-            } else {
-                .Some(.Exact)
+        }
+    }
+    (max_depth, has_any_initplan, has_any_cte_def)
+}
+
+@cold
+priv fn compute_max_worker_ms(workers: [pgclot_core.model.WorkerStats]) -> Option<f64> {
+    let mw: Option<f64> = .None
+    for wk in workers {
+        if wk.actual_total_time is .Some(wt) {
+            let v = clamp_finite_nonneg(wt * (wk.actual_loops ?? 1u64).to_f64())
+            mw = match mw {
+                .Some(cur) => .Some(fmax(cur, v)),
+                .None => .Some(v),
             }
+        }
+    }
+    mw
+}
+
+@inline(always)
+priv fn compute_node_inclusive(
+    mut nd: pgclot_core.model.PlanNode,
+    w: u32,
+    sc: bool,
+) -> u32 {
+    let loops = nd.rows.loops
+    if loops == 0u64 {
+        nd.shared_hit_incl = 0u64
+        nd.shared_read_incl = 0u64
+        if nd.io_wal.is_some() {
+            let bx = nd.take_or_init_io_wal()
+            let sl = bx.view_of_mut()
+            sl[0u64].extra_buf_incl = pgclot_core.model.ExtraBuffers.zero()
+            let leg = sl[0u64].io_timing_inclusive_ms.io_legacy_combined
+            sl[0u64].io_timing_inclusive_ms = pgclot_core.model.IoTiming.zero(leg)
+            nd.io_wal = .Some(move bx)
+        }
+        nd.time.startup_ms = 0.0
+        nd.time.total_per_loop_ms = 0.0
+        nd.rows.actual_per_loop = 0.0
+        nd.attribution = .Some(.Exact)
+        return 1u32
+    }
+    let l = loops.to_f64()
+    let t = nd.time.total_per_loop_ms
+    let p = if w == 0u32 {
+        1u32
+    } else {
+        match nd.parallel {
+            .None => {
+                let empty_w: Vec<pgclot_core.model.WorkerStats> = []
+                compute_participants(loops, w, sc, empty_w)
+            },
+            .Some(pb) => compute_participants(loops, w, sc, pb.view().workers),
+        }
+    }
+    let raw_cpu = t * l
+    let cpu = clamp_finite_nonneg(raw_cpu)
+    nd.time.worker_cpu_ms = cpu
+    nd.time.inclusive_ms = if w == 0u32 { cpu } else { cpu / p.to_f64() }
+    let raw_a = nd.rows.actual_per_loop
+    nd.rows.actual_total = clamp_finite_nonneg(raw_a * l)
+    if p != 1u32 || nd.parallel.is_some() {
+        let bx = nd.take_or_init_parallel()
+        let mw: Option<f64> = if bx.view().workers.len() > 0u64 {
+            compute_max_worker_ms(bx.view().workers)
+        } else {
+            bx.view().max_worker_ms
+        }
+        let sl = bx.view_of_mut()
+        sl[0u64].effective_participants = p
+        sl[0u64].max_worker_ms = mw
+        nd.parallel = .Some(move bx)
+    }
+    nd.attribution = .Some(.Exact)
+    let raw_p = nd.rows.planned
+    let pp = fmax(raw_p, 1.0)
+    let aa = fmax(raw_a, 1.0)
+    nd.rows.skew_factor = .Some(clamp_finite_nonneg(fmax(aa / pp, pp / aa)))
+    nd.rows.skew_dir = if raw_a > raw_p {
+        .Some(.Under)
+    } else if raw_a < raw_p {
+        .Some(.Over)
+    } else {
+        .Some(.Exact)
+    }
+    p
+}
+
+@inline(never)
+priv fn phase_b_inclusive_time(
+    mut nodes: Vec<pgclot_core.model.PlanNode>,
+    mut links: Vec<FlatNodeLink>,
+    scs: [bool],
+    analyzed: bool,
+) {
+    let count = nodes.len()
+    if links.len() != count || scs.len() != count {
+        return
+    }
+    if analyzed {
+        for i in 0..count {
+            let w = links[i].parallel_workers_ctx
+            let p = compute_node_inclusive(mut nodes[i], w, scs[i])
+            links[i].effective_participants = p
         }
     } else {
         for i in 0..count {
@@ -567,155 +949,911 @@ pub fn compute_tree_and_time(root: pgclot_core.model.RawPlanRoot) -> TimeMetrics
             nodes[i].time.total_per_loop_ms = 0.0
         }
     }
+}
 
-    // Phase C: subtracted children and scalar InitPlan attribution
+@cold
+priv fn phase_c_initplans(
+    mut nodes: Vec<pgclot_core.model.PlanNode>,
+    mut links: Vec<FlatNodeLink>,
+    child_pool: [u32],
+    analyzed: bool,
+) -> Vec<u32> {
+    let count = nodes.len()
+    if count == 0u64 || links.len() != count {
+        let empty: Vec<u32> = []
+        return empty
+    }
+    let pool_len = child_pool.len()
+    let sub_counts: Vec<u32> = std.Vec.filled(count, 0u32)
+    let extra_owners: Vec<u32> = []
+    let extra_cids: Vec<u32> = []
     for i in 0..count {
-        let kids = links[i].children_ids.len()
-        let has_main_child = false
-        for k in 0..kids {
-            let c = links[i].children_ids[k].to_u64()
-            if nodes[c].parent_rel != "InitPlan" {
-                has_main_child = true
-            }
+        let cstart = links[i].child_start.to_u64()
+        let clen = links[i].child_len.to_u64()
+        if clen == 0u64 || cstart > pool_len || clen > pool_len - cstart {
+            continue
         }
-        for k in 0..kids {
-            let cid = links[i].children_ids[k]
+        let has_main_child = false
+        let has_local_init = false
+        let valid_non_init = 0u32
+        let k0 = 0u64
+        while k0 < clen {
+            let c = child_pool[cstart + k0].to_u64()
+            if c < count {
+                if nodes[c].parent_rel == "InitPlan" {
+                    has_local_init = true
+                } else {
+                    has_main_child = true
+                    valid_non_init += 1u32
+                }
+            }
+            k0 += 1u64
+        }
+        if !has_local_init {
+            sub_counts[i] += valid_non_init
+            continue
+        }
+        let k = 0u64
+        while k < clen {
+            let cid = child_pool[cstart + k]
             let c = cid.to_u64()
-            let rel = nodes[c].parent_rel.clone()
-            if rel != "InitPlan" {
-                links[i].subtracted_child_ids.push(cid)
+            if c >= count {
+                k += 1u64
                 continue
             }
-            let sp = nodes[c].subplan_name ?? ""
+            if nodes[c].parent_rel != "InitPlan" {
+                sub_counts[i] += 1u32
+                k += 1u64
+                continue
+            }
+            let sp = if nodes[c].details is .Some(b) { b.view().subplan_name ?? "" } else { "" }
             if sp.starts_with("CTE ") {
+                k += 1u64
                 continue
             }
             if analyzed && nodes[c].rows.loops == 0u64 {
+                k += 1u64
                 continue
             }
             let params = parse_initplan_params(sp)
             let desc_owner: Option<u32> = .None
-            for k2 in 0..kids {
-                let c2 = links[i].children_ids[k2]
-                if nodes[c2.to_u64()].parent_rel != "InitPlan" {
-                    if find_param_descendant(nodes, links, c2, params, analyzed) is .Some(d_id) {
-                        desc_owner = .Some(d_id)
-                        break
+            if params.len() > 0u64 {
+                let k2 = 0u64
+                while k2 < clen {
+                    let c2 = child_pool[cstart + k2]
+                    let c2u = c2.to_u64()
+                    if c2u < count && nodes[c2u].parent_rel != "InitPlan" {
+                        if find_param_descendant_flat(
+                            nodes,
+                            links,
+                            child_pool,
+                            c2,
+                            params,
+                            analyzed,
+                        ) is .Some(d_id) {
+                            desc_owner = .Some(d_id)
+                            break
+                        }
                     }
+                    k2 += 1u64
                 }
             }
             if desc_owner is .Some(d_id) {
-                links[d_id.to_u64()].subtracted_child_ids.push(cid)
-                continue
-            }
-            let in_self = false
-            for p in params {
-                if node_exprs_contain_param(nodes[i].details, p) {
-                    in_self = true
+                extra_owners.push(d_id)
+                extra_cids.push(cid)
+                sub_counts[d_id.to_u64()] += 1u32
+            } else {
+                let in_self = node_exprs_contain_any_param(nodes[i], params)
+                if in_self || !has_main_child {
+                    extra_owners.push(i.to_u32())
+                    extra_cids.push(cid)
+                    sub_counts[i] += 1u32
+                } else if analyzed {
+                    nodes[c].attribution = .Some(.Unverified)
                 }
             }
-            if in_self || !has_main_child {
-                links[i].subtracted_child_ids.push(cid)
-            } else if analyzed {
-                nodes[c].attribution = .Some(.Unverified)
-            }
+            k += 1u64
         }
     }
+    let total_subs = 0u32
+    let write_pos: Vec<u32> = std.Vec.with_capacity(count)
+    for i in 0..count {
+        links[i].sub_start = total_subs
+        links[i].sub_len = sub_counts[i]
+        write_pos.push(total_subs)
+        total_subs += sub_counts[i]
+    }
+    let sub_pool: Vec<u32> = std.Vec.filled(total_subs.to_u64(), 0u32)
+    for i in 0..count {
+        let cstart = links[i].child_start.to_u64()
+        let clen = links[i].child_len.to_u64()
+        if clen == 0u64 || cstart > pool_len || clen > pool_len - cstart {
+            continue
+        }
+        let k = 0u64
+        while k < clen {
+            let cid = child_pool[cstart + k]
+            let c = cid.to_u64()
+            if c < count && nodes[c].parent_rel != "InitPlan" {
+                let wp = write_pos[i]
+                sub_pool[wp.to_u64()] = cid
+                write_pos[i] = wp + 1u32
+            }
+            k += 1u64
+        }
+    }
+    let ei = 0u64
+    while ei < extra_owners.len() {
+        let owner = extra_owners[ei].to_u64()
+        let wp = write_pos[owner]
+        sub_pool[wp.to_u64()] = extra_cids[ei]
+        write_pos[owner] = wp + 1u32
+        ei += 1u64
+    }
+    sub_pool
+}
 
-    // Phase D: attribute each executed CTE InitPlan to the CTE Scan whose inclusive
-    // buffers/time/I/O actually cover it (pre-order tie-breaker when multiple cover).
-    if analyzed {
-        let best_scan: Vec<Option<u32>> = std.Vec.filled(count, .None)
-        let best_tier: Vec<u8> = std.Vec.filled(count, 255u8)
-        let best_overlap: Vec<u64> = std.Vec.filled(count, 0u64)
-        let best_time: Vec<f64> = std.Vec.filled(count, -1.0)
-        for i in 0..count {
-            if nodes[i].node_type == "CTE Scan" && nodes[i].rows.loops > 0u64 {
-                if nodes[i].cte_def_node_id is .Some(d) {
-                    let di = d.to_u64()
-                    if di < count && nodes[di].rows.loops > 0u64 {
-                        let (tier, overlap, scan_t) = cte_scan_coverage_tier(
-                            nodes[i],
-                            links[i].parallel_workers_ctx,
-                            nodes[di],
-                        )
-                        let better = match best_scan[di] {
-                            .None => true,
-                            .Some(_) => {
-                                if tier < best_tier[di] {
-                                    true
-                                } else if tier == best_tier[di] && tier == 3u8 {
-                                    overlap > best_overlap[di]
-                                        || (overlap == best_overlap[di] && scan_t > best_time[di])
-                                } else {
-                                    false
-                                }
-                            },
-                        }
-                        if better {
-                            best_scan[di] = .Some(i.to_u32())
-                            best_tier[di] = tier
-                            best_overlap[di] = overlap
-                            best_time[di] = scan_t
-                        }
+@cold
+priv fn phase_d_cte_attribution(
+    nodes: [pgclot_core.model.PlanNode],
+    mut links: Vec<FlatNodeLink>,
+    cte_ids: [u32],
+) -> Vec<Option<u32>> {
+    let count = nodes.len()
+    let cte_owner_scan: Vec<Option<u32>> = std.Vec.with_capacity(cte_ids.len())
+    let best_scan: Vec<Option<u32>> = std.Vec.filled(count, .None)
+    let best_tier: Vec<u8> = std.Vec.filled(count, 255u8)
+    let best_overlap: Vec<u64> = std.Vec.filled(count, 0u64)
+    let best_time: Vec<f64> = std.Vec.filled(count, -1.0)
+    for i in 0..count {
+        if nodes[i].node_type == "CTE Scan" && nodes[i].rows.loops > 0u64 {
+            if nodes[i].cte_def_node_id() is .Some(d) {
+                let di = d.to_u64()
+                if di < count && nodes[di].rows.loops > 0u64 {
+                    let (tier, overlap, scan_t) = cte_scan_coverage_tier(
+                        nodes[i],
+                        links[i].parallel_workers_ctx,
+                        nodes[di],
+                    )
+                    let better = match best_scan[di] {
+                        .None => true,
+                        .Some(_) => {
+                            if tier < best_tier[di] {
+                                true
+                            } else if tier == best_tier[di] && tier == 3u8 {
+                                overlap > best_overlap[di]
+                                    || (overlap == best_overlap[di] && scan_t > best_time[di])
+                            } else {
+                                false
+                            }
+                        },
+                    }
+                    if better {
+                        best_scan[di] = .Some(i.to_u32())
+                        best_tier[di] = tier
+                        best_overlap[di] = overlap
+                        best_time[di] = scan_t
                     }
                 }
             }
         }
-        for d in cte_ids {
+    }
+    for d in cte_ids {
+        let di = d.to_u64()
+        if di < count {
+            let owner = best_scan[di]
+            cte_owner_scan.push(owner)
+            if owner is .Some(scan_id) {
+                links[scan_id.to_u64()].cte_subtract_def_id = .Some(d)
+            }
+        } else {
+            cte_owner_scan.push(.None)
+        }
+    }
+    cte_owner_scan
+}
+
+@inline(always)
+priv fn finalize_node_exclusive(mut nd: pgclot_core.model.PlanNode, raw: f64, root_total: f64) {
+    let excl = clamp_finite_nonneg(raw)
+    nd.time.exclusive_ms = excl
+    nd.time.timing_clamped = raw < -0.5
+    if root_total > 0.0 && std.f64.is_finite(root_total) {
+        nd.time.time_pct = fclamp((excl / root_total) * 100.0, 0.0, 100.0)
+        let inc = clamp_finite_nonneg(nd.time.inclusive_ms)
+        nd.time.inclusive_time_pct = fclamp((inc / root_total) * 100.0, 0.0, 100.0)
+    }
+}
+
+@inline(never)
+priv fn phase_e_exclusive_time(
+    mut nodes: Vec<pgclot_core.model.PlanNode>,
+    links: [FlatNodeLink],
+    pool: [u32],
+    execution_time_ms: Option<f64>,
+) -> f64 {
+    let count = nodes.len()
+    if count == 0u64 || links.len() != count {
+        return 0.0
+    }
+    let pool_len = pool.len()
+    let exec = execution_time_ms ?? 0.0
+    let root_total = if exec > 0.0 { exec } else { nodes[0u64].time.inclusive_ms }
+    for i in 0..count {
+        if nodes[i].rows.loops == 0u64 {
+            continue
+        }
+        let lnk = links[i]
+        let w = lnk.parallel_workers_ctx
+        let cte_ms = 0.0
+        let cte_cpu = 0.0
+        if lnk.cte_subtract_def_id is .Some(d) {
             let di = d.to_u64()
             if di < count {
-                if best_scan[di] is .Some(scan_id) {
-                    links[scan_id.to_u64()].cte_subtract_def_id = .Some(d)
-                }
+                cte_ms = nodes[di].time.inclusive_ms
+                cte_cpu = nodes[di].time.worker_cpu_ms
             }
         }
+        let sstart = lnk.sub_start.to_u64()
+        let slen = lnk.sub_len.to_u64()
+        let raw = 0.0
+        if w == 0u32 {
+            let sum = 0.0
+            if slen > 0u64 && sstart <= pool_len && slen <= pool_len - sstart {
+                let subs: [u32] = pool[sstart..(sstart + slen)]
+                for cid in subs {
+                    let ci = cid.to_u64()
+                    if ci < count {
+                        sum += nodes[ci].time.inclusive_ms
+                    }
+                }
+            }
+            raw = nodes[i].time.inclusive_ms - sum - cte_ms
+        } else {
+            let sum = 0.0
+            if slen > 0u64 && sstart <= pool_len && slen <= pool_len - sstart {
+                let subs: [u32] = pool[sstart..(sstart + slen)]
+                for cid in subs {
+                    let ci = cid.to_u64()
+                    if ci < count {
+                        sum += nodes[ci].time.worker_cpu_ms
+                    }
+                }
+            }
+            raw = (nodes[i].time.worker_cpu_ms - sum - cte_cpu) / lnk.effective_participants.to_f64()
+        }
+        finalize_node_exclusive(mut nodes[i], raw, root_total)
+    }
+    root_total
+}
+
+pub fn compute_tree_and_time_from_flat(
+    move nodes: Vec<pgclot_core.model.PlanNode>,
+    move child_pool: Vec<u32>,
+    child_start: Vec<u32>,
+    child_len: Vec<u32>,
+    analyzed: bool,
+    execution_time_ms: Option<f64>,
+) -> FlatTimeMetricsOutput {
+    let count = nodes.len()
+    if count == 0u64 {
+        let empty_links: Vec<FlatNodeLink> = []
+        let empty_sub: Vec<u32> = []
+        let empty_ctes: Vec<u32> = []
+        let empty_owners: Vec<Option<u32>> = []
+        return FlatTimeMetricsOutput {
+            nodes,
+            links: empty_links,
+            child_pool,
+            sub_pool: empty_sub,
+            use_child_pool_for_sub: true,
+            is_analyzed: analyzed,
+            root_total_ms: 0.0,
+            max_depth: 0u32,
+            cte_initplan_ids: empty_ctes,
+            cte_owner_scan: empty_owners,
+        }
+    }
+    let links: Vec<FlatNodeLink> = std.Vec.with_capacity(count)
+    let scs: Vec<bool> = std.Vec.filled(count, false)
+    let cs_view: [u32] = child_start
+    let cl_view: [u32] = child_len
+    let pool_len = child_pool.len()
+    let csr_ok = cs_view.len() == count && cl_view.len() == count
+    for i0 in 0..count {
+        let (cs, cl) = if csr_ok {
+            let s = cs_view[i0]
+            let l = cl_view[i0]
+            let su = s.to_u64()
+            let lu = l.to_u64()
+            if su <= pool_len && lu <= pool_len - su {
+                (s, l)
+            } else {
+                (0u32, 0u32)
+            }
+        } else {
+            (0u32, 0u32)
+        }
+        links.push(FlatNodeLink {
+            child_start: cs,
+            child_len: cl,
+            sub_start: cs,
+            sub_len: cl,
+            cte_subtract_def_id: .None,
+            parallel_workers_ctx: 0u32,
+            effective_participants: 1u32,
+        })
     }
 
-    // Phase E: exclusive time and percentages
-    let root_total = 0.0
-    if analyzed {
-        let exec = root.execution_time_ms ?? 0.0
-        root_total = if exec > 0.0 { exec } else { nodes[0].time.inclusive_ms }
-        for i in 0..count {
-            if nodes[i].rows.loops == 0u64 {
-                continue
-            }
-            let w = links[i].parallel_workers_ctx
-            let cte_ms = 0.0
-            let cte_cpu = 0.0
-            if links[i].cte_subtract_def_id is .Some(d) {
-                cte_ms = nodes[d.to_u64()].time.inclusive_ms
-                cte_cpu = nodes[d.to_u64()].time.worker_cpu_ms
-            }
-            let raw = 0.0
-            if w == 0u32 {
-                let sum = 0.0
-                for c in links[i].subtracted_child_ids {
-                    sum += nodes[c.to_u64()].time.inclusive_ms
-                }
-                raw = nodes[i].time.inclusive_ms - sum - cte_ms
-            } else {
-                let sum = 0.0
-                for c in links[i].subtracted_child_ids {
-                    sum += nodes[c.to_u64()].time.worker_cpu_ms
-                }
-                raw = (nodes[i].time.worker_cpu_ms - sum - cte_cpu) / links[i].effective_participants.to_f64()
-            }
-            nodes[i].time.exclusive_ms = fmax(0.0, raw)
-            nodes[i].time.timing_clamped = raw < -0.5
-            if root_total > 0.0 {
-                nodes[i].time.time_pct = fclamp((nodes[i].time.exclusive_ms / root_total) * 100.0, 0.0, 100.0)
-                nodes[i].time.inclusive_time_pct = fclamp((nodes[i].time.inclusive_ms / root_total) * 100.0, 0.0, 100.0)
-            }
-        }
+    // Phase A: top-down tree paths, parallel ctx, depth, InitPlan/CTE flags.
+    let (max_depth, has_any_initplan, has_any_cte_def) = phase_a_tree_paths(
+        mut nodes,
+        mut links,
+        mut scs,
+        child_pool,
+    )
+
+    let cte_ids: Vec<u32> = []
+    if has_any_cte_def && count > 0u64 {
+        let visited: Vec<bool> = std.Vec.filled(count, false)
+        let scope: Vec<(str, u32)> = []
+        resolve_cte_flat(0u32, mut visited, mut scope, mut nodes, mut cte_ids, links, child_pool)
     }
-    TimeMetricsOutput {
+
+    // Phase B: per-node inclusive time, participants, rows, skew.
+    phase_b_inclusive_time(mut nodes, mut links, scs, analyzed)
+
+    // Phase C: subtracted children and scalar InitPlan attribution (cold).
+    let use_child_pool_for_sub = !has_any_initplan
+    let sub_pool: Vec<u32> = if has_any_initplan {
+        phase_c_initplans(mut nodes, mut links, child_pool, analyzed)
+    } else {
+        []
+    }
+
+    // Phase D: CTE InitPlan attribution (cold).
+    let cte_owner_scan: Vec<Option<u32>> = if analyzed && cte_ids.len() > 0u64 {
+        phase_d_cte_attribution(nodes, mut links, cte_ids)
+    } else if cte_ids.len() > 0u64 {
+        std.Vec.filled(cte_ids.len(), .None)
+    } else {
+        []
+    }
+
+    // Phase E: exclusive time and percentages.
+    let root_total = if analyzed && count > 0u64 {
+        let pool: [u32] = if use_child_pool_for_sub { child_pool } else { sub_pool }
+        phase_e_exclusive_time(mut nodes, links, pool, execution_time_ms)
+    } else {
+        0.0
+    }
+
+    FlatTimeMetricsOutput {
         nodes,
         links,
+        child_pool,
+        sub_pool,
+        use_child_pool_for_sub,
         is_analyzed: analyzed,
         root_total_ms: root_total,
         max_depth,
         cte_initplan_ids: cte_ids,
+        cte_owner_scan,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-clone RawNode -> Flat Vec<PlanNode> flattening
+// ---------------------------------------------------------------------------
+
+priv fn count_raw_nodes(n: pgclot_core.model.RawNode) -> u64 {
+    let total = 1u64
+    for ch in n.plans {
+        total += count_raw_nodes(ch)
+    }
+    total
+}
+
+priv fn raw_node_to_plan_node(
+    id: u32,
+    parent_id: Option<u32>,
+    depth: u32,
+    move parent_rel: str,
+    move node_type: str,
+    parallel_aware: bool,
+    single_copy: bool,
+    move relation: Option<str>,
+    move schema: Option<str>,
+    move alias: Option<str>,
+    move index_name: Option<str>,
+    move cte_name: Option<str>,
+    move subplan_name: Option<str>,
+    startup_cost: f64,
+    total_cost: f64,
+    plan_rows: f64,
+    actual_rows: Option<f64>,
+    actual_loops: Option<u64>,
+    actual_startup_time: Option<f64>,
+    actual_total_time: Option<f64>,
+    buffers: pgclot_core.model.Buffers,
+    io_timing: pgclot_core.model.IoTiming,
+    wal: pgclot_core.model.WalStats,
+    move details: pgclot_core.model.NodeDetails,
+    workers_planned: u32,
+    workers_launched: u32,
+    move workers: Vec<pgclot_core.model.WorkerStats>,
+) -> pgclot_core.model.PlanNode {
+    let pgclot_core.model.NodeDetails {
+        filter,
+        index_cond,
+        hash_cond,
+        merge_cond,
+        join_filter,
+        recheck_cond,
+        one_time_filter,
+        sort_key,
+        group_key,
+        cache_key,
+        function_call,
+        output,
+        rows_removed_by_filter,
+        rows_removed_by_join_filter,
+        rows_removed_by_index_recheck,
+        sort_method,
+        sort_space_type,
+        sort_space_kb,
+        hash_batches,
+        lossy_heap_blocks,
+        heap_fetches,
+        subplans_removed,
+        join_type,
+        strategy,
+        scan_direction,
+        partial_mode,
+    } = move details
+
+    let has_cold_det = index_name.is_some() || cte_name.is_some() || subplan_name.is_some()
+        || index_cond.is_some() || hash_cond.is_some() || merge_cond.is_some()
+        || join_filter.is_some() || recheck_cond.is_some() || one_time_filter.is_some()
+        || sort_key.is_some() || group_key.is_some() || cache_key.is_some()
+        || function_call.is_some() || output.is_some() || rows_removed_by_join_filter.is_some()
+        || rows_removed_by_index_recheck.is_some() || sort_method.is_some()
+        || sort_space_type.is_some() || sort_space_kb.is_some() || hash_batches.is_some()
+        || lossy_heap_blocks.is_some() || heap_fetches.is_some() || subplans_removed.is_some()
+        || join_type.is_some() || strategy.is_some() || scan_direction.is_some()
+        || partial_mode.is_some()
+    let cold_det: Option<std.Box<pgclot_core.model.NodeColdDetails>> = if has_cold_det {
+        .Some(std.Box.new(pgclot_core.model.NodeColdDetails {
+            index_name,
+            cte_name,
+            subplan_name,
+            cte_def_node_id: .None,
+            index_cond,
+            hash_cond,
+            merge_cond,
+            join_filter,
+            recheck_cond,
+            one_time_filter,
+            sort_key,
+            group_key,
+            cache_key,
+            function_call,
+            output,
+            rows_removed_by_join_filter,
+            rows_removed_by_index_recheck,
+            sort_method,
+            sort_space_type,
+            sort_space_kb,
+            hash_batches,
+            lossy_heap_blocks,
+            heap_fetches,
+            subplans_removed,
+            join_type,
+            strategy,
+            scan_direction,
+            partial_mode,
+        }))
+    } else {
+        .None
+    }
+
+    let ex_buf = pgclot_core.model.ExtraBuffers {
+        shared_dirtied: buffers.shared_dirtied,
+        shared_written: buffers.shared_written,
+        local_hit: buffers.local_hit,
+        local_read: buffers.local_read,
+        local_dirtied: buffers.local_dirtied,
+        local_written: buffers.local_written,
+        temp_read: buffers.temp_read,
+        temp_written: buffers.temp_written,
+    }
+    let has_io_wal = !ex_buf.is_zero() || io_timing.has_any() || io_timing.io_legacy_combined
+        || (wal.records | wal.fpi | wal.bytes) != 0u64
+    let io_wal: Option<std.Box<pgclot_core.model.NodeIoWal>> = if has_io_wal {
+        .Some(std.Box.new(pgclot_core.model.NodeIoWal {
+            extra_buf_incl: ex_buf,
+            extra_buf_excl: pgclot_core.model.ExtraBuffers.zero(),
+            io_timing_inclusive_ms: io_timing,
+            io_timing_exclusive_ms: pgclot_core.model.IoTiming.zero(io_timing.io_legacy_combined),
+            io_wall_ms: 0.0,
+            wal,
+        }))
+    } else {
+        .None
+    }
+
+    let has_par = workers_planned != 0u32 || workers_launched != 0u32 || workers.len() > 0u64
+    let parallel: Option<std.Box<pgclot_core.model.ParallelInfo>> = if has_par {
+        .Some(std.Box.new(pgclot_core.model.ParallelInfo {
+            workers_planned,
+            workers_launched,
+            effective_participants: 1u32,
+            max_worker_ms: .None,
+            workers,
+        }))
+    } else {
+        .None
+    }
+
+    pgclot_core.model.PlanNode {
+        id,
+        depth,
+        omitted_children: 0u32,
+        parent_id,
+        parallel_aware,
+        single_copy,
+        attribution: .None,
+        parent_rel,
+        node_type,
+        relation,
+        schema,
+        alias,
+        logical_path: "",
+        filter,
+        rows_removed_by_filter,
+        cost: pgclot_core.model.NodeCost { startup: startup_cost, total: total_cost },
+        rows: pgclot_core.model.NodeRows {
+            planned: plan_rows,
+            actual_per_loop: actual_rows ?? 0.0,
+            loops: actual_loops ?? 0u64,
+            actual_total: 0.0,
+            skew_factor: .None,
+            skew_dir: .None,
+        },
+        time: pgclot_core.model.NodeTime {
+            startup_ms: actual_startup_time ?? 0.0,
+            total_per_loop_ms: actual_total_time ?? 0.0,
+            inclusive_ms: 0.0,
+            exclusive_ms: 0.0,
+            worker_cpu_ms: 0.0,
+            time_pct: 0.0,
+            inclusive_time_pct: 0.0,
+            timing_clamped: false,
+        },
+        shared_hit_incl: buffers.shared_hit,
+        shared_read_incl: buffers.shared_read,
+        shared_hit_excl: 0u64,
+        shared_read_excl: 0u64,
+        details: cold_det,
+        io_wal,
+        parallel,
+    }
+}
+
+priv fn flatten_owned_rec(
+    move n: pgclot_core.model.RawNode,
+    parent_id: Option<u32>,
+    depth: u32,
+    mut nodes: Vec<pgclot_core.model.PlanNode>,
+    mut child_pool: Vec<u32>,
+    mut child_start: Vec<u32>,
+    mut child_len: Vec<u32>,
+    mut kids_scratch: Vec<u32>,
+    mut has_actual: bool,
+) -> u32 {
+    let pgclot_core.model.RawNode {
+        node_type,
+        parent_relationship,
+        subplan_name,
+        cte_name,
+        relation_name,
+        schema,
+        alias,
+        index_name,
+        parallel_aware,
+        single_copy,
+        startup_cost,
+        total_cost,
+        plan_rows,
+        plan_width: _,
+        actual_startup_time,
+        actual_total_time,
+        actual_rows,
+        actual_loops,
+        buffers,
+        io_timing,
+        wal,
+        details,
+        workers_planned,
+        workers_launched,
+        workers,
+        plans,
+    } = move n
+
+    if actual_loops.is_some() || actual_total_time.is_some() {
+        has_actual = true
+    }
+    let id = nodes.len().to_u32()
+    let id_u = id.to_u64()
+    let parent_rel: str = match move parent_relationship {
+        .Some(r) => r,
+        .None => "",
+    }
+    nodes.push(raw_node_to_plan_node(
+        id,
+        parent_id,
+        depth,
+        move parent_rel,
+        move node_type,
+        parallel_aware,
+        single_copy,
+        move relation_name,
+        move schema,
+        move alias,
+        move index_name,
+        move cte_name,
+        move subplan_name,
+        startup_cost,
+        total_cost,
+        plan_rows,
+        actual_rows,
+        actual_loops,
+        actual_startup_time,
+        actual_total_time,
+        buffers,
+        io_timing,
+        wal,
+        move details,
+        workers_planned,
+        workers_launched,
+        move workers,
+    ))
+    child_start.push(0u32)
+    child_len.push(0u32)
+
+    if plans.len() > 0u64 {
+        let base = kids_scratch.len()
+        for ch in move plans {
+            let cid = flatten_owned_rec(
+                move ch,
+                .Some(id),
+                depth + 1u32,
+                mut nodes,
+                mut child_pool,
+                mut child_start,
+                mut child_len,
+                mut kids_scratch,
+                mut has_actual,
+            )
+            kids_scratch.push(cid)
+        }
+        let cstart = child_pool.len().to_u32()
+        let clen = (kids_scratch.len() - base).to_u32()
+        let ki = base
+        while ki < kids_scratch.len() {
+            child_pool.push(kids_scratch[ki])
+            ki += 1u64
+        }
+        kids_scratch.truncate(base)
+        child_start[id_u] = cstart
+        child_len[id_u] = clen
+    }
+    id
+}
+
+priv fn flatten_borrowed_rec(
+    n: pgclot_core.model.RawNode,
+    parent_id: Option<u32>,
+    depth: u32,
+    mut nodes: Vec<pgclot_core.model.PlanNode>,
+    mut child_pool: Vec<u32>,
+    mut child_start: Vec<u32>,
+    mut child_len: Vec<u32>,
+    mut kids_scratch: Vec<u32>,
+    mut has_actual: bool,
+) -> u32 {
+    if n.actual_loops.is_some() || n.actual_total_time.is_some() {
+        has_actual = true
+    }
+    let id = nodes.len().to_u32()
+    let id_u = id.to_u64()
+    let parent_rel: str = match n.parent_relationship {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    nodes.push(raw_node_to_plan_node(
+        id,
+        parent_id,
+        depth,
+        move parent_rel,
+        n.node_type.clone(),
+        n.parallel_aware,
+        n.single_copy,
+        n.relation_name.clone(),
+        n.schema.clone(),
+        n.alias.clone(),
+        n.index_name.clone(),
+        n.cte_name.clone(),
+        n.subplan_name.clone(),
+        n.startup_cost,
+        n.total_cost,
+        n.plan_rows,
+        n.actual_rows,
+        n.actual_loops,
+        n.actual_startup_time,
+        n.actual_total_time,
+        n.buffers.clone(),
+        n.io_timing,
+        n.wal,
+        n.details.clone(),
+        n.workers_planned,
+        n.workers_launched,
+        n.workers.clone(),
+    ))
+    child_start.push(0u32)
+    child_len.push(0u32)
+
+    if n.plans.len() > 0u64 {
+        let base = kids_scratch.len()
+        for ch in n.plans {
+            let cid = flatten_borrowed_rec(
+                ch,
+                .Some(id),
+                depth + 1u32,
+                mut nodes,
+                mut child_pool,
+                mut child_start,
+                mut child_len,
+                mut kids_scratch,
+                mut has_actual,
+            )
+            kids_scratch.push(cid)
+        }
+        let cstart = child_pool.len().to_u32()
+        let clen = (kids_scratch.len() - base).to_u32()
+        let ki = base
+        while ki < kids_scratch.len() {
+            child_pool.push(kids_scratch[ki])
+            ki += 1u64
+        }
+        kids_scratch.truncate(base)
+        child_start[id_u] = cstart
+        child_len[id_u] = clen
+    }
+    id
+}
+
+pub fn compute_tree_and_time_flat_owned(
+    move plan: pgclot_core.model.RawNode,
+    execution_time_ms: Option<f64>,
+) -> FlatTimeMetricsOutput {
+    let est = count_raw_nodes(plan)
+    let nodes: Vec<pgclot_core.model.PlanNode> = std.Vec.with_capacity(est)
+    let child_pool: Vec<u32> = std.Vec.with_capacity(est)
+    let child_start: Vec<u32> = std.Vec.with_capacity(est)
+    let child_len: Vec<u32> = std.Vec.with_capacity(est)
+    let kids_scratch: Vec<u32> = std.Vec.with_capacity(64u64)
+    let has_actual = false
+    let _ = flatten_owned_rec(
+        move plan,
+        .None,
+        0u32,
+        mut nodes,
+        mut child_pool,
+        mut child_start,
+        mut child_len,
+        mut kids_scratch,
+        mut has_actual,
+    )
+    compute_tree_and_time_from_flat(
+        move nodes,
+        move child_pool,
+        child_start,
+        child_len,
+        has_actual,
+        execution_time_ms,
+    )
+}
+
+pub fn compute_tree_and_time_flat_borrowed(
+    root: pgclot_core.model.RawPlanRoot,
+) -> FlatTimeMetricsOutput {
+    let est = count_raw_nodes(root.plan)
+    let nodes: Vec<pgclot_core.model.PlanNode> = std.Vec.with_capacity(est)
+    let child_pool: Vec<u32> = std.Vec.with_capacity(est)
+    let child_start: Vec<u32> = std.Vec.with_capacity(est)
+    let child_len: Vec<u32> = std.Vec.with_capacity(est)
+    let kids_scratch: Vec<u32> = std.Vec.with_capacity(64u64)
+    let has_actual = false
+    let _ = flatten_borrowed_rec(
+        root.plan,
+        .None,
+        0u32,
+        mut nodes,
+        mut child_pool,
+        mut child_start,
+        mut child_len,
+        mut kids_scratch,
+        mut has_actual,
+    )
+    compute_tree_and_time_from_flat(
+        move nodes,
+        move child_pool,
+        child_start,
+        child_len,
+        has_actual,
+        root.execution_time_ms,
+    )
+}
+
+// Backward-compatible public API (used directly by tests/core_metrics_time_test.blood).
+pub fn compute_tree_and_time(root: pgclot_core.model.RawPlanRoot) -> TimeMetricsOutput {
+    let flat = compute_tree_and_time_flat_borrowed(root)
+    let FlatTimeMetricsOutput {
+        nodes,
+        links: flat_links,
+        child_pool,
+        sub_pool,
+        use_child_pool_for_sub,
+        is_analyzed,
+        root_total_ms,
+        max_depth,
+        cte_initplan_ids,
+        cte_owner_scan: _,
+    } = move flat
+    let count = flat_links.len()
+    let links: Vec<NodeTreeLink> = std.Vec.with_capacity(count)
+    for i in 0..count {
+        let fl = flat_links[i]
+        let cstart = fl.child_start.to_u64()
+        let clen = fl.child_len.to_u64()
+        let children_ids: Vec<u32> = std.Vec.with_capacity(clen)
+        let k = 0u64
+        while k < clen {
+            children_ids.push(child_pool[cstart + k])
+            k += 1u64
+        }
+        let sstart = fl.sub_start.to_u64()
+        let slen = fl.sub_len.to_u64()
+        let subtracted_child_ids: Vec<u32> = std.Vec.with_capacity(slen)
+        if use_child_pool_for_sub {
+            let s = 0u64
+            while s < slen {
+                subtracted_child_ids.push(child_pool[sstart + s])
+                s += 1u64
+            }
+        } else {
+            let s = 0u64
+            while s < slen {
+                subtracted_child_ids.push(sub_pool[sstart + s])
+                s += 1u64
+            }
+        }
+        links.push(NodeTreeLink {
+            node_id: i.to_u32(),
+            children_ids,
+            subtracted_child_ids,
+            cte_subtract_def_id: fl.cte_subtract_def_id,
+            parallel_workers_ctx: fl.parallel_workers_ctx,
+            effective_participants: fl.effective_participants,
+        })
+    }
+    TimeMetricsOutput {
+        nodes,
+        links,
+        is_analyzed,
+        root_total_ms,
+        max_depth,
+        cte_initplan_ids,
     }
 }

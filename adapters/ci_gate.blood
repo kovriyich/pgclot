@@ -117,8 +117,7 @@ priv fn cost_regressed(m: pgclot_core.model.MetricDelta, thr: f64) -> bool {
 
 pub fn evaluate(
     diff: pgclot_core.model.DiffResult,
-    plan_a: pgclot_core.model.AnalysisResult,
-    plan_b: pgclot_core.model.AnalysisResult,
+    both_buffers: bool,
     cfg: CiGateConfig,
 ) -> CiGateEvaluation {
     if !cfg.enabled {
@@ -148,7 +147,6 @@ pub fn evaluate(
             return invalid(estimate_msg("--fail-on-critical"))
         }
     }
-    let both_buffers = plan_a.has_buffers && plan_b.has_buffers
     if !estimate && cfg.max_buffer_regression_explicit && !both_buffers {
         return invalid("--max-buffer-regression requires EXPLAIN (BUFFERS)")
     }

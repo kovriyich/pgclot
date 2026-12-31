@@ -475,6 +475,132 @@ pub struct NodeTime {
     pub timing_clamped: bool,
 }
 
+@derive(Copy, Eq)
+pub struct ExtraBuffers {
+    pub shared_dirtied: u64,
+    pub shared_written: u64,
+    pub local_hit: u64,
+    pub local_read: u64,
+    pub local_dirtied: u64,
+    pub local_written: u64,
+    pub temp_read: u64,
+    pub temp_written: u64,
+}
+
+pub fn ExtraBuffers.zero() -> ExtraBuffers {
+    ExtraBuffers {
+        shared_dirtied: 0u64,
+        shared_written: 0u64,
+        local_hit: 0u64,
+        local_read: 0u64,
+        local_dirtied: 0u64,
+        local_written: 0u64,
+        temp_read: 0u64,
+        temp_written: 0u64,
+    }
+}
+
+@inline(always)
+pub fn ExtraBuffers.is_zero(e: ExtraBuffers) -> bool {
+    (e.shared_dirtied | e.shared_written | e.local_hit | e.local_read
+        | e.local_dirtied | e.local_written | e.temp_read | e.temp_written) == 0u64
+}
+
+@inline(always)
+pub fn ExtraBuffers.total_blocks(e: ExtraBuffers) -> u64 {
+    let t = sat_add(e.shared_dirtied, e.shared_written)
+    t = sat_add(t, e.local_hit)
+    t = sat_add(t, e.local_read)
+    t = sat_add(t, e.local_dirtied)
+    t = sat_add(t, e.local_written)
+    t = sat_add(t, e.temp_read)
+    sat_add(t, e.temp_written)
+}
+
+pub struct NodeIoWal {
+    pub extra_buf_incl: ExtraBuffers,
+    pub extra_buf_excl: ExtraBuffers,
+    pub io_timing_inclusive_ms: IoTiming,
+    pub io_timing_exclusive_ms: IoTiming,
+    pub io_wall_ms: f64,
+    pub wal: WalStats,
+}
+
+pub fn NodeIoWal.zero(legacy: bool) -> NodeIoWal {
+    NodeIoWal {
+        extra_buf_incl: ExtraBuffers.zero(),
+        extra_buf_excl: ExtraBuffers.zero(),
+        io_timing_inclusive_ms: IoTiming.zero(legacy),
+        io_timing_exclusive_ms: IoTiming.zero(legacy),
+        io_wall_ms: 0.0,
+        wal: WalStats.zero(),
+    }
+}
+
+pub struct NodeColdDetails {
+    pub index_name: Option<str>,
+    pub cte_name: Option<str>,
+    pub subplan_name: Option<str>,
+    pub cte_def_node_id: Option<u32>,
+    pub index_cond: Option<str>,
+    pub hash_cond: Option<str>,
+    pub merge_cond: Option<str>,
+    pub join_filter: Option<str>,
+    pub recheck_cond: Option<str>,
+    pub one_time_filter: Option<str>,
+    pub sort_key: Option<Vec<str>>,
+    pub group_key: Option<Vec<str>>,
+    pub cache_key: Option<str>,
+    pub function_call: Option<str>,
+    pub output: Option<Vec<str>>,
+    pub rows_removed_by_join_filter: Option<f64>,
+    pub rows_removed_by_index_recheck: Option<f64>,
+    pub sort_method: Option<str>,
+    pub sort_space_type: Option<str>,
+    pub sort_space_kb: Option<u64>,
+    pub hash_batches: Option<u64>,
+    pub lossy_heap_blocks: Option<u64>,
+    pub heap_fetches: Option<u64>,
+    pub subplans_removed: Option<u64>,
+    pub join_type: Option<str>,
+    pub strategy: Option<str>,
+    pub scan_direction: Option<str>,
+    pub partial_mode: Option<str>,
+}
+
+pub fn NodeColdDetails.empty() -> NodeColdDetails {
+    NodeColdDetails {
+        index_name: .None,
+        cte_name: .None,
+        subplan_name: .None,
+        cte_def_node_id: .None,
+        index_cond: .None,
+        hash_cond: .None,
+        merge_cond: .None,
+        join_filter: .None,
+        recheck_cond: .None,
+        one_time_filter: .None,
+        sort_key: .None,
+        group_key: .None,
+        cache_key: .None,
+        function_call: .None,
+        output: .None,
+        rows_removed_by_join_filter: .None,
+        rows_removed_by_index_recheck: .None,
+        sort_method: .None,
+        sort_space_type: .None,
+        sort_space_kb: .None,
+        hash_batches: .None,
+        lossy_heap_blocks: .None,
+        heap_fetches: .None,
+        subplans_removed: .None,
+        join_type: .None,
+        strategy: .None,
+        scan_direction: .None,
+        partial_mode: .None,
+    }
+}
+
 pub struct ParallelInfo {
     pub workers_planned: u32,
     pub workers_launched: u32,
@@ -483,35 +609,307 @@ pub struct ParallelInfo {
     pub workers: Vec<WorkerStats>,
 }
 
+pub fn ParallelInfo.default() -> ParallelInfo {
+    let workers: Vec<WorkerStats> = []
+    ParallelInfo {
+        workers_planned: 0u32,
+        workers_launched: 0u32,
+        effective_participants: 1u32,
+        max_worker_ms: .None,
+        workers,
+    }
+}
+
 pub struct PlanNode {
     pub id: u32,
-    pub parent_id: Option<u32>,
-    pub parent_rel: str,
     pub depth: u32,
-    pub node_type: str,
+    pub omitted_children: u32,
+    pub parent_id: Option<u32>,
     pub parallel_aware: bool,
     pub single_copy: bool,
     pub attribution: Option<Attribution>,
+    pub parent_rel: str,
+    pub node_type: str,
     pub relation: Option<str>,
     pub schema: Option<str>,
     pub alias: Option<str>,
-    pub index_name: Option<str>,
-    pub cte_name: Option<str>,
-    pub subplan_name: Option<str>,
-    pub cte_def_node_id: Option<u32>,
     pub logical_path: str,
+    pub filter: Option<str>,
+    pub rows_removed_by_filter: Option<f64>,
     pub cost: NodeCost,
     pub rows: NodeRows,
     pub time: NodeTime,
-    pub buffers_inclusive: Buffers,
-    pub buffers_exclusive: Buffers,
-    pub io_timing_inclusive_ms: IoTiming,
-    pub io_timing_exclusive_ms: IoTiming,
-    pub io_wall_ms: f64,
-    pub wal: WalStats,
-    pub details: NodeDetails,
-    pub parallel: ParallelInfo,
-    pub omitted_children: u32,
+    pub shared_hit_incl: u64,
+    pub shared_read_incl: u64,
+    pub shared_hit_excl: u64,
+    pub shared_read_excl: u64,
+    pub details: Option<std.Box<NodeColdDetails>>,
+    pub io_wal: Option<std.Box<NodeIoWal>>,
+    pub parallel: Option<std.Box<ParallelInfo>>,
+}
+
+@inline(always)
+pub fn PlanNode.buffers_inclusive(n: PlanNode) -> Buffers {
+    match n.io_wal {
+        .None => Buffers {
+            shared_hit: n.shared_hit_incl,
+            shared_read: n.shared_read_incl,
+            shared_dirtied: 0u64,
+            shared_written: 0u64,
+            local_hit: 0u64,
+            local_read: 0u64,
+            local_dirtied: 0u64,
+            local_written: 0u64,
+            temp_read: 0u64,
+            temp_written: 0u64,
+        },
+        .Some(b) => {
+            let e = b.view().extra_buf_incl
+            Buffers {
+                shared_hit: n.shared_hit_incl,
+                shared_read: n.shared_read_incl,
+                shared_dirtied: e.shared_dirtied,
+                shared_written: e.shared_written,
+                local_hit: e.local_hit,
+                local_read: e.local_read,
+                local_dirtied: e.local_dirtied,
+                local_written: e.local_written,
+                temp_read: e.temp_read,
+                temp_written: e.temp_written,
+            }
+        },
+    }
+}
+
+@inline(always)
+pub fn PlanNode.buffers_exclusive(n: PlanNode) -> Buffers {
+    match n.io_wal {
+        .None => Buffers {
+            shared_hit: n.shared_hit_excl,
+            shared_read: n.shared_read_excl,
+            shared_dirtied: 0u64,
+            shared_written: 0u64,
+            local_hit: 0u64,
+            local_read: 0u64,
+            local_dirtied: 0u64,
+            local_written: 0u64,
+            temp_read: 0u64,
+            temp_written: 0u64,
+        },
+        .Some(b) => {
+            let e = b.view().extra_buf_excl
+            Buffers {
+                shared_hit: n.shared_hit_excl,
+                shared_read: n.shared_read_excl,
+                shared_dirtied: e.shared_dirtied,
+                shared_written: e.shared_written,
+                local_hit: e.local_hit,
+                local_read: e.local_read,
+                local_dirtied: e.local_dirtied,
+                local_written: e.local_written,
+                temp_read: e.temp_read,
+                temp_written: e.temp_written,
+            }
+        },
+    }
+}
+
+@inline(always)
+pub fn PlanNode.exclusive_buffers_total(n: PlanNode) -> u64 {
+    let sh = sat_add(n.shared_hit_excl, n.shared_read_excl)
+    match n.io_wal {
+        .None => sh,
+        .Some(b) => sat_add(sh, b.view().extra_buf_excl.total_blocks()),
+    }
+}
+
+@inline(always)
+pub fn PlanNode.temp_written_excl(n: PlanNode) -> u64 {
+    match n.io_wal {
+        .None => 0u64,
+        .Some(b) => b.view().extra_buf_excl.temp_written,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.io_timing_inclusive(n: PlanNode) -> IoTiming {
+    match n.io_wal {
+        .None => IoTiming.zero(false),
+        .Some(b) => b.view().io_timing_inclusive_ms,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.io_timing_exclusive(n: PlanNode) -> IoTiming {
+    match n.io_wal {
+        .None => IoTiming.zero(false),
+        .Some(b) => b.view().io_timing_exclusive_ms,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.io_wall_ms(n: PlanNode) -> f64 {
+    match n.io_wal {
+        .None => 0.0,
+        .Some(b) => b.view().io_wall_ms,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.wal(n: PlanNode) -> WalStats {
+    match n.io_wal {
+        .None => WalStats.zero(),
+        .Some(b) => b.view().wal,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.workers_planned(n: PlanNode) -> u32 {
+    match n.parallel {
+        .None => 0u32,
+        .Some(b) => b.view().workers_planned,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.workers_launched(n: PlanNode) -> u32 {
+    match n.parallel {
+        .None => 0u32,
+        .Some(b) => b.view().workers_launched,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.effective_participants(n: PlanNode) -> u32 {
+    match n.parallel {
+        .None => 1u32,
+        .Some(b) => b.view().effective_participants,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.max_worker_ms(n: PlanNode) -> Option<f64> {
+    match n.parallel {
+        .None => .None,
+        .Some(b) => b.view().max_worker_ms,
+    }
+}
+
+@inline(always)
+pub fn PlanNode.cte_def_node_id(n: PlanNode) -> Option<u32> {
+    match n.details {
+        .None => .None,
+        .Some(b) => b.view().cte_def_node_id,
+    }
+}
+
+pub fn PlanNode.take_or_init_details(mut n: PlanNode) -> std.Box<NodeColdDetails> {
+    let cur = std.mem.take(mut n.details)
+    match move cur {
+        .Some(existing) => existing,
+        .None => std.Box.new(NodeColdDetails.empty()),
+    }
+}
+
+pub fn PlanNode.take_or_init_io_wal(mut n: PlanNode) -> std.Box<NodeIoWal> {
+    let cur = std.mem.take(mut n.io_wal)
+    match move cur {
+        .Some(existing) => existing,
+        .None => std.Box.new(NodeIoWal.zero(false)),
+    }
+}
+
+pub fn PlanNode.take_or_init_parallel(mut n: PlanNode) -> std.Box<ParallelInfo> {
+    let cur = std.mem.take(mut n.parallel)
+    match move cur {
+        .Some(existing) => existing,
+        .None => std.Box.new(ParallelInfo.default()),
+    }
+}
+
+pub fn PlanNode.set_buffers_inclusive(mut n: PlanNode, b: Buffers) {
+    n.shared_hit_incl = b.shared_hit
+    n.shared_read_incl = b.shared_read
+    let ex = ExtraBuffers {
+        shared_dirtied: b.shared_dirtied,
+        shared_written: b.shared_written,
+        local_hit: b.local_hit,
+        local_read: b.local_read,
+        local_dirtied: b.local_dirtied,
+        local_written: b.local_written,
+        temp_read: b.temp_read,
+        temp_written: b.temp_written,
+    }
+    if !ex.is_zero() || n.io_wal.is_some() {
+        let bx = n.take_or_init_io_wal()
+        let sl = bx.view_of_mut()
+        sl[0u64].extra_buf_incl = ex
+        n.io_wal = .Some(move bx)
+    }
+}
+
+pub fn PlanNode.to_raw_details(n: PlanNode) -> NodeDetails {
+    match n.details {
+        .None => NodeDetails {
+            filter: n.filter.clone(),
+            index_cond: .None,
+            hash_cond: .None,
+            merge_cond: .None,
+            join_filter: .None,
+            recheck_cond: .None,
+            one_time_filter: .None,
+            sort_key: .None,
+            group_key: .None,
+            cache_key: .None,
+            function_call: .None,
+            output: .None,
+            rows_removed_by_filter: n.rows_removed_by_filter,
+            rows_removed_by_join_filter: .None,
+            rows_removed_by_index_recheck: .None,
+            sort_method: .None,
+            sort_space_type: .None,
+            sort_space_kb: .None,
+            hash_batches: .None,
+            lossy_heap_blocks: .None,
+            heap_fetches: .None,
+            subplans_removed: .None,
+            join_type: .None,
+            strategy: .None,
+            scan_direction: .None,
+            partial_mode: .None,
+        },
+        .Some(b) => {
+            let d = b.view()
+            NodeDetails {
+                filter: n.filter.clone(),
+                index_cond: d.index_cond.clone(),
+                hash_cond: d.hash_cond.clone(),
+                merge_cond: d.merge_cond.clone(),
+                join_filter: d.join_filter.clone(),
+                recheck_cond: d.recheck_cond.clone(),
+                one_time_filter: d.one_time_filter.clone(),
+                sort_key: d.sort_key.clone(),
+                group_key: d.group_key.clone(),
+                cache_key: d.cache_key.clone(),
+                function_call: d.function_call.clone(),
+                output: d.output.clone(),
+                rows_removed_by_filter: n.rows_removed_by_filter,
+                rows_removed_by_join_filter: d.rows_removed_by_join_filter,
+                rows_removed_by_index_recheck: d.rows_removed_by_index_recheck,
+                sort_method: d.sort_method.clone(),
+                sort_space_type: d.sort_space_type.clone(),
+                sort_space_kb: d.sort_space_kb,
+                hash_batches: d.hash_batches,
+                lossy_heap_blocks: d.lossy_heap_blocks,
+                heap_fetches: d.heap_fetches,
+                subplans_removed: d.subplans_removed,
+                join_type: d.join_type.clone(),
+                strategy: d.strategy.clone(),
+                scan_direction: d.scan_direction.clone(),
+                partial_mode: d.partial_mode.clone(),
+            }
+        },
+    }
 }
 
 pub struct AnalysisResult {

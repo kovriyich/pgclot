@@ -288,8 +288,13 @@ priv fn rename(mut p: pgclot_core.model.AnalysisResult, from: str, to: str) {
         if p.nodes[i].alias == .Some(from.clone()) {
             p.nodes[i].alias = .Some(to.clone())
         }
-        if p.nodes[i].index_name == .Some(from.clone()) {
-            p.nodes[i].index_name = .Some(to.clone())
+        if p.nodes[i].details is .Some(db) {
+            if db.view().index_name == .Some(from.clone()) {
+                let bx = p.nodes[i].take_or_init_details()
+                let sl = bx.view_of_mut()
+                sl[0u64].index_name = .Some(to.clone())
+                p.nodes[i].details = .Some(move bx)
+            }
         }
     }
 }

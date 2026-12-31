@@ -219,14 +219,32 @@ pub fn read_file_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } 
     if st.kind is .Dir {
         fail cmd_err("'${path}' is a directory")
     }
-    let buf = std.bytes.Bytes.new()
+    let is_reg = st.kind is .File
+    let init_cap = if is_reg {
+        if st.len > max_bytes {
+            fail cmd_err("input '${path}' exceeds the --max-input-mb limit")
+        }
+        st.len + 1u64
+    } else {
+        65536u64
+    }
+    let buf = std.bytes.Bytes.with_capacity(init_cap)
     let done = false
     while !done {
         // Probe one byte beyond the limit so oversize input is detected deterministically.
-        let want = max_bytes + 1u64 - buf.len()
-        if want == 0u64 {
+        let rem_limit = max_bytes + 1u64 - buf.len()
+        if rem_limit == 0u64 {
             done = true
         } else {
+            // For regular files, cap reads to st.len while below it and probe 1 byte at EOF
+            // so read_some_max reuses the +1 spare byte instead of doubling capacity to 2x.
+            let want = if is_reg && buf.len() < st.len {
+                st.len - buf.len()
+            } else if is_reg && buf.len() == st.len {
+                1u64
+            } else {
+                rem_limit
+            }
             let n = try {
                 std.sys.Fs.read_some_max(fd, mut buf, want)?
             } catch {
@@ -241,7 +259,7 @@ pub fn read_file_bounded(path: str, max_bytes: u64) -> str needs { std.sys.Fs } 
         }
     }
     let text = try {
-        buf.to_str()?
+        buf.into_str()?
     } catch {
         _ => fail cmd_err("input '${path}' is not valid UTF-8"),
     }
@@ -260,7 +278,7 @@ pub fn read_stdin_bounded(max_bytes: u64) -> str needs { std.sys.Stdio } fails {
         },
     }
     let text = try {
-        bytes.to_str()?
+        bytes.into_str()?
     } catch {
         _ => fail cmd_err("stdin is not valid UTF-8"),
     }
@@ -287,36 +305,136 @@ pub fn resolve_query(q: Option<str>, max_bytes: u64) -> Option<str> needs { std.
     .Some(raw.clone())
 }
 
-priv fn write_stdout(text: str, newline: bool) needs { std.sys.Stdio } fails { CmdError } {
-    let b = std.bytes.Bytes.new()
-    b.push_str(text)
-    if newline && !text.ends_with("\n") {
-        b.push_byte('\n')
-    }
+priv fn ends_with_nl(bytes: [u8]) -> bool {
+    bytes.len > 0u64 && bytes[bytes.len - 1u64] == '\n'
+}
+
+priv fn write_stdout_bytes(bytes: [u8], newline: bool) needs { std.sys.Stdio } fails { CmdError } {
     let ok = try {
-        std.sys.Stdio.write_out_or_broken_pipe(b.view_of())?
+        std.sys.Stdio.write_out_or_broken_pipe(bytes)?
     } catch {
         e => fail e_io("cannot write stdout", e),
     }
-    let _ = ok
+    if ok && newline && !ends_with_nl(bytes) {
+        let _ok2 = try {
+            std.sys.Stdio.write_out_or_broken_pipe("\n")?
+        } catch {
+            e => fail e_io("cannot write stdout", e),
+        }
+    }
 }
 
-/// Writes the rendered report to `--out <file>` or stdout.
-priv fn emit(text: str, out: Option<str>, newline: bool) needs { std.sys.Stdio, std.sys.Fs } fails { CmdError } {
+priv fn write_stdout(text: str, newline: bool) needs { std.sys.Stdio } fails { CmdError } {
+    write_stdout_bytes(text, newline)?
+}
+
+/// Writes the rendered report bytes to `--out <file>` or stdout without copying or re-validating UTF-8.
+priv fn emit_bytes(bytes: [u8], out: Option<str>, newline: bool) needs { std.sys.Stdio, std.sys.Fs } fails { CmdError } {
     match out {
         .Some(path) => {
-            let b = std.bytes.Bytes.new()
-            b.push_str(text)
-            if newline && !text.ends_with("\n") {
-                b.push_byte('\n')
-            }
-            try {
-                std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+            let fd = try {
+                std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600u32)?
             } catch {
                 e => fail e_io("cannot write '${path}'", e),
             }
+            let write_err: Option<std.sys.IoError> = try {
+                std.sys.Fs.write_all(fd, bytes)?
+                if newline && !ends_with_nl(bytes) {
+                    std.sys.Fs.write_all(fd, "\n")?
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            let close_err: Option<std.sys.IoError> = try {
+                std.sys.Fs.close(move fd)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if write_err is .Some(e) {
+                fail e_io("cannot write '${path}'", e)
+            }
+            if close_err is .Some(e) {
+                fail e_io("cannot write '${path}'", e)
+            }
         },
-        .None => write_stdout(text, newline)?,
+        .None => write_stdout_bytes(bytes, newline)?,
+    }
+}
+
+/// Streams a single-pass script-safe JSON payload inside `VIEWER_HTML` directly to `--out` or stdout
+/// without concatenating a full HTML string or rescanning the JSON.
+priv fn emit_html_with_json_bytes(json_bytes: [u8], out: Option<str>, newline: bool)
+    needs { std.sys.Stdio, std.sys.Fs }
+    fails { CmdError }
+{
+    let sp = try {
+        pgclot.adapters.html_export.template_spans()?
+    } catch {
+        e => fail e_html(e),
+    }
+    let vbs: [u8] = pgclot.adapters.html_export.VIEWER_HTML
+    let prefix = vbs[0u64..sp.prefix_end]
+    let suffix = vbs[sp.suffix_start..vbs.len]
+    let need_nl = newline && !ends_with_nl(suffix)
+    match out {
+        .Some(path) => {
+            let fd = try {
+                std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600u32)?
+            } catch {
+                e => fail e_io("cannot write '${path}'", e),
+            }
+            let write_err: Option<std.sys.IoError> = try {
+                std.sys.Fs.write_all(fd, prefix)?
+                std.sys.Fs.write_all(fd, json_bytes)?
+                std.sys.Fs.write_all(fd, suffix)?
+                if need_nl {
+                    std.sys.Fs.write_all(fd, "\n")?
+                }
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            let close_err: Option<std.sys.IoError> = try {
+                std.sys.Fs.close(move fd)?
+                .None
+            } catch {
+                e => .Some(e),
+            }
+            if write_err is .Some(e) {
+                fail e_io("cannot write '${path}'", e)
+            }
+            if close_err is .Some(e) {
+                fail e_io("cannot write '${path}'", e)
+            }
+        },
+        .None => {
+            let ok1 = try {
+                std.sys.Stdio.write_out_or_broken_pipe(prefix)?
+            } catch {
+                e => fail e_io("cannot write stdout", e),
+            }
+            if !ok1 { return }
+            let ok2 = try {
+                std.sys.Stdio.write_out_or_broken_pipe(json_bytes)?
+            } catch {
+                e => fail e_io("cannot write stdout", e),
+            }
+            if !ok2 { return }
+            let ok3 = try {
+                std.sys.Stdio.write_out_or_broken_pipe(suffix)?
+            } catch {
+                e => fail e_io("cannot write stdout", e),
+            }
+            if ok3 && need_nl {
+                let _ok4 = try {
+                    std.sys.Stdio.write_out_or_broken_pipe("\n")?
+                } catch {
+                    e => fail e_io("cannot write stdout", e),
+                }
+            }
+        },
     }
 }
 
@@ -425,81 +543,91 @@ priv fn budget_of(c: CommonOptions) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Rendering
+// Rendering & zero-copy emission
 // ---------------------------------------------------------------------------------------------
 
-priv fn render_plan(plan: pgclot_core.model.AnalysisResult, fmt: str, c: CommonOptions) -> str needs { std.sys.Env, std.sys.Stdio } fails { CmdError } {
+priv fn emit_plan(plan: pgclot_core.model.AnalysisResult, fmt: str, c: CommonOptions)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { CmdError }
+{
+    let nl = c.budget.is_none()
     if fmt == "json" {
-        return try {
-            pgclot_core.format_analysis_json(plan, budget_of(c))?
+        let bytes = try {
+            pgclot_core.budget_json.serialize_analysis_json_bytes(plan, budget_of(c), false)?
         } catch {
             e => fail e_core(e),
         }
-    }
-    if fmt == "md" {
-        return pgclot_core.format_analysis_md(plan, fmt_opts(c))
+        emit_bytes(bytes.view_of(), c.out, nl)?
+        return
     }
     if fmt == "html" {
-        return try {
-            pgclot.adapters.html_export.render_plan_html(plan)?
-        } catch {
-            e => fail e_html(e),
-        }
-    }
-    pgclot_core.format_analysis_table(plan, fmt_opts(c))
-}
-
-priv fn render_diff(diff: pgclot_core.model.DiffResult, fmt: str, c: CommonOptions) -> str needs { std.sys.Env, std.sys.Stdio } fails { CmdError } {
-    if fmt == "json" {
-        return try {
-            pgclot_core.format_diff_json(diff, budget_of(c))?
+        let bytes = try {
+            pgclot_core.budget_json.serialize_analysis_json_bytes(plan, .None, true)?
         } catch {
             e => fail e_core(e),
         }
+        emit_html_with_json_bytes(bytes.view_of(), c.out, nl)?
+        return
     }
     if fmt == "md" {
-        return pgclot_core.format_diff_md(diff, fmt_opts(c))
+        emit_bytes(pgclot_core.format_analysis_md(plan, fmt_opts(c)), c.out, nl)?
+        return
     }
-    if fmt == "html" {
-        return try {
-            pgclot.adapters.html_export.render_diff_html(diff)?
-        } catch {
-            e => fail e_html(e),
-        }
-    }
-    pgclot_core.format_diff_table(diff, fmt_opts(c))
+    emit_bytes(pgclot_core.format_analysis_table(plan, fmt_opts(c)), c.out, nl)?
 }
 
-priv fn open_web(html: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    try {
-        let path = pgclot.adapters.html_export.open_in_browser(html)?
-        std.sys.Stdio.eprintln("opened ${path}")
-        0u8
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln(pgclot.adapters.html_export.error_text(e))
-            2u8
-        },
+priv fn emit_diff(diff: pgclot_core.model.DiffResult, fmt: str, c: CommonOptions)
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { CmdError }
+{
+    let nl = c.budget.is_none()
+    if fmt == "json" {
+        let bytes = try {
+            pgclot_core.budget_json.serialize_diff_json_bytes(diff, budget_of(c), false)?
+        } catch {
+            e => fail e_core(e),
+        }
+        emit_bytes(bytes.view_of(), c.out, nl)?
+        return
     }
+    if fmt == "html" {
+        let bytes = try {
+            pgclot_core.budget_json.serialize_diff_json_bytes(diff, .None, true)?
+        } catch {
+            e => fail e_core(e),
+        }
+        emit_html_with_json_bytes(bytes.view_of(), c.out, nl)?
+        return
+    }
+    if fmt == "md" {
+        emit_bytes(pgclot_core.format_diff_md(diff, fmt_opts(c)), c.out, nl)?
+        return
+    }
+    emit_bytes(pgclot_core.format_diff_table(diff, fmt_opts(c)), c.out, nl)?
 }
 
 /// Final presentation of one plan: `--tui` / `--web` / formatted output.
-priv fn present_plan(plan: pgclot_core.model.AnalysisResult, fmt: str, c: CommonOptions, mouse: bool) -> CommandOutcome
+priv fn present_plan(move plan: pgclot_core.model.AnalysisResult, fmt: str, c: CommonOptions, mouse: bool) -> CommandOutcome
     needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio }
     fails { CmdError }
 {
     if c.tui {
-        return CommandOutcome.LaunchTuiPlan { plan: plan.clone(), opts: tui_opts(c, mouse) }
+        return CommandOutcome.LaunchTuiPlan { plan: plan, opts: tui_opts(c, mouse) }
     }
     if c.web {
-        let html = try {
-            pgclot.adapters.html_export.render_plan_html(plan)?
+        let code = try {
+            let path = pgclot.adapters.html_export.open_plan_in_browser(plan)?
+            std.sys.Stdio.eprintln("opened ${path}")
+            0u8
         } catch {
-            e => fail e_html(e),
+            e => {
+                std.sys.Stdio.eprintln(pgclot.adapters.html_export.error_text(e))
+                2u8
+            },
         }
-        return exit_with(open_web(html))
+        return exit_with(code)
     }
-    emit(render_plan(plan, fmt, c)?, c.out, c.budget.is_none())?
+    emit_plan(plan, fmt, c)?
     exit_with(0u8)
 }
 
@@ -732,8 +860,8 @@ priv struct Saved {
 
 priv fn save_analysis(
     plan: pgclot_core.model.AnalysisResult,
-    raw_input: str,
-    sample_sql: str,
+    move raw_input: str,
+    move sample_sql: str,
     source: str,
     c: CommonOptions,
     s: SaveOptions,
@@ -754,8 +882,8 @@ priv fn save_analysis(
     }
     let req = pgclot.adapters.store.SaveRequest {
         analysis: plan.clone(),
-        raw_input: raw_input.clone(),
-        sample_sql: sample_sql.clone(),
+        raw_input: raw_input,
+        sample_sql: sample_sql,
         source: source.clone(),
         label: s.label.clone() ?? "",
         git_rev,
@@ -796,7 +924,7 @@ priv fn validate_analyze(c: CommonOptions, s: SaveOptions) -> str needs { std.sy
 }
 
 priv fn finish_analysis(
-    raw: str,
+    move raw: str,
     sql: Option<str>,
     source: str,
     c: CommonOptions,
@@ -821,7 +949,7 @@ priv fn finish_analysis(
         e => fail e_core(e),
     }
     if s.save {
-        let saved = save_analysis(result, raw, sql.clone() ?? "", source, c, s)?
+        let saved = save_analysis(result, move raw, sql.clone() ?? "", source, c, s)?
         for w in saved.warnings {
             std.sys.Stdio.eprintln(w)
         }
@@ -837,7 +965,7 @@ priv fn finish_analysis(
     if mode != .None {
         result = pgclot_core.redact_analysis(move result, mode)
     }
-    present_plan(result, fmt, c, false)?
+    present_plan(move result, fmt, c, false)?
 }
 
 pub fn exec_analyze(o: AnalyzeOptions) -> CommandOutcome
@@ -849,7 +977,7 @@ pub fn exec_analyze(o: AnalyzeOptions) -> CommandOutcome
         let sql = resolve_query(o.save.query, cap)?
         let raw = read_input(o.file, cap)?
         let source = if o.file.is_none() || o.file == .Some("-") { "stdin" } else { "file" }
-        finish_analysis(raw, sql, source, o.common, o.save, fmt, cap, .None)?
+        finish_analysis(move raw, sql, source, o.common, o.save, fmt, cap, .None)?
     } catch {
         e => fail_outcome(e),
     }
@@ -906,26 +1034,28 @@ pub fn exec_run(o: RunOptions) -> CommandOutcome
         ropts.lock_timeout_ms = o.lock_timeout_ms.to_u64()
         ropts.connect_timeout_sec = o.connect_timeout_sec.to_u64()
         ropts.max_output_bytes = cap
-        // Pure preflight (no process spawn, no signal installation).
-        let _clean = try {
-            pgclot.adapters.psql_runner.preflight(ropts)?
-        } catch {
-            e => fail e_psql(e),
-        }
-        if std.sys.which(ropts.psql_bin, .AllowScripts) is .None {
-            fail cmd_err("psql executable not found in PATH; install PostgreSQL client tools")
-        }
-        // 2. Only now: warn and run.
-        if o.allow_dml {
+        // Single-pass preflight & execution: validate options, DSN, SQL, and psql BEFORE DML warning.
+        let out = if o.allow_dml {
+            let prep = try {
+                pgclot.adapters.psql_runner.prepare_run(ropts)?
+            } catch {
+                e => fail e_psql(e),
+            }
             std.sys.Stdio.eprintln(pgclot.adapters.psql_runner.ALLOW_DML_WARNING)
-        }
-        let out = try {
-            pgclot.adapters.psql_runner.run_explain(ropts)?
-        } catch {
-            e => fail e_psql(e),
+            try {
+                pgclot.adapters.psql_runner.run_explain_prepared(move prep)?
+            } catch {
+                e => fail e_psql(e),
+            }
+        } else {
+            try {
+                pgclot.adapters.psql_runner.run_explain(ropts)?
+            } catch {
+                e => fail e_psql(e),
+            }
         }
         // `--sql` text drives the fingerprint; pg_version comes from psql when known.
-        finish_analysis(out.stdout, .Some(sql), "psql", o.common, o.save, fmt, cap, out.pg_version)?
+        finish_analysis(move out.stdout, .Some(sql), "psql", o.common, o.save, fmt, cap, out.pg_version)?
     } catch {
         e => fail_outcome(e),
     }
@@ -988,7 +1118,8 @@ priv fn load_two_db_runs(
     }
 }
 
-priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i64) -> DiffBundle
+priv fn load_two_plans(a: str, b: str, c: CommonOptions)
+    -> (pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CmdError }
 {
     let cap = input_cap_bytes(c.max_input_mb)?
@@ -1004,7 +1135,7 @@ priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i6
     }
     let a_is_db = pgclot.adapters.store_ops.is_db_ref(pa_ref)
     let b_is_db = pgclot.adapters.store_ops.is_db_ref(pb_ref)
-    let (plan_a, plan_b) = if a_is_db && b_is_db {
+    if a_is_db && b_is_db {
         let db_path = try {
             pgclot.adapters.store.resolve_db_path(c.db)?
         } catch {
@@ -1028,6 +1159,12 @@ priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i6
     } else {
         (load_non_db_ref(a, cap)?, load_non_db_ref(b, cap)?)
     }
+}
+
+priv fn build_diff(a: str, b: str, c: CommonOptions, min_ms: f64, min_blocks: i64) -> DiffBundle
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { CmdError }
+{
+    let (plan_a, plan_b) = load_two_plans(a, b, c)?
     let red = pgclot_core.diff_analyses_with_plans_owned(move plan_a, move plan_b, pgclot_core.DiffRequest {
         ref_a: a.clone(),
         ref_b: b.clone(),
@@ -1053,22 +1190,9 @@ pub fn exec_diff(o: DiffCommandOptions) -> CommandOutcome
 {
     try {
         let fmt = validate_diff(o)?
-        let bundle = build_diff(o.a, o.b, o.common, o.gate.min_ms, o.gate.min_buffer_blocks)?
-        let warnings: Vec<str> = []
-        let failures: Vec<str> = []
-        let code = 0u8
-        if o.gate.enabled {
-            let ev = pgclot.adapters.ci_gate.evaluate(bundle.diff, bundle.plan_a, bundle.plan_b, o.gate)
-            if ev.exit_code == 2u8 {
-                std.sys.Stdio.eprintln(ev.error.clone() ?? "invalid CI gate configuration")
-                return exit_with(2u8)
-            }
-            code = ev.exit_code
-            warnings = ev.warnings.clone()
-            failures = ev.failures.clone()
-        }
-        let shown = redact_bundle(move bundle, mode_of(o.common))
         if o.common.tui {
+            let bundle = build_diff(o.a, o.b, o.common, o.gate.min_ms, o.gate.min_buffer_blocks)?
+            let shown = redact_bundle(move bundle, mode_of(o.common))
             let DiffBundle { diff, plan_a, plan_b } = move shown
             return CommandOutcome.LaunchTuiDiff {
                 diff,
@@ -1077,15 +1201,50 @@ pub fn exec_diff(o: DiffCommandOptions) -> CommandOutcome
                 opts: tui_opts(o.common, false),
             }
         }
-        if o.common.web {
-            let html = try {
-                pgclot.adapters.html_export.render_diff_html(shown.diff)?
-            } catch {
-                e => fail e_html(e),
+        let (plan_a, plan_b) = load_two_plans(o.a, o.b, o.common)?
+        let both_buffers = plan_a.has_buffers && plan_b.has_buffers
+        let keep_nodes = o.common.web || fmt == "json" || fmt == "html"
+        let diff = pgclot_core.diff_analyses_owned(
+            move plan_a,
+            move plan_b,
+            pgclot_core.DiffRequest {
+                ref_a: o.a.clone(),
+                ref_b: o.b.clone(),
+                diff_opts: pgclot_core.model.DiffOptions {
+                    min_ms: o.gate.min_ms,
+                    min_buf_blocks: std.num.max(o.gate.min_buffer_blocks, 0i64).to_u64(),
+                },
+                redact: mode_of(o.common),
+            },
+            keep_nodes,
+        )
+        let warnings: Vec<str> = []
+        let failures: Vec<str> = []
+        let code = 0u8
+        if o.gate.enabled {
+            let ev = pgclot.adapters.ci_gate.evaluate(diff, both_buffers, o.gate)
+            if ev.exit_code == 2u8 {
+                std.sys.Stdio.eprintln(ev.error.clone() ?? "invalid CI gate configuration")
+                return exit_with(2u8)
             }
-            return exit_with(open_web(html))
+            code = ev.exit_code
+            warnings = ev.warnings.clone()
+            failures = ev.failures.clone()
         }
-        emit(render_diff(shown.diff, fmt, o.common)?, o.common.out, o.common.budget.is_none())?
+        if o.common.web {
+            let web_code = try {
+                let path = pgclot.adapters.html_export.open_diff_in_browser(diff)?
+                std.sys.Stdio.eprintln("opened ${path}")
+                0u8
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln(pgclot.adapters.html_export.error_text(e))
+                    2u8
+                },
+            }
+            return exit_with(web_code)
+        }
+        emit_diff(diff, fmt, o.common)?
         for w in warnings {
             std.sys.Stdio.eprintln("warning: ${w}")
         }
@@ -1167,23 +1326,33 @@ pub fn exec_export(o: ExportOptions) -> CommandOutcome
         // Export output never contains ANSI color escapes (honours --no-color and NO_COLOR).
         c.no_color = true
         let mode = mode_of(c)
-        let text = match o.b {
+        match o.b {
             .None => {
                 let plan = load_ref(o.a, c)?
                 let shown = if mode != .None { pgclot_core.redact_analysis(move plan, mode) } else { plan }
-                render_plan(shown, fmt, c)?
+                emit_plan(shown, fmt, c)?
             },
             .Some(b) => {
                 if o.a == "-" && b == "-" {
                     fail cmd_err("stdin ('-') can be used for only one of <A> and <B>")
                 }
+                let (plan_a, plan_b) = load_two_plans(o.a, b, c)?
+                let keep_nodes = fmt == "json" || fmt == "html"
                 let dflt = pgclot_core.model.DiffOptions.default()
-                let bundle = build_diff(o.a, b, c, dflt.min_ms, dflt.min_buf_blocks.to_i64())?
-                let shown = redact_bundle(move bundle, mode)
-                render_diff(shown.diff, fmt, c)?
+                let diff = pgclot_core.diff_analyses_owned(
+                    move plan_a,
+                    move plan_b,
+                    pgclot_core.DiffRequest {
+                        ref_a: o.a.clone(),
+                        ref_b: b.clone(),
+                        diff_opts: dflt,
+                        redact: mode,
+                    },
+                    keep_nodes,
+                )
+                emit_diff(diff, fmt, c)?
             },
         }
-        emit(text, c.out, c.budget.is_none())?
         exit_with(0u8)
     } catch {
         e => fail_outcome(e),
@@ -1221,7 +1390,7 @@ pub fn exec_history_save(o: AnalyzeOptions) -> CommandOutcome
         } catch {
             e => fail e_core(e),
         }
-        let saved = save_analysis(plan, raw, sql.clone() ?? "", source, c, s)?
+        let saved = save_analysis(plan, move raw, sql.clone() ?? "", source, c, s)?
         for w in saved.warnings {
             std.sys.Stdio.eprintln(w)
         }
@@ -1232,68 +1401,74 @@ pub fn exec_history_save(o: AnalyzeOptions) -> CommandOutcome
     }
 }
 
-priv fn json_str(s: str) -> str {
-    let out = "\""
-    for ch in s.chars() {
-        if ch == '"' {
-            out.push("\\\"")
-        } else if ch == '\\' {
-            out.push("\\\\")
-        } else if ch == '\n' {
-            out.push("\\n")
-        } else if ch == '\r' {
-            out.push("\\r")
-        } else if ch == '\t' {
-            out.push("\\t")
-        } else if ch < 32u32 {
-            out.push("\\u00")
-            out.push(hex_nibble(ch >> 4u32))
-            out.push(hex_nibble(ch & 15u32))
-        } else {
-            out.push_char(ch)
-        }
+priv fn push_run_json_f64(mut out: std.bytes.Bytes, mut tmp: str, f: f64) {
+    if std.f64.is_finite(f) {
+        tmp.clear()
+        std.text.push_f64_shortest(mut tmp, f)
+        out.push_str(tmp)
+    } else {
+        out.push_byte('0')
     }
-    out.push("\"")
-    out
 }
 
-priv fn hex_nibble(n: u32) -> str {
-    let digits = "0123456789abcdef"
-    digits[n.to_u64()..n.to_u64() + 1u64].clone()
-}
-
-priv fn json_num(f: f64) -> str {
-    if std.f64.is_finite(f) { "${f}" } else { "0" }
-}
-
-pub fn render_runs_json(rows: Vec<pgclot.adapters.store_ops.RunSummaryRow>) -> str {
-    let out = "["
+priv fn render_runs_json_bytes(rows: Vec<pgclot.adapters.store_ops.RunSummaryRow>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2u64 + rows.len() * 320u64)
+    let tmp: str = ""
+    out.push_byte('[')
     let first = true
     for r in rows {
         if !first {
-            out.push(",")
+            out.push_byte(',')
         }
         first = false
-        out.push("{\"id\":${r.id},\"query_fingerprint\":${json_str(r.query_fingerprint)},")
-        out.push("\"fp_source\":${json_str(pgclot_core.model.FpSource.as_str(r.fp_source))},\"tags\":[")
+        out.push_str("{\"id\":")
+        out.push_i64(r.id)
+        out.push_str(",\"query_fingerprint\":")
+        std.json.push_str(mut out, r.query_fingerprint)
+        out.push_str(",\"fp_source\":")
+        std.json.push_str(mut out, pgclot_core.model.FpSource.as_str(r.fp_source))
+        out.push_str(",\"tags\":[")
         let tfirst = true
         for t in r.tags {
             if !tfirst {
-                out.push(",")
+                out.push_byte(',')
             }
             tfirst = false
-            out.push(json_str(t))
+            std.json.push_str(mut out, t)
         }
-        out.push("],\"label\":${json_str(r.label)},\"pg_version\":${json_str(r.pg_version)},")
-        out.push("\"git_rev\":${json_str(r.git_rev)},\"source\":${json_str(r.source)},")
-        out.push("\"input_format\":${json_str(r.input_format)},\"created_at_ns\":${r.created_at_ns},")
-        out.push("\"is_analyzed\":${r.is_analyzed},\"execution_ms\":${json_num(r.execution_ms)},")
-        out.push("\"planning_ms\":${json_num(r.planning_ms)},\"total_buffers\":${r.total_buffers},")
-        out.push("\"shared_read_blocks\":${r.shared_read_blocks},\"temp_written_blocks\":${r.temp_written_blocks},")
-        out.push("\"max_row_skew\":${json_num(r.max_row_skew)},\"node_count\":${r.node_count},")
-        out.push("\"critical_advice_count\":${r.critical_advice_count}}")
+        out.push_str("],\"label\":")
+        std.json.push_str(mut out, r.label)
+        out.push_str(",\"pg_version\":")
+        std.json.push_str(mut out, r.pg_version)
+        out.push_str(",\"git_rev\":")
+        std.json.push_str(mut out, r.git_rev)
+        out.push_str(",\"source\":")
+        std.json.push_str(mut out, r.source)
+        out.push_str(",\"input_format\":")
+        std.json.push_str(mut out, r.input_format)
+        out.push_str(",\"created_at_ns\":")
+        out.push_i64(r.created_at_ns)
+        out.push_str(",\"is_analyzed\":")
+        out.push_str(if r.is_analyzed { "true" } else { "false" })
+        out.push_str(",\"execution_ms\":")
+        push_run_json_f64(mut out, mut tmp, r.execution_ms)
+        out.push_str(",\"planning_ms\":")
+        push_run_json_f64(mut out, mut tmp, r.planning_ms)
+        out.push_str(",\"total_buffers\":")
+        out.push_i64(r.total_buffers)
+        out.push_str(",\"shared_read_blocks\":")
+        out.push_i64(r.shared_read_blocks)
+        out.push_str(",\"temp_written_blocks\":")
+        out.push_i64(r.temp_written_blocks)
+        out.push_str(",\"max_row_skew\":")
+        push_run_json_f64(mut out, mut tmp, r.max_row_skew)
+        out.push_str(",\"node_count\":")
+        out.push_i64(r.node_count)
+        out.push_str(",\"critical_advice_count\":")
+        out.push_i64(r.critical_advice_count)
+        out.push_byte('}')
     }
-    out.push("]")
+    out.push_byte(']')
     out
 }
 
@@ -1306,22 +1481,23 @@ priv fn is_bidi_control(ch: u32) -> bool {
 // Strips ANSI escape sequences (CSI/OSC/DCS/2-byte ESC), C0/C1 controls, DEL, and BiDi overrides,
 // replacing CR/LF/TAB with spaces to prevent terminal and table-row injection.
 priv fn sanitize_cell(s: str, ascii_only: bool) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let n = s.len()
+    let bs: [u8] = s
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
     let i = 0u64
     while i < n {
-        let b = s.byte(i)
+        let b = bs[i]
         if b == 0x1Bu8 {
             i += 1u64
             if i < n {
-                let nx = s.byte(i)
+                let nx = bs[i]
                 if nx == '[' {
                     // CSI: ESC [ <params 0x30-0x3F>* <interm 0x20-0x2F>* <final 0x40-0x7E>
                     i += 1u64
-                    while i < n && s.byte(i) >= 0x20u8 && s.byte(i) <= 0x3Fu8 {
+                    while i < n && bs[i] >= 0x20u8 && bs[i] <= 0x3Fu8 {
                         i += 1u64
                     }
-                    if i < n && s.byte(i) >= 0x40u8 && s.byte(i) <= 0x7Eu8 {
+                    if i < n && bs[i] >= 0x40u8 && bs[i] <= 0x7Eu8 {
                         i += 1u64
                     }
                 } else if nx == ']' || nx == 'P' || nx == 'X' || nx == '^' || nx == '_' {
@@ -1329,11 +1505,11 @@ priv fn sanitize_cell(s: str, ascii_only: bool) -> str {
                     i += 1u64
                     let ended = false
                     while i < n && !ended {
-                        let c = s.byte(i)
+                        let c = bs[i]
                         if c == 0x07u8 {
                             i += 1u64
                             ended = true
-                        } else if c == 0x1Bu8 && i + 1u64 < n && s.byte(i + 1u64) == '\\' {
+                        } else if c == 0x1Bu8 && i + 1u64 < n && bs[i + 1u64] == '\\' {
                             i += 2u64
                             ended = true
                         } else {
@@ -1361,7 +1537,7 @@ priv fn sanitize_cell(s: str, ascii_only: bool) -> str {
                 if ascii_only {
                     out.push_byte('?')
                 } else {
-                    out.push_str_range(s, i, step)
+                    out.push_bytes(bs[i..(i + step)])
                 }
             }
             i += step
@@ -1452,8 +1628,12 @@ pub fn exec_history_list(o: ListOptions) -> CommandOutcome needs { std.sys.Fs, s
         }
         let no_color = o.no_color || std.sys.Env.var_non_empty("NO_COLOR").is_some() || !std.sys.Stdio.is_tty(1i32)
         let fopts = pgclot_core.format_md.FormatOptions { ascii: o.ascii, no_color }
-        let text = if fmt == "json" { render_runs_json(rows) } else { render_runs_table(rows, fopts) }
-        write_stdout(text, true)?
+        if fmt == "json" {
+            let bytes = render_runs_json_bytes(rows)
+            write_stdout_bytes(bytes.view_of(), true)?
+        } else {
+            write_stdout(render_runs_table(rows, fopts), true)?
+        }
         exit_with(0u8)
     } catch {
         e => fail_outcome(e),
@@ -1477,7 +1657,7 @@ pub fn exec_history_show(o: ShowOptions) -> CommandOutcome
         let plan = load_ref(o.reference, c)?
         let mode = mode_of(c)
         let shown = if mode != .None { pgclot_core.redact_analysis(move plan, mode) } else { plan }
-        present_plan(shown, fmt, c, false)?
+        present_plan(move shown, fmt, c, false)?
     } catch {
         e => fail_outcome(e),
     }

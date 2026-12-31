@@ -22,114 +22,309 @@ pub fn validate_redact_with_save(mode: RedactMode, save: bool) fails { pgclot_co
 }
 
 // ---------------------------------------------------------------------------
-// Identifier normalization & allowlists
+// Identifier normalization & fast first-byte dispatched allowlists
 // ---------------------------------------------------------------------------
 
 priv struct IdentifierMap {
-    sch: std.BTreeMap<str, str>,
-    tbl: std.BTreeMap<str, str>,
-    idx: std.BTreeMap<str, str>,
-    trg: std.BTreeMap<str, str>,
-    cte: std.BTreeMap<str, str>,
-    col: std.BTreeMap<str, str>,
+    sch: std.Map<str, str>,
+    tbl: std.Map<str, str>,
+    idx: std.Map<str, str>,
+    trg: std.Map<str, str>,
+    cte: std.Map<str, str>,
+    col: std.Map<str, str>,
 }
 
-priv fn unquote_ident(s: str) -> str {
-    if s.len() >= 2u64 && s.byte(0) == '"' && s.byte(s.len() - 1u64) == '"' {
-        let out = std.text.Builder.new()
-        let i = 1u64
-        let end = s.len() - 1u64
-        while i < end {
-            let b = s.byte(i)
-            if b == '"' && i + 1u64 < end && s.byte(i + 1u64) == '"' {
+priv fn unquote_ident_span(expr: str, b: [u8], s: u64, e: u64) -> str {
+    if e - s >= 2u64 && b[s] == '"' && b[e - 1u64] == '"' {
+        let is = s + 1u64
+        let ie = e - 1u64
+        let j = is
+        let has_ddq = false
+        while j + 1u64 < ie {
+            if b[j] == '"' && b[j + 1u64] == '"' {
+                has_ddq = true
+                break
+            }
+            j += 1u64
+        }
+        if !has_ddq {
+            return expr[is..ie].clone()
+        }
+        let out = std.bytes.Bytes.with_capacity(ie - is)
+        let i = is
+        while i < ie {
+            if b[i] == '"' && i + 1u64 < ie && b[i + 1u64] == '"' {
                 out.push_byte('"')
                 i += 2u64
-            } else if b < 128u8 {
-                out.push_byte(b)
-                i += 1u64
             } else {
-                let d = std.text.decode_char_bounded(s, i, end)
-                let _ = out.push_scalar(d.c)
-                i += d.len
+                out.push_byte(b[i])
+                i += 1u64
             }
         }
-        return out.finish()
+        return out.into_str_lossy()
     }
-    s.clone()
+    expr[s..e].clone()
 }
 
-priv fn normalize_struct_key(s: str) -> str {
-    // Preserve exact catalog case from PostgreSQL EXPLAIN JSON (e.g. Orders vs orders).
-    s.clone()
+priv fn lower_ascii_span(expr: str, b: [u8], s: u64, e: u64) -> str {
+    let i = s
+    while i < e {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' {
+            break
+        }
+        i += 1u64
+    }
+    if i == e {
+        return expr[s..e].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    if i > s {
+        out.push_bytes(b[s..i])
+    }
+    while i < e {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32u8 } else { c })
+        i += 1u64
+    }
+    out.into_str_lossy()
 }
 
-priv fn normalize_tok_key(tok: pgclot_core.sql_lex.Token) -> str {
+@inline
+priv fn normalize_tok_key(expr: str, b: [u8], tok: pgclot_core.sql_lex.TokenSpan) -> str {
     if tok.kind == .QuotedIdent {
-        unquote_ident(tok.text)
+        unquote_ident_span(expr, b, tok.start, tok.end)
     } else {
-        std.text.ascii_lower_str(tok.text)
+        lower_ascii_span(expr, b, tok.start, tok.end)
     }
 }
 
+@inline
 priv fn is_ident_tok(kind: pgclot_core.sql_lex.TokenKind) -> bool {
     kind == .Ident || kind == .QuotedIdent
 }
 
 priv fn is_sql_keyword(k: str) -> bool {
-    k == "and" || k == "or" || k == "not" || k == "is" || k == "null"
-        || k == "true" || k == "false" || k == "any" || k == "all" || k == "some"
-        || k == "case" || k == "when" || k == "then" || k == "else" || k == "end"
-        || k == "cast" || k == "as" || k == "desc" || k == "asc" || k == "nulls"
-        || k == "last" || k == "first" || k == "in" || k == "like" || k == "ilike"
-        || k == "similar" || k == "to" || k == "between" || k == "exists" || k == "distinct"
-        || k == "from" || k == "for" || k == "array" || k == "collate" || k == "over"
-        || k == "partition" || k == "by" || k == "order" || k == "using" || k == "lateral"
-        || k == "only" || k == "default" || k == "select" || k == "where" || k == "join"
-        || k == "left" || k == "right" || k == "inner" || k == "outer" || k == "full"
-        || k == "cross" || k == "on" || k == "group" || k == "having" || k == "limit"
-        || k == "offset" || k == "union" || k == "intersect" || k == "except" || k == "with"
+    let b: [u8] = k
+    let n = b.len()
+    if n < 2u64 || n > 9u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'a' {
+        return k == "and" || k == "as" || k == "any" || k == "all" || k == "asc" || k == "array"
+    }
+    if c0 == 'b' {
+        return k == "by" || k == "between"
+    }
+    if c0 == 'c' {
+        return k == "case" || k == "cast" || k == "collate" || k == "cross"
+    }
+    if c0 == 'd' {
+        return k == "desc" || k == "distinct" || k == "default"
+    }
+    if c0 == 'e' {
+        return k == "end" || k == "else" || k == "exists" || k == "except"
+    }
+    if c0 == 'f' {
+        return k == "from" || k == "false" || k == "for" || k == "first" || k == "full"
+    }
+    if c0 == 'g' {
+        return k == "group"
+    }
+    if c0 == 'h' {
+        return k == "having"
+    }
+    if c0 == 'i' {
+        return k == "is" || k == "in" || k == "ilike" || k == "inner" || k == "intersect"
+    }
+    if c0 == 'j' {
+        return k == "join"
+    }
+    if c0 == 'l' {
+        return k == "like" || k == "left" || k == "limit" || k == "last" || k == "lateral"
+    }
+    if c0 == 'n' {
+        return k == "not" || k == "null" || k == "nulls"
+    }
+    if c0 == 'o' {
+        return k == "or" || k == "on" || k == "order" || k == "outer" || k == "offset" || k == "only" || k == "over"
+    }
+    if c0 == 'p' {
+        return k == "partition"
+    }
+    if c0 == 'r' {
+        return k == "right"
+    }
+    if c0 == 's' {
+        return k == "select" || k == "some" || k == "similar"
+    }
+    if c0 == 't' {
+        return k == "true" || k == "then" || k == "to"
+    }
+    if c0 == 'u' {
+        return k == "using" || k == "union"
+    }
+    if c0 == 'w' {
+        return k == "where" || k == "when" || k == "with"
+    }
+    false
 }
 
 priv fn is_pg_niladic_func(k: str) -> bool {
-    k == "current_timestamp" || k == "current_date" || k == "current_time"
-        || k == "localtime" || k == "localtimestamp"
-        || k == "current_user" || k == "session_user"
-        || k == "current_role" || k == "current_catalog" || k == "current_schema"
+    let b: [u8] = k
+    let n = b.len()
+    if n < 9u64 || n > 17u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'c' {
+        return k == "current_timestamp" || k == "current_date" || k == "current_time"
+            || k == "current_user" || k == "current_role" || k == "current_catalog"
+            || k == "current_schema"
+    }
+    if c0 == 'l' {
+        return k == "localtime" || k == "localtimestamp"
+    }
+    if c0 == 's' {
+        return k == "session_user"
+    }
+    false
 }
 
 priv fn is_pg_type(k: str) -> bool {
-    k == "text" || k == "character" || k == "varying" || k == "varchar" || k == "char"
-        || k == "bpchar" || k == "name" || k == "integer" || k == "int" || k == "int2"
-        || k == "int4" || k == "int8" || k == "smallint" || k == "bigint" || k == "numeric"
-        || k == "decimal" || k == "real" || k == "float4" || k == "float8" || k == "double"
-        || k == "precision" || k == "boolean" || k == "bool" || k == "uuid" || k == "timestamp"
-        || k == "timestamptz" || k == "without" || k == "with" || k == "time" || k == "zone"
-        || k == "date" || k == "interval" || k == "bytea" || k == "json" || k == "jsonb"
-        || k == "oid" || k == "regclass" || k == "regtype" || k == "regproc" || k == "regprocedure"
-        || k == "regoper" || k == "regoperator" || k == "regconfig" || k == "regdictionary"
-        || k == "inet" || k == "cidr" || k == "macaddr" || k == "money" || k == "xml"
-        || k == "void" || k == "record" || k == "bit" || k == "tsvector" || k == "tsquery"
+    let b: [u8] = k
+    let n = b.len()
+    if n < 3u64 || n > 13u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'b' {
+        return k == "boolean" || k == "bool" || k == "bigint" || k == "bytea" || k == "bpchar" || k == "bit"
+    }
+    if c0 == 'c' {
+        return k == "character" || k == "char" || k == "cidr"
+    }
+    if c0 == 'd' {
+        return k == "date" || k == "double" || k == "decimal"
+    }
+    if c0 == 'f' {
+        return k == "float8" || k == "float4"
+    }
+    if c0 == 'i' {
+        return k == "integer" || k == "int" || k == "int4" || k == "int8" || k == "int2"
+            || k == "interval" || k == "inet"
+    }
+    if c0 == 'j' {
+        return k == "jsonb" || k == "json"
+    }
+    if c0 == 'm' {
+        return k == "macaddr" || k == "money"
+    }
+    if c0 == 'n' {
+        return k == "numeric" || k == "name"
+    }
+    if c0 == 'o' {
+        return k == "oid"
+    }
+    if c0 == 'p' {
+        return k == "precision"
+    }
+    if c0 == 'r' {
+        return k == "real" || k == "record" || k == "regclass" || k == "regtype"
+            || k == "regproc" || k == "regprocedure" || k == "regoper" || k == "regoperator"
+            || k == "regconfig" || k == "regdictionary"
+    }
+    if c0 == 's' {
+        return k == "smallint"
+    }
+    if c0 == 't' {
+        return k == "text" || k == "timestamp" || k == "timestamptz" || k == "time"
+            || k == "tsvector" || k == "tsquery"
+    }
+    if c0 == 'u' {
+        return k == "uuid"
+    }
+    if c0 == 'v' {
+        return k == "varchar" || k == "varying" || k == "void"
+    }
+    if c0 == 'w' {
+        return k == "without" || k == "with"
+    }
+    if c0 == 'x' {
+        return k == "xml"
+    }
+    if c0 == 'z' {
+        return k == "zone"
+    }
+    false
 }
 
 priv fn is_pg_builtin_func(k: str) -> bool {
-    k == "count" || k == "sum" || k == "min" || k == "max" || k == "avg"
-        || k == "coalesce" || k == "nullif" || k == "greatest" || k == "least"
-        || k == "lower" || k == "upper" || k == "btrim" || k == "ltrim" || k == "rtrim"
-        || k == "trim" || k == "length" || k == "char_length" || k == "substring"
-        || k == "substr" || k == "position" || k == "replace" || k == "concat"
-        || k == "split_part" || k == "now" || k == "current_timestamp" || k == "current_date"
-        || k == "date_trunc" || k == "extract" || k == "age" || k == "to_char"
-        || k == "to_date" || k == "to_timestamp" || k == "abs" || k == "ceil"
-        || k == "floor" || k == "round" || k == "trunc" || k == "mod" || k == "power"
-        || k == "sqrt" || k == "generate_series" || k == "unnest" || k == "array_agg"
-        || k == "string_agg" || k == "jsonb_agg" || k == "json_agg" || k == "row_number"
-        || k == "rank" || k == "dense_rank" || k == "lag" || k == "lead"
+    let b: [u8] = k
+    let n = b.len()
+    if n < 3u64 || n > 17u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'a' {
+        return k == "avg" || k == "abs" || k == "age" || k == "array_agg"
+    }
+    if c0 == 'b' {
+        return k == "btrim"
+    }
+    if c0 == 'c' {
+        return k == "count" || k == "coalesce" || k == "concat" || k == "ceil"
+            || k == "char_length" || k == "current_timestamp" || k == "current_date"
+    }
+    if c0 == 'd' {
+        return k == "date_trunc" || k == "dense_rank"
+    }
+    if c0 == 'e' {
+        return k == "extract"
+    }
+    if c0 == 'f' {
+        return k == "floor"
+    }
+    if c0 == 'g' {
+        return k == "greatest" || k == "generate_series"
+    }
+    if c0 == 'j' {
+        return k == "jsonb_agg" || k == "json_agg"
+    }
+    if c0 == 'l' {
+        return k == "lower" || k == "length" || k == "least" || k == "ltrim" || k == "lag" || k == "lead"
+    }
+    if c0 == 'm' {
+        return k == "min" || k == "max" || k == "mod"
+    }
+    if c0 == 'n' {
+        return k == "now" || k == "nullif"
+    }
+    if c0 == 'p' {
+        return k == "position" || k == "power"
+    }
+    if c0 == 'r' {
+        return k == "replace" || k == "round" || k == "row_number" || k == "rank" || k == "rtrim"
+    }
+    if c0 == 's' {
+        return k == "sum" || k == "substring" || k == "substr" || k == "split_part"
+            || k == "sqrt" || k == "string_agg"
+    }
+    if c0 == 't' {
+        return k == "trim" || k == "to_char" || k == "to_date" || k == "to_timestamp" || k == "trunc"
+    }
+    if c0 == 'u' {
+        return k == "upper" || k == "unnest"
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
 // Settings strict allowlist
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn is_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
@@ -140,21 +335,22 @@ priv fn is_setting_unit(u: str) -> bool {
 }
 
 priv fn is_setting_number_with_unit(v: str) -> bool {
-    let n = v.len()
+    let b: [u8] = v
+    let n = b.len()
     if n == 0u64 {
         return false
     }
     let i = 0u64
-    while i < n && is_digit(v.byte(i)) {
+    while i < n && is_digit(b[i]) {
         i += 1u64
     }
     if i == 0u64 {
         return false
     }
-    if i < n && v.byte(i) == '.' {
+    if i < n && b[i] == '.' {
         i += 1u64
         let frac_start = i
-        while i < n && is_digit(v.byte(i)) {
+        while i < n && is_digit(b[i]) {
             i += 1u64
         }
         if i == frac_start {
@@ -164,27 +360,42 @@ priv fn is_setting_number_with_unit(v: str) -> bool {
     if i == n {
         return true
     }
-    let unit: str = v[i..n].clone()
-    is_setting_unit(unit)
+    is_setting_unit(v[i..n])
 }
 
 priv fn is_setting_enum(v: str) -> bool {
-    v == "auto" || v == "try" || v == "always" || v == "never"
-        || v == "minimal" || v == "replica" || v == "logical" || v == "local"
-        || v == "remote_write" || v == "remote_apply" || v == "sync" || v == "async"
-        || v == "bitmap" || v == "hash" || v == "merge" || v == "none"
-        || v == "default" || v == "text" || v == "binary" || v == "csv"
-        || v == "json" || v == "xml" || v == "yaml"
+    let b: [u8] = v
+    let n = b.len()
+    if n < 3u64 || n > 12u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'a' { return v == "auto" || v == "always" || v == "async" }
+    if c0 == 'b' { return v == "bitmap" || v == "binary" }
+    if c0 == 'c' { return v == "csv" }
+    if c0 == 'd' { return v == "default" }
+    if c0 == 'h' { return v == "hash" }
+    if c0 == 'j' { return v == "json" }
+    if c0 == 'l' { return v == "logical" || v == "local" }
+    if c0 == 'm' { return v == "minimal" || v == "merge" }
+    if c0 == 'n' { return v == "never" || v == "none" }
+    if c0 == 'r' { return v == "replica" || v == "remote_write" || v == "remote_apply" }
+    if c0 == 's' { return v == "sync" }
+    if c0 == 't' { return v == "try" || v == "text" }
+    if c0 == 'x' { return v == "xml" }
+    if c0 == 'y' { return v == "yaml" }
+    false
+}
+
+priv fn is_setting_value_allowed(v: str) -> bool {
+    std.text.eq_ignore_ascii_case(v, "on")
+        || std.text.eq_ignore_ascii_case(v, "off")
+        || is_setting_number_with_unit(v)
+        || is_setting_enum(v)
 }
 
 priv fn redact_setting_value(v: str) -> str {
-    if std.text.eq_ignore_ascii_case(v, "on") || std.text.eq_ignore_ascii_case(v, "off") {
-        return v.clone()
-    }
-    if is_setting_number_with_unit(v) {
-        return v.clone()
-    }
-    if is_setting_enum(v) {
+    if is_setting_value_allowed(v) {
         return v.clone()
     }
     "'***'"
@@ -195,34 +406,32 @@ priv fn redact_setting_value(v: str) -> str {
 // ---------------------------------------------------------------------------
 
 priv fn extract_cte_from_subplan(sp: str) -> Option<(str, str)> {
-    if !sp.starts_with("CTE ") {
+    let b: [u8] = sp
+    let n = b.len()
+    if n < 5u64 || b[0u64] != 'C' || b[1u64] != 'T' || b[2u64] != 'E' || b[3u64] != ' ' {
         return .None
     }
-    let rest: str = sp[4u64..sp.len()].clone()
-    let cut = rest.len()
-    let i = 0u64
-    while i < rest.len() {
-        if rest.byte(i) == ' ' {
-            if i + 1u64 < rest.len() && rest.byte(i + 1u64) == '(' {
-                cut = i
-                break
-            }
+    let cut = n
+    let i = 4u64
+    while i < n {
+        if b[i] == ' ' && i + 1u64 < n && b[i + 1u64] == '(' {
+            cut = i
+            break
         }
         i += 1u64
     }
-    let name: str = rest[0u64..cut].clone()
-    let tail: str = rest[cut..rest.len()].clone()
-    if name.len() == 0u64 {
+    if cut <= 4u64 {
         return .None
     }
-    .Some((name, tail))
+    .Some((sp[4u64..cut].clone(), sp[cut..n].clone()))
 }
 
 // ---------------------------------------------------------------------------
-// IN (...) list parsing with optional ::type casts
+// IN (...) list parsing with optional ::type casts (TokenSpan-based)
 // ---------------------------------------------------------------------------
 
-priv fn skip_ws_comments(tokens: Vec<pgclot_core.sql_lex.Token>, from: u64) -> u64 {
+@inline
+priv fn skip_ws_comments(tokens: Vec<pgclot_core.sql_lex.TokenSpan>, from: u64) -> u64 {
     let i = from
     while i < tokens.len() {
         let k = tokens[i].kind
@@ -262,14 +471,16 @@ priv struct CastParse {
 }
 
 priv fn try_match_typed_literal_prefix(
-    tokens: Vec<pgclot_core.sql_lex.Token>,
+    expr: str,
+    b: [u8],
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     start: u64,
 ) -> Option<u64> {
     let n = tokens.len()
     if start >= n || tokens[start].kind != .Ident {
         return .None
     }
-    let last_word = normalize_tok_key(tokens[start])
+    let last_word = normalize_tok_key(expr, b, tokens[start])
     if !is_pg_type(last_word) {
         return .None
     }
@@ -278,7 +489,7 @@ priv fn try_match_typed_literal_prefix(
     while cont {
         let nxt = skip_ws_comments(tokens, cur)
         if nxt < n && tokens[nxt].kind == .Ident {
-            let nw = normalize_tok_key(tokens[nxt])
+            let nw = normalize_tok_key(expr, b, tokens[nxt])
             if is_multiword_type_cont(last_word, nw) {
                 last_word = nw
                 cur = nxt + 1u64
@@ -299,18 +510,104 @@ priv fn try_match_typed_literal_prefix(
     .None
 }
 
+// ---------------------------------------------------------------------------
+// IdentifierMap resolution helpers (O(1) hash Map lookups, zero clones on hit)
+// ---------------------------------------------------------------------------
+
+priv fn push_resolved_prefix(mut out: std.bytes.Bytes, m: IdentifierMap, key: str) {
+    if key == "pg_catalog" {
+        out.push_str("pg_catalog")
+        return
+    }
+    if m.sch.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.tbl.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.cte.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.col.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    out.push_str("col_0")
+}
+
+priv fn push_resolved_col(mut out: std.bytes.Bytes, m: IdentifierMap, key: str) {
+    if m.col.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    out.push_str("col_0")
+}
+
+priv fn push_resolved_standalone(mut out: std.bytes.Bytes, m: IdentifierMap, key: str) {
+    if m.tbl.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.cte.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.sch.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.idx.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.trg.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    if m.col.get_view_str(key) is .Some(v) {
+        out.push_str(v)
+        return
+    }
+    out.push_str("col_0")
+}
+
+priv fn assign_map(prefix: str, items: std.Set<str>) -> std.Map<str, str> {
+    let view = items.items_view()
+    let list: Vec<str> = std.Vec.with_capacity(view.len())
+    let i = 0u64
+    while i < view.len() {
+        list.push(view[i].clone())
+        i += 1u64
+    }
+    list.sort_by { a, b => std.text.cmp(a, b) }
+    let out = std.Map.with_capacity<str, str>(list.len())
+    let idx = 1u64
+    for key in list {
+        let alias: str = prefix.clone()
+        alias.push_u64(idx)
+        out.insert(key.clone(), alias)
+        idx += 1u64
+    }
+    out
+}
+
 priv fn parse_type_spec(
-    tokens: Vec<pgclot_core.sql_lex.Token>,
+    expr: str,
+    b: [u8],
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     from: u64,
-    map_opt: Option<IdentifierMap>,
+    has_map: bool,
+    m: IdentifierMap,
 ) -> Option<CastParse> {
     let n = tokens.len()
     let cur = skip_ws_comments(tokens, from)
     if cur >= n || !is_ident_tok(tokens[cur].kind) {
         return .None
     }
-    let out = std.text.Builder.new()
-    // Optional schema prefix: schema.type
+    let out = std.bytes.Bytes.with_capacity(32u64)
     let after_first = skip_ws_comments(tokens, cur + 1u64)
     if after_first < n && tokens[after_first].kind == .Dot {
         let type_idx = skip_ws_comments(tokens, after_first + 1u64)
@@ -318,29 +615,27 @@ priv fn parse_type_spec(
             return .None
         }
         let sch_tok = tokens[cur]
-        let sch_key = normalize_tok_key(sch_tok)
-        match map_opt {
-            .Some(m) => {
-                if sch_key == "pg_catalog" {
-                    out.push_str("pg_catalog")
-                } else {
-                    out.push_str(resolve_prefix(m, sch_key))
-                }
-            },
-            .None => out.push_str(sch_tok.text),
+        let sch_key = normalize_tok_key(expr, b, sch_tok)
+        if has_map {
+            if sch_key == "pg_catalog" {
+                out.push_str("pg_catalog")
+            } else {
+                push_resolved_prefix(mut out, m, sch_key)
+            }
+        } else {
+            out.push_bytes(b[sch_tok.start..sch_tok.end])
         }
-        out.push_str(".")
+        out.push_byte('.')
         let t_tok = tokens[type_idx]
-        let t_key = normalize_tok_key(t_tok)
-        match map_opt {
-            .Some(m) => {
-                if t_tok.kind == .Ident && is_pg_type(t_key) {
-                    out.push_str(t_tok.text)
-                } else {
-                    out.push_str(resolve_standalone_non_allowlist(m, t_key))
-                }
-            },
-            .None => out.push_str(t_tok.text),
+        let t_key = normalize_tok_key(expr, b, t_tok)
+        if has_map {
+            if t_tok.kind == .Ident && is_pg_type(t_key) {
+                out.push_bytes(b[t_tok.start..t_tok.end])
+            } else {
+                push_resolved_standalone(mut out, m, t_key)
+            }
+        } else {
+            out.push_bytes(b[t_tok.start..t_tok.end])
         }
         cur = type_idx + 1u64
         let last_word = t_key
@@ -348,10 +643,10 @@ priv fn parse_type_spec(
         while cont {
             let nxt = skip_ws_comments(tokens, cur)
             if nxt < n && tokens[nxt].kind == .Ident {
-                let nw = normalize_tok_key(tokens[nxt])
+                let nw = normalize_tok_key(expr, b, tokens[nxt])
                 if is_multiword_type_cont(last_word, nw) {
-                    out.push_str(" ")
-                    out.push_str(tokens[nxt].text)
+                    out.push_byte(' ')
+                    out.push_bytes(b[tokens[nxt].start..tokens[nxt].end])
                     last_word = nw
                     cur = nxt + 1u64
                 } else {
@@ -363,27 +658,25 @@ priv fn parse_type_spec(
         }
     } else {
         let first_tok = tokens[cur]
-        let last_word = normalize_tok_key(first_tok)
-        match map_opt {
-            .Some(m) => {
-                if first_tok.kind == .Ident && is_pg_type(last_word) {
-                    out.push_str(first_tok.text)
-                } else {
-                    out.push_str(resolve_standalone_non_allowlist(m, last_word))
-                }
-            },
-            .None => out.push_str(first_tok.text),
+        let last_word = normalize_tok_key(expr, b, first_tok)
+        if has_map {
+            if first_tok.kind == .Ident && is_pg_type(last_word) {
+                out.push_bytes(b[first_tok.start..first_tok.end])
+            } else {
+                push_resolved_standalone(mut out, m, last_word)
+            }
+        } else {
+            out.push_bytes(b[first_tok.start..first_tok.end])
         }
         cur += 1u64
-        // Multi-word built-in PG types: character varying, timestamp with time zone, etc.
         let cont = true
         while cont {
             let nxt = skip_ws_comments(tokens, cur)
             if nxt < n && tokens[nxt].kind == .Ident {
-                let nw = normalize_tok_key(tokens[nxt])
+                let nw = normalize_tok_key(expr, b, tokens[nxt])
                 if is_multiword_type_cont(last_word, nw) {
-                    out.push_str(" ")
-                    out.push_str(tokens[nxt].text)
+                    out.push_byte(' ')
+                    out.push_bytes(b[tokens[nxt].start..tokens[nxt].end])
                     last_word = nw
                     cur = nxt + 1u64
                 } else {
@@ -419,7 +712,7 @@ priv fn parse_type_spec(
             if tokens[m_i].kind == .NumberLit {
                 out.push_str("<N>")
             } else {
-                out.push_str(tokens[m_i].text)
+                out.push_bytes(b[tokens[m_i].start..tokens[m_i].end])
             }
             m_i += 1u64
         }
@@ -441,26 +734,29 @@ priv fn parse_type_spec(
             arr_loop = false
         }
     }
-    .Some(CastParse { end_idx: cur, text: out.finish() })
+    .Some(CastParse { end_idx: cur, text: out.into_str_lossy() })
 }
 
 priv fn parse_optional_type_cast(
-    tokens: Vec<pgclot_core.sql_lex.Token>,
+    expr: str,
+    b: [u8],
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     from: u64,
-    map_opt: Option<IdentifierMap>,
+    has_map: bool,
+    m: IdentifierMap,
 ) -> Option<CastParse> {
     let n = tokens.len()
     let p = skip_ws_comments(tokens, from)
     if p >= n || tokens[p].kind != .TypeCast {
         return .None
     }
-    let .Some(spec) = parse_type_spec(tokens, p + 1u64, map_opt) else {
+    let .Some(spec) = parse_type_spec(expr, b, tokens, p + 1u64, has_map, m) else {
         return .None
     }
-    let out = std.text.Builder.new()
+    let out = std.bytes.Bytes.with_capacity(spec.text.len() + 2u64)
     out.push_str("::")
     out.push_str(spec.text)
-    .Some(CastParse { end_idx: spec.end_idx, text: out.finish() })
+    .Some(CastParse { end_idx: spec.end_idx, text: out.into_str_lossy() })
 }
 
 priv struct InListParse {
@@ -471,9 +767,12 @@ priv struct InListParse {
 }
 
 priv fn parse_literal_in_list(
-    tokens: Vec<pgclot_core.sql_lex.Token>,
+    expr: str,
+    b: [u8],
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     start_after_in: u64,
-    map_opt: Option<IdentifierMap>,
+    has_map: bool,
+    m: IdentifierMap,
 ) -> Option<InListParse> {
     let n = tokens.len()
     let open_idx = skip_ws_comments(tokens, start_after_in)
@@ -491,12 +790,15 @@ priv fn parse_literal_in_list(
         if item_idx >= n {
             return .None
         }
-        let item_kind = tokens[item_idx].kind
+        let itok = tokens[item_idx]
+        let item_kind = itok.kind
         let next_from = item_idx + 1u64
         let item_prefix: str = ""
         if item_kind == .NumberLit {
             next_from = item_idx + 1u64
-        } else if item_kind == .Operator && (tokens[item_idx].text == "-" || tokens[item_idx].text == "+") {
+        } else if item_kind == .Operator && (itok.end - itok.start == 1u64)
+            && (b[itok.start] == '-' || b[itok.start] == '+')
+        {
             let num_idx = skip_ws_comments(tokens, item_idx + 1u64)
             if num_idx >= n || tokens[num_idx].kind != .NumberLit {
                 return .None
@@ -509,23 +811,21 @@ priv fn parse_literal_in_list(
         } else if item_kind == .Param {
             // $1, $2, ... inside IN (...) collapse with literals.
         } else if item_kind == .Ident {
-            let kw = normalize_tok_key(tokens[item_idx])
+            let kw = normalize_tok_key(expr, b, itok)
             if kw == "null" || kw == "true" || kw == "false" {
-                // NULL / TRUE / FALSE inside IN (...) collapse with literals.
             } else if is_pg_type(kw) {
-                // Typed literal: DATE '...', TIMESTAMP WITH TIME ZONE '...', INTERVAL '...'
                 let t_cur = item_idx + 1u64
                 let last_w = kw
-                let pfx = std.text.Builder.new()
-                pfx.push_str(tokens[item_idx].text)
+                let pfx = std.bytes.Bytes.with_capacity(24u64)
+                pfx.push_bytes(b[itok.start..itok.end])
                 let cont = true
                 while cont {
                     let nxt = skip_ws_comments(tokens, t_cur)
                     if nxt < n && tokens[nxt].kind == .Ident {
-                        let nw = normalize_tok_key(tokens[nxt])
+                        let nw = normalize_tok_key(expr, b, tokens[nxt])
                         if is_multiword_type_cont(last_w, nw) {
                             pfx.push_byte(' ')
-                            pfx.push_str(tokens[nxt].text)
+                            pfx.push_bytes(b[tokens[nxt].start..tokens[nxt].end])
                             last_w = nw
                             t_cur = nxt + 1u64
                         } else {
@@ -544,7 +844,7 @@ priv fn parse_literal_in_list(
                     return .None
                 }
                 pfx.push_byte(' ')
-                item_prefix = pfx.finish()
+                item_prefix = pfx.into_str_lossy()
                 has_string_like = true
                 next_from = lit_idx + 1u64
             } else {
@@ -557,7 +857,7 @@ priv fn parse_literal_in_list(
         let after_cast = next_from
         let p_peek = skip_ws_comments(tokens, next_from)
         if p_peek < n && tokens[p_peek].kind == .TypeCast {
-            match parse_optional_type_cast(tokens, next_from, map_opt) {
+            match parse_optional_type_cast(expr, b, tokens, next_from, has_map, m) {
                 .Some(cp) => {
                     item_cast = cp.text
                     after_cast = cp.end_idx
@@ -594,87 +894,38 @@ priv fn parse_literal_in_list(
     .None
 }
 
-// ---------------------------------------------------------------------------
-// IdentifierMap resolution helpers
-// ---------------------------------------------------------------------------
-
-priv fn lookup_or_fallback(m: std.BTreeMap<str, str>, key: str) -> Option<str> {
-    m.get_cloned(key)
+priv fn is_unary_keyword_span(expr: str, b: [u8], s: u64, e: u64) -> bool {
+    let n = e - s
+    if n < 2u64 || n > 9u64 {
+        return false
+    }
+    let word: view str = expr[s..e]
+    let c0 = std.text.ascii_lower(b[s])
+    if c0 == 'a' { return std.text.eq_ignore_ascii_case(word, "and") || std.text.eq_ignore_ascii_case(word, "as") }
+    if c0 == 'b' { return std.text.eq_ignore_ascii_case(word, "by") || std.text.eq_ignore_ascii_case(word, "between") }
+    if c0 == 'c' { return std.text.eq_ignore_ascii_case(word, "case") }
+    if c0 == 'e' { return std.text.eq_ignore_ascii_case(word, "else") }
+    if c0 == 'f' { return std.text.eq_ignore_ascii_case(word, "from") }
+    if c0 == 'h' { return std.text.eq_ignore_ascii_case(word, "having") }
+    if c0 == 'i' { return std.text.eq_ignore_ascii_case(word, "in") || std.text.eq_ignore_ascii_case(word, "is") || std.text.eq_ignore_ascii_case(word, "ilike") }
+    if c0 == 'l' { return std.text.eq_ignore_ascii_case(word, "limit") || std.text.eq_ignore_ascii_case(word, "like") }
+    if c0 == 'n' { return std.text.eq_ignore_ascii_case(word, "not") }
+    if c0 == 'o' { return std.text.eq_ignore_ascii_case(word, "or") || std.text.eq_ignore_ascii_case(word, "on") || std.text.eq_ignore_ascii_case(word, "offset") }
+    if c0 == 'r' { return std.text.eq_ignore_ascii_case(word, "returning") }
+    if c0 == 's' { return std.text.eq_ignore_ascii_case(word, "select") || std.text.eq_ignore_ascii_case(word, "set") }
+    if c0 == 't' { return std.text.eq_ignore_ascii_case(word, "then") }
+    if c0 == 'v' { return std.text.eq_ignore_ascii_case(word, "values") }
+    if c0 == 'w' { return std.text.eq_ignore_ascii_case(word, "where") || std.text.eq_ignore_ascii_case(word, "when") }
+    false
 }
 
-priv fn resolve_prefix(m: IdentifierMap, key: str) -> str {
-    if key == "pg_catalog" {
-        return "pg_catalog"
-    }
-    if lookup_or_fallback(m.sch, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.tbl, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.cte, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.col, key) is .Some(v) {
-        return v
-    }
-    "col_0"
-}
-
-priv fn resolve_col(m: IdentifierMap, key: str) -> str {
-    if lookup_or_fallback(m.col, key) is .Some(v) {
-        return v
-    }
-    "col_0"
-}
-
-priv fn resolve_standalone_non_allowlist(m: IdentifierMap, key: str) -> str {
-    if lookup_or_fallback(m.tbl, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.cte, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.sch, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.idx, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.trg, key) is .Some(v) {
-        return v
-    }
-    if lookup_or_fallback(m.col, key) is .Some(v) {
-        return v
-    }
-    "col_0"
-}
-
-priv fn assign_map(prefix: str, items: std.BTreeSet<str>) -> std.BTreeMap<str, str> {
-    let list: Vec<str> = []
-    items.for_each { k => list.push(k.clone()) }
-    list.sort_by { a, b => std.text.cmp(a, b) }
-    let out = std.BTreeMap.new<str, str>()
-    let idx = 1u64
-    for key in list {
-        let alias: str = prefix.clone()
-        alias.push_u64(idx)
-        out.insert(key.clone(), alias)
-        idx += 1u64
-    }
-    out
-}
-
-priv fn is_unary_keyword(word: str) -> bool {
-    let k = std.text.ascii_lower_str(word)
-    k == "where" || k == "and" || k == "or" || k == "not" || k == "select"
-        || k == "then" || k == "else" || k == "when" || k == "case" || k == "by"
-        || k == "limit" || k == "offset" || k == "on" || k == "having"
-        || k == "returning" || k == "values" || k == "in" || k == "between"
-        || k == "like" || k == "ilike" || k == "is" || k == "as" || k == "from" || k == "set"
-}
-
-priv fn is_unary_context(prev_kind: Option<pgclot_core.sql_lex.TokenKind>, prev_ident: str) -> bool {
+priv fn is_unary_context(
+    expr: str,
+    b: [u8],
+    prev_kind: Option<pgclot_core.sql_lex.TokenKind>,
+    prev_s: u64,
+    prev_e: u64,
+) -> bool {
     match prev_kind {
         .None => true,
         .Some(k) => {
@@ -683,7 +934,7 @@ priv fn is_unary_context(prev_kind: Option<pgclot_core.sql_lex.TokenKind>, prev_
             {
                 true
             } else if k == .Ident {
-                is_unary_keyword(prev_ident)
+                is_unary_keyword_span(expr, b, prev_s, prev_e)
             } else {
                 false
             }
@@ -691,9 +942,8 @@ priv fn is_unary_context(prev_kind: Option<pgclot_core.sql_lex.TokenKind>, prev_
     }
 }
 
-priv fn collect_dot_chain(tokens: Vec<pgclot_core.sql_lex.Token>, start: u64) -> Vec<u64> {
-    let segs: Vec<u64> = []
-    segs.push(start)
+priv fn collect_dot_chain(tokens: Vec<pgclot_core.sql_lex.TokenSpan>, start: u64) -> Vec<u64> {
+    let segs: Vec<u64> = [start]
     let cur = start
     let more = true
     while more {
@@ -713,20 +963,23 @@ priv fn collect_dot_chain(tokens: Vec<pgclot_core.sql_lex.Token>, start: u64) ->
     segs
 }
 
-priv fn is_followed_by_lparen(tokens: Vec<pgclot_core.sql_lex.Token>, idx: u64) -> bool {
+@inline
+priv fn is_followed_by_lparen(tokens: Vec<pgclot_core.sql_lex.TokenSpan>, idx: u64) -> bool {
     let nxt = skip_ws_comments(tokens, idx + 1u64)
     nxt < tokens.len() && tokens[nxt].kind == .LParen
 }
 
 // ---------------------------------------------------------------------------
-// Expression identifier collection (Pass 2)
+// Expression identifier collection (Pass 2) with TokenSpan caching for Pass 3
 // ---------------------------------------------------------------------------
 
 priv fn collect_type_spec_idents(
-    tokens: Vec<pgclot_core.sql_lex.Token>,
+    expr: str,
+    b: [u8],
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     from: u64,
     m: IdentifierMap,
-    mut col_set: std.BTreeSet<str>,
+    mut col_set: std.Set<str>,
 ) -> Option<u64> {
     let n = tokens.len()
     let cur = skip_ws_comments(tokens, from)
@@ -740,17 +993,17 @@ priv fn collect_type_spec_idents(
             return .None
         }
         let sch_tok = tokens[cur]
-        let sch_key = normalize_tok_key(sch_tok)
-        if sch_key != "pg_catalog" && !m.sch.contains(sch_key) && !m.tbl.contains(sch_key)
-            && !m.cte.contains(sch_key)
+        let sch_key = normalize_tok_key(expr, b, sch_tok)
+        if sch_key != "pg_catalog" && !m.sch.contains_str(sch_key) && !m.tbl.contains_str(sch_key)
+            && !m.cte.contains_str(sch_key)
         {
             let _ = col_set.insert(sch_key)
         }
         let t_tok = tokens[type_idx]
-        let t_key = normalize_tok_key(t_tok)
+        let t_key = normalize_tok_key(expr, b, t_tok)
         if !(t_tok.kind == .Ident && is_pg_type(t_key))
-            && !m.tbl.contains(t_key) && !m.cte.contains(t_key) && !m.sch.contains(t_key)
-            && !m.idx.contains(t_key) && !m.trg.contains(t_key)
+            && !m.tbl.contains_str(t_key) && !m.cte.contains_str(t_key) && !m.sch.contains_str(t_key)
+            && !m.idx.contains_str(t_key) && !m.trg.contains_str(t_key)
         {
             let _ = col_set.insert(t_key.clone())
         }
@@ -760,7 +1013,7 @@ priv fn collect_type_spec_idents(
         while cont {
             let nxt = skip_ws_comments(tokens, cur)
             if nxt < n && tokens[nxt].kind == .Ident {
-                let nw = normalize_tok_key(tokens[nxt])
+                let nw = normalize_tok_key(expr, b, tokens[nxt])
                 if is_multiword_type_cont(last_word, nw) {
                     last_word = nw
                     cur = nxt + 1u64
@@ -773,10 +1026,10 @@ priv fn collect_type_spec_idents(
         }
     } else {
         let first_tok = tokens[cur]
-        let last_word = normalize_tok_key(first_tok)
+        let last_word = normalize_tok_key(expr, b, first_tok)
         if !(first_tok.kind == .Ident && is_pg_type(last_word))
-            && !m.tbl.contains(last_word) && !m.cte.contains(last_word) && !m.sch.contains(last_word)
-            && !m.idx.contains(last_word) && !m.trg.contains(last_word)
+            && !m.tbl.contains_str(last_word) && !m.cte.contains_str(last_word) && !m.sch.contains_str(last_word)
+            && !m.idx.contains_str(last_word) && !m.trg.contains_str(last_word)
         {
             let _ = col_set.insert(last_word.clone())
         }
@@ -785,7 +1038,7 @@ priv fn collect_type_spec_idents(
         while cont {
             let nxt = skip_ws_comments(tokens, cur)
             if nxt < n && tokens[nxt].kind == .Ident {
-                let nw = normalize_tok_key(tokens[nxt])
+                let nw = normalize_tok_key(expr, b, tokens[nxt])
                 if is_multiword_type_cont(last_word, nw) {
                     last_word = nw
                     cur = nxt + 1u64
@@ -832,32 +1085,45 @@ priv fn collect_type_spec_idents(
 }
 
 priv fn collect_type_cast_idents(
-    tokens: Vec<pgclot_core.sql_lex.Token>,
+    expr: str,
+    b: [u8],
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     start_at_cast: u64,
     m: IdentifierMap,
-    mut col_set: std.BTreeSet<str>,
+    mut col_set: std.Set<str>,
 ) -> Option<u64> {
     let n = tokens.len()
     let p = skip_ws_comments(tokens, start_at_cast)
     if p >= n || tokens[p].kind != .TypeCast {
         return .None
     }
-    collect_type_spec_idents(tokens, p + 1u64, m, mut col_set)
+    collect_type_spec_idents(expr, b, tokens, p + 1u64, m, mut col_set)
 }
 
-priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeSet<str>) {
+priv fn collect_expr_idents(
+    expr: str,
+    m: IdentifierMap,
+    mut col_set: std.Set<str>,
+    mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+) {
     if expr.len() == 0u64 {
+        tok_cache.push(.None)
         return
     }
     let tokens = try {
-        pgclot_core.sql_lex.tokenize(expr, .Expression)?
+        pgclot_core.sql_lex.tokenize_spans(expr, .Expression)?
     } catch {
-        pgclot_core.model.CoreError.SqlValidationError { .. } => return,
+        pgclot_core.model.CoreError.SqlValidationError { .. } => {
+            tok_cache.push(.None)
+            return
+        },
         other => {
             let _ = other
+            tok_cache.push(.None)
             return
         },
     }
+    let b: [u8] = expr
     let n = tokens.len()
     let i = 0u64
     let cast_parens: Vec<bool> = []
@@ -889,7 +1155,7 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
             continue
         }
         if k == .TypeCast {
-            match collect_type_cast_idents(tokens, i, m, mut col_set) {
+            match collect_type_cast_idents(expr, b, tokens, i, m, mut col_set) {
                 .Some(end_i) => {
                     i = end_i
                     continue
@@ -900,14 +1166,15 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
                 },
             }
         }
-        if k == .Ident && std.text.eq_ignore_ascii_case(tok.text, "in") {
-            match parse_literal_in_list(tokens, i + 1u64, .None) {
+        if k == .Ident && (tok.end - tok.start == 2u64)
+            && std.text.eq_ignore_ascii_case(expr[tok.start..tok.end], "in")
+        {
+            match parse_literal_in_list(expr, b, tokens, i + 1u64, false, m) {
                 .Some(parsed) => {
-                    // Still collect any non-builtin type names used inside IN (...) casts.
                     let j = i + 1u64
                     while j < parsed.end_idx {
                         if tokens[j].kind == .TypeCast {
-                            match collect_type_cast_idents(tokens, j, m, mut col_set) {
+                            match collect_type_cast_idents(expr, b, tokens, j, m, mut col_set) {
                                 .Some(end_j) => j = end_j,
                                 .None => j += 1u64,
                             }
@@ -931,17 +1198,17 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
                 let s_i = 0u64
                 while s_i < last_pos {
                     let st = tokens[segs[s_i]]
-                    let sk = normalize_tok_key(st)
-                    if sk != "pg_catalog" && !m.sch.contains(sk) && !m.tbl.contains(sk) && !m.cte.contains(sk) {
+                    let sk = normalize_tok_key(expr, b, st)
+                    if sk != "pg_catalog" && !m.sch.contains_str(sk) && !m.tbl.contains_str(sk) && !m.cte.contains_str(sk) {
                         let _ = col_set.insert(sk)
                     }
                     s_i += 1u64
                 }
                 let last_tok_idx = segs[last_pos]
                 let last_tok = tokens[last_tok_idx]
-                let last_key = normalize_tok_key(last_tok)
+                let last_key = normalize_tok_key(expr, b, last_tok)
                 let prev_tok = tokens[segs[last_pos - 1u64]]
-                let is_pg_fn = normalize_tok_key(prev_tok) == "pg_catalog"
+                let is_pg_fn = normalize_tok_key(expr, b, prev_tok) == "pg_catalog"
                     && last_tok.kind == .Ident
                     && is_pg_builtin_func(last_key)
                     && is_followed_by_lparen(tokens, last_tok_idx)
@@ -950,7 +1217,7 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
                 }
                 i = last_tok_idx + 1u64
             } else {
-                let key = normalize_tok_key(tok)
+                let key = normalize_tok_key(expr, b, tok)
                 if k == .Ident && key == "cast" && is_followed_by_lparen(tokens, i) {
                     prev_was_cast_kw = true
                     i += 1u64
@@ -959,7 +1226,7 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
                 if k == .Ident && key == "as" && cast_parens.len() > 0u64
                     && cast_parens[cast_parens.len() - 1u64]
                 {
-                    if collect_type_spec_idents(tokens, i + 1u64, m, mut col_set) is .Some(end_i) {
+                    if collect_type_spec_idents(expr, b, tokens, i + 1u64, m, mut col_set) is .Some(end_i) {
                         i = end_i
                         continue
                     }
@@ -967,7 +1234,7 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
                     continue
                 }
                 if k == .Ident {
-                    if try_match_typed_literal_prefix(tokens, i) is .Some(lit_idx) {
+                    if try_match_typed_literal_prefix(expr, b, tokens, i) is .Some(lit_idx) {
                         i = lit_idx
                         continue
                     }
@@ -978,8 +1245,8 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
                         || (is_pg_builtin_func(key) && is_followed_by_lparen(tokens, i))
                 )
                 if is_allowed_ident {
-                } else if m.tbl.contains(key) || m.cte.contains(key) || m.sch.contains(key)
-                    || m.idx.contains(key) || m.trg.contains(key)
+                } else if m.tbl.contains_str(key) || m.cte.contains_str(key) || m.sch.contains_str(key)
+                    || m.idx.contains_str(key) || m.trg.contains_str(key)
                 {
                 } else {
                     let _ = col_set.insert(key)
@@ -990,84 +1257,89 @@ priv fn collect_expr_idents(expr: str, m: IdentifierMap, mut col_set: std.BTreeS
             i += 1u64
         }
     }
+    tok_cache.push(.Some(tokens))
 }
 
-priv fn collect_opt_expr_idents(expr: Option<str>, m: IdentifierMap, mut col_set: std.BTreeSet<str>) {
+priv fn collect_opt_expr_idents(
+    expr: Option<str>,
+    m: IdentifierMap,
+    mut col_set: std.Set<str>,
+    mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+) {
     if expr is .Some(s) {
-        collect_expr_idents(s, m, mut col_set)
+        collect_expr_idents(s, m, mut col_set, mut tok_cache)
     }
 }
 
-priv fn collect_vec_expr_idents(exprs: Option<Vec<str>>, m: IdentifierMap, mut col_set: std.BTreeSet<str>) {
+priv fn collect_vec_expr_idents(
+    exprs: Option<Vec<str>>,
+    m: IdentifierMap,
+    mut col_set: std.Set<str>,
+    mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+) {
     if exprs is .Some(list) {
         for s in list {
-            collect_expr_idents(s, m, mut col_set)
+            collect_expr_idents(s, m, mut col_set, mut tok_cache)
         }
     }
 }
 
 priv struct IdentSets {
-    sch: std.BTreeSet<str>,
-    tbl: std.BTreeSet<str>,
-    idx: std.BTreeSet<str>,
-    trg: std.BTreeSet<str>,
-    cte: std.BTreeSet<str>,
+    sch: std.Set<str>,
+    tbl: std.Set<str>,
+    idx: std.Set<str>,
+    trg: std.Set<str>,
+    cte: std.Set<str>,
 }
 
 priv fn collect_plan_ident_sets(plan: pgclot_core.model.AnalysisResult, mut sets: IdentSets) {
     for n in plan.nodes {
         if n.schema is .Some(s) {
-            let k = normalize_struct_key(s)
-            if k.len() > 0u64 && k != "pg_catalog" {
-                let _ = sets.sch.insert(k)
+            if s.len() > 0u64 && s != "pg_catalog" {
+                let _ = sets.sch.insert(s.clone())
             }
         }
         if n.relation is .Some(r) {
-            let k = normalize_struct_key(r)
-            if k.len() > 0u64 {
-                let _ = sets.tbl.insert(k)
+            if r.len() > 0u64 {
+                let _ = sets.tbl.insert(r.clone())
             }
         }
         if n.alias is .Some(a) {
-            let k = normalize_struct_key(a)
-            if k.len() > 0u64 {
-                let _ = sets.tbl.insert(k)
+            if a.len() > 0u64 {
+                let _ = sets.tbl.insert(a.clone())
             }
         }
-        if n.index_name is .Some(ix) {
-            let k = normalize_struct_key(ix)
-            if k.len() > 0u64 {
-                let _ = sets.idx.insert(k)
+        if n.details is .Some(db) {
+            let d = db.view()
+            if d.index_name is .Some(ix) {
+                if ix.len() > 0u64 {
+                    let _ = sets.idx.insert(ix.clone())
+                }
             }
-        }
-        if n.cte_name is .Some(c) {
-            let k = normalize_struct_key(c)
-            if k.len() > 0u64 {
-                let _ = sets.cte.insert(k)
+            if d.cte_name is .Some(c) {
+                if c.len() > 0u64 {
+                    let _ = sets.cte.insert(c.clone())
+                }
             }
-        }
-        if n.subplan_name is .Some(sp) {
-            if extract_cte_from_subplan(sp) is .Some(pair) {
-                let k = normalize_struct_key(pair.0)
-                if k.len() > 0u64 {
-                    let _ = sets.cte.insert(k)
+            if d.subplan_name is .Some(sp) {
+                if extract_cte_from_subplan(sp) is .Some(pair) {
+                    if pair.0.len() > 0u64 {
+                        let _ = sets.cte.insert(pair.0)
+                    }
                 }
             }
         }
     }
     for tr in plan.triggers {
-        let tk = normalize_struct_key(tr.trigger_name)
-        if tk.len() > 0u64 {
-            let _ = sets.trg.insert(tk)
+        if tr.trigger_name.len() > 0u64 {
+            let _ = sets.trg.insert(tr.trigger_name.clone())
         }
-        let rk = normalize_struct_key(tr.relation)
-        if rk.len() > 0u64 {
-            let _ = sets.tbl.insert(rk)
+        if tr.relation.len() > 0u64 {
+            let _ = sets.tbl.insert(tr.relation.clone())
         }
         if tr.constraint_name is .Some(cn) {
-            let ck = normalize_struct_key(cn)
-            if ck.len() > 0u64 {
-                let _ = sets.trg.insert(ck)
+            if cn.len() > 0u64 {
+                let _ = sets.trg.insert(cn.clone())
             }
         }
     }
@@ -1076,22 +1348,36 @@ priv fn collect_plan_ident_sets(plan: pgclot_core.model.AnalysisResult, mut sets
 priv fn collect_plan_ident_cols(
     plan: pgclot_core.model.AnalysisResult,
     m: IdentifierMap,
-    mut col_set: std.BTreeSet<str>,
+    mut col_set: std.Set<str>,
+    mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
 ) {
     for n in plan.nodes {
-        let d = n.details
-        collect_opt_expr_idents(d.filter, m, mut col_set)
-        collect_opt_expr_idents(d.index_cond, m, mut col_set)
-        collect_opt_expr_idents(d.hash_cond, m, mut col_set)
-        collect_opt_expr_idents(d.merge_cond, m, mut col_set)
-        collect_opt_expr_idents(d.join_filter, m, mut col_set)
-        collect_opt_expr_idents(d.recheck_cond, m, mut col_set)
-        collect_opt_expr_idents(d.one_time_filter, m, mut col_set)
-        collect_opt_expr_idents(d.function_call, m, mut col_set)
-        collect_vec_expr_idents(d.sort_key, m, mut col_set)
-        collect_vec_expr_idents(d.group_key, m, mut col_set)
-        collect_opt_expr_idents(d.cache_key, m, mut col_set)
-        collect_vec_expr_idents(d.output, m, mut col_set)
+        collect_opt_expr_idents(n.filter, m, mut col_set, mut tok_cache)
+        if n.details is .Some(db) {
+            let d = db.view()
+            collect_opt_expr_idents(d.index_cond, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.hash_cond, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.merge_cond, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.join_filter, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.recheck_cond, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.one_time_filter, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.function_call, m, mut col_set, mut tok_cache)
+            collect_vec_expr_idents(d.sort_key, m, mut col_set, mut tok_cache)
+            collect_vec_expr_idents(d.group_key, m, mut col_set, mut tok_cache)
+            collect_opt_expr_idents(d.cache_key, m, mut col_set, mut tok_cache)
+            collect_vec_expr_idents(d.output, m, mut col_set, mut tok_cache)
+        }
+    }
+}
+
+priv fn empty_identifier_map() -> IdentifierMap {
+    IdentifierMap {
+        sch: std.Map.new<str, str>(),
+        tbl: std.Map.new<str, str>(),
+        idx: std.Map.new<str, str>(),
+        trg: std.Map.new<str, str>(),
+        cte: std.Map.new<str, str>(),
+        col: std.Map.new<str, str>(),
     }
 }
 
@@ -1099,13 +1385,13 @@ priv fn build_identifier_map(
     plan_a: pgclot_core.model.AnalysisResult,
     plan_b: pgclot_core.model.AnalysisResult,
     has_b: bool,
-) -> IdentifierMap {
+) -> (IdentifierMap, Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>) {
     let sets = IdentSets {
-        sch: std.BTreeSet.new<str>(),
-        tbl: std.BTreeSet.new<str>(),
-        idx: std.BTreeSet.new<str>(),
-        trg: std.BTreeSet.new<str>(),
-        cte: std.BTreeSet.new<str>(),
+        sch: std.Set.new<str>(),
+        tbl: std.Set.new<str>(),
+        idx: std.Set.new<str>(),
+        trg: std.Set.new<str>(),
+        cte: std.Set.new<str>(),
     }
     collect_plan_ident_sets(plan_a, mut sets)
     if has_b {
@@ -1118,40 +1404,37 @@ priv fn build_identifier_map(
         idx: assign_map("idx_", sets.idx),
         trg: assign_map("trg_", sets.trg),
         cte: assign_map("cte_", sets.cte),
-        col: std.BTreeMap.new<str, str>(),
+        col: std.Map.new<str, str>(),
     }
 
-    let col_set = std.BTreeSet.new<str>()
-    collect_plan_ident_cols(plan_a, m, mut col_set)
+    let col_set = std.Set.new<str>()
+    let est = plan_a.nodes.len() * 2u64 + (if has_b { plan_b.nodes.len() * 2u64 } else { 0u64 })
+    let tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>> = std.Vec.with_capacity(est)
+    collect_plan_ident_cols(plan_a, m, mut col_set, mut tok_cache)
     if has_b {
-        collect_plan_ident_cols(plan_b, m, mut col_set)
+        collect_plan_ident_cols(plan_b, m, mut col_set, mut tok_cache)
     }
     m.col = assign_map("col_", col_set)
-    m
+    (m, tok_cache)
 }
 
 // ---------------------------------------------------------------------------
-// Single-pass expression / SQL rewriter (fail-closed)
+// Single-pass expression / SQL rewriter (fail-closed, TokenSpan-based)
 // ---------------------------------------------------------------------------
 
-priv fn rewrite_expr_single_pass(expr: str, map_opt: Option<IdentifierMap>) -> str {
-    if expr.len() == 0u64 {
-        return ""
-    }
-    let tokens = try {
-        pgclot_core.sql_lex.tokenize(expr, .Expression)?
-    } catch {
-        pgclot_core.model.CoreError.SqlValidationError { .. } => return "'***'",
-        other => {
-            let _ = other
-            return "'***'"
-        },
-    }
-    let out = std.text.Builder.new()
+priv fn rewrite_expr_with_spans(
+    expr: str,
+    tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
+    has_map: bool,
+    m: IdentifierMap,
+) -> str {
+    let b: [u8] = expr
+    let out = std.bytes.Bytes.with_capacity(expr.len())
     let n = tokens.len()
     let i = 0u64
     let prev_kind: Option<pgclot_core.sql_lex.TokenKind> = .None
-    let prev_ident: str = ""
+    let prev_s = 0u64
+    let prev_e = 0u64
     let cast_parens: Vec<bool> = []
     let prev_was_cast_kw = false
 
@@ -1159,7 +1442,7 @@ priv fn rewrite_expr_single_pass(expr: str, map_opt: Option<IdentifierMap>) -> s
         let tok = tokens[i]
         let k = tok.kind
         if k == .Whitespace {
-            out.push_str(tok.text)
+            out.push_bytes(b[tok.start..tok.end])
             i += 1u64
         } else if k == .Comment {
             out.push_str("/* *** */")
@@ -1167,244 +1450,286 @@ priv fn rewrite_expr_single_pass(expr: str, map_opt: Option<IdentifierMap>) -> s
         } else if k == .LParen {
             cast_parens.push(prev_was_cast_kw)
             prev_was_cast_kw = false
-            out.push_str(tok.text)
+            out.push_bytes(b[tok.start..tok.end])
             prev_kind = .Some(.LParen)
-            prev_ident = ""
+            prev_s = 0u64
+            prev_e = 0u64
             i += 1u64
         } else if k == .RParen {
             if cast_parens.len() > 0u64 {
                 cast_parens.truncate(cast_parens.len() - 1u64)
             }
             prev_was_cast_kw = false
-            out.push_str(tok.text)
+            out.push_bytes(b[tok.start..tok.end])
             prev_kind = .Some(.RParen)
-            prev_ident = ""
+            prev_s = 0u64
+            prev_e = 0u64
             i += 1u64
         } else if k == .TypeCast {
             prev_was_cast_kw = false
-            if map_opt is .Some(_) {
-                match parse_optional_type_cast(tokens, i, map_opt) {
+            if has_map {
+                match parse_optional_type_cast(expr, b, tokens, i, true, m) {
                     .Some(cp) => {
                         out.push_str(cp.text)
                         prev_kind = .Some(.Ident)
-                        prev_ident = ""
+                        prev_s = 0u64
+                        prev_e = 0u64
                         i = cp.end_idx
                     },
                     .None => {
-                        out.push_str(tok.text)
+                        out.push_bytes(b[tok.start..tok.end])
                         prev_kind = .Some(.TypeCast)
-                        prev_ident = ""
+                        prev_s = 0u64
+                        prev_e = 0u64
                         i += 1u64
                     },
                 }
             } else {
-                out.push_str(tok.text)
+                out.push_bytes(b[tok.start..tok.end])
                 prev_kind = .Some(.TypeCast)
-                prev_ident = ""
+                prev_s = 0u64
+                prev_e = 0u64
                 i += 1u64
             }
-        } else if k == .Ident && std.text.eq_ignore_ascii_case(tok.text, "in") {
+        } else if k == .Ident && (tok.end - tok.start == 2u64)
+            && std.text.eq_ignore_ascii_case(expr[tok.start..tok.end], "in")
+        {
             prev_was_cast_kw = false
-            match parse_literal_in_list(tokens, i + 1u64, map_opt) {
+            match parse_literal_in_list(expr, b, tokens, i + 1u64, has_map, m) {
                 .Some(parsed) => {
                     let ph = if parsed.all_numeric { "<N>" } else { "'***'" }
-                    out.push_str(tok.text)
+                    out.push_bytes(b[tok.start..tok.end])
                     out.push_str(" (")
                     out.push_str(parsed.first_prefix)
                     out.push_str(ph)
                     out.push_str(parsed.first_cast)
-                    out.push_str(")")
+                    out.push_byte(')')
                     prev_kind = .Some(.RParen)
-                    prev_ident = ""
+                    prev_s = 0u64
+                    prev_e = 0u64
                     i = parsed.end_idx
                 },
                 .None => {
-                    out.push_str(tok.text)
+                    out.push_bytes(b[tok.start..tok.end])
                     prev_kind = .Some(.Ident)
-                    prev_ident = tok.text.clone()
+                    prev_s = tok.start
+                    prev_e = tok.end
                     i += 1u64
                 },
             }
-        } else if k == .Operator && tok.text == "-" {
+        } else if k == .Operator && (tok.end - tok.start == 1u64) && b[tok.start] == '-' {
             prev_was_cast_kw = false
             let num_idx = skip_ws_comments(tokens, i + 1u64)
             let is_unary_num = num_idx < n && tokens[num_idx].kind == .NumberLit
-                && is_unary_context(prev_kind, prev_ident)
+                && is_unary_context(expr, b, prev_kind, prev_s, prev_e)
             if is_unary_num {
                 out.push_str("<N>")
                 prev_kind = .Some(.NumberLit)
-                prev_ident = ""
+                prev_s = 0u64
+                prev_e = 0u64
                 i = num_idx + 1u64
             } else {
-                out.push_str(tok.text)
+                out.push_byte('-')
                 prev_kind = .Some(.Operator)
-                prev_ident = ""
+                prev_s = 0u64
+                prev_e = 0u64
                 i += 1u64
             }
         } else if k == .StringLit || k == .EscapeString || k == .DollarString || k == .UuidLit {
             prev_was_cast_kw = false
             out.push_str("'***'")
             prev_kind = .Some(k)
-            prev_ident = ""
+            prev_s = 0u64
+            prev_e = 0u64
             i += 1u64
         } else if k == .NumberLit {
             prev_was_cast_kw = false
             out.push_str("<N>")
             prev_kind = .Some(.NumberLit)
-            prev_ident = ""
+            prev_s = 0u64
+            prev_e = 0u64
             i += 1u64
         } else if k == .Param {
             prev_was_cast_kw = false
-            out.push_str(tok.text)
+            out.push_bytes(b[tok.start..tok.end])
             prev_kind = .Some(.Param)
-            prev_ident = ""
+            prev_s = 0u64
+            prev_e = 0u64
             i += 1u64
         } else if is_ident_tok(k) {
             prev_was_cast_kw = false
-            match map_opt {
-                .None => {
-                    out.push_str(tok.text)
-                    prev_kind = .Some(k)
-                    prev_ident = if k == .Ident { tok.text.clone() } else { "" }
-                    i += 1u64
-                },
-                .Some(m) => {
-                    let segs = collect_dot_chain(tokens, i)
-                    if segs.len() > 1u64 {
-                        let last_pos = segs.len() - 1u64
-                        let pos = i
-                        let s_i = 0u64
-                        while s_i < segs.len() {
-                            let target_idx = segs[s_i]
-                            while pos < target_idx {
-                                if tokens[pos].kind == .Comment {
-                                    out.push_str("/* *** */")
-                                } else {
-                                    out.push_str(tokens[pos].text)
-                                }
-                                pos += 1u64
-                            }
-                            let st = tokens[target_idx]
-                            let sk = normalize_tok_key(st)
-                            if s_i < last_pos {
-                                out.push_str(resolve_prefix(m, sk))
+            if !has_map {
+                out.push_bytes(b[tok.start..tok.end])
+                prev_kind = .Some(k)
+                if k == .Ident {
+                    prev_s = tok.start
+                    prev_e = tok.end
+                } else {
+                    prev_s = 0u64
+                    prev_e = 0u64
+                }
+                i += 1u64
+            } else {
+                let segs = collect_dot_chain(tokens, i)
+                if segs.len() > 1u64 {
+                    let last_pos = segs.len() - 1u64
+                    let pos = i
+                    let s_i = 0u64
+                    while s_i < segs.len() {
+                        let target_idx = segs[s_i]
+                        while pos < target_idx {
+                            if tokens[pos].kind == .Comment {
+                                out.push_str("/* *** */")
                             } else {
-                                let prev_st = tokens[segs[last_pos - 1u64]]
-                                let is_pg_fn = normalize_tok_key(prev_st) == "pg_catalog"
-                                    && st.kind == .Ident
-                                    && is_pg_builtin_func(sk)
-                                    && is_followed_by_lparen(tokens, target_idx)
-                                if is_pg_fn {
-                                    out.push_str(st.text)
-                                } else {
-                                    out.push_str(resolve_col(m, sk))
-                                }
+                                out.push_bytes(b[tokens[pos].start..tokens[pos].end])
                             }
-                            pos = target_idx + 1u64
-                            s_i += 1u64
+                            pos += 1u64
                         }
-                        let last_idx = segs[last_pos]
-                        prev_kind = .Some(tokens[last_idx].kind)
-                        prev_ident = ""
-                        i = last_idx + 1u64
-                    } else {
-                        let key = normalize_tok_key(tok)
-                        if k == .Ident && key == "cast" && is_followed_by_lparen(tokens, i) {
-                            out.push_str(tok.text)
-                            prev_kind = .Some(.Ident)
-                            prev_ident = tok.text.clone()
-                            prev_was_cast_kw = true
-                            i += 1u64
-                        } else if k == .Ident && key == "as" && cast_parens.len() > 0u64
-                            && cast_parens[cast_parens.len() - 1u64]
-                        {
-                            out.push_str(tok.text)
-                            let type_start = skip_ws_comments(tokens, i + 1u64)
-                            let ws_i = i + 1u64
-                            while ws_i < type_start {
-                                if tokens[ws_i].kind == .Comment {
-                                    out.push_str("/* *** */")
-                                } else {
-                                    out.push_str(tokens[ws_i].text)
-                                }
-                                ws_i += 1u64
-                            }
-                            match parse_type_spec(tokens, type_start, map_opt) {
-                                .Some(cp) => {
-                                    out.push_str(cp.text)
-                                    prev_kind = .Some(.Ident)
-                                    prev_ident = ""
-                                    i = cp.end_idx
-                                },
-                                .None => {
-                                    prev_kind = .Some(.Ident)
-                                    prev_ident = tok.text.clone()
-                                    i = type_start
-                                },
-                            }
-                        } else if k == .Ident && try_match_typed_literal_prefix(tokens, i) is .Some(lit_idx) {
-                            let ti = i
-                            while ti < lit_idx {
-                                if tokens[ti].kind == .Comment {
-                                    out.push_str("/* *** */")
-                                } else {
-                                    out.push_str(tokens[ti].text)
-                                }
-                                ti += 1u64
-                            }
-                            prev_kind = .Some(.Ident)
-                            prev_ident = ""
-                            i = lit_idx
-                        } else if k == .Ident && (
-                            is_sql_keyword(key)
-                                || is_pg_niladic_func(key)
-                                || (is_pg_builtin_func(key) && is_followed_by_lparen(tokens, i))
-                        ) {
-                            out.push_str(tok.text)
-                            prev_kind = .Some(.Ident)
-                            prev_ident = tok.text.clone()
-                            i += 1u64
+                        let st = tokens[target_idx]
+                        let sk = normalize_tok_key(expr, b, st)
+                        if s_i < last_pos {
+                            push_resolved_prefix(mut out, m, sk)
                         } else {
-                            out.push_str(resolve_standalone_non_allowlist(m, key))
-                            prev_kind = .Some(k)
-                            prev_ident = ""
-                            i += 1u64
+                            let prev_st = tokens[segs[last_pos - 1u64]]
+                            let is_pg_fn = normalize_tok_key(expr, b, prev_st) == "pg_catalog"
+                                && st.kind == .Ident
+                                && is_pg_builtin_func(sk)
+                                && is_followed_by_lparen(tokens, target_idx)
+                            if is_pg_fn {
+                                out.push_bytes(b[st.start..st.end])
+                            } else {
+                                push_resolved_col(mut out, m, sk)
+                            }
                         }
+                        pos = target_idx + 1u64
+                        s_i += 1u64
                     }
-                },
+                    let last_idx = segs[last_pos]
+                    prev_kind = .Some(tokens[last_idx].kind)
+                    prev_s = 0u64
+                    prev_e = 0u64
+                    i = last_idx + 1u64
+                } else {
+                    let key = normalize_tok_key(expr, b, tok)
+                    if k == .Ident && key == "cast" && is_followed_by_lparen(tokens, i) {
+                        out.push_bytes(b[tok.start..tok.end])
+                        prev_kind = .Some(.Ident)
+                        prev_s = tok.start
+                        prev_e = tok.end
+                        prev_was_cast_kw = true
+                        i += 1u64
+                    } else if k == .Ident && key == "as" && cast_parens.len() > 0u64
+                        && cast_parens[cast_parens.len() - 1u64]
+                    {
+                        out.push_bytes(b[tok.start..tok.end])
+                        let type_start = skip_ws_comments(tokens, i + 1u64)
+                        let ws_i = i + 1u64
+                        while ws_i < type_start {
+                            if tokens[ws_i].kind == .Comment {
+                                out.push_str("/* *** */")
+                            } else {
+                                out.push_bytes(b[tokens[ws_i].start..tokens[ws_i].end])
+                            }
+                            ws_i += 1u64
+                        }
+                        match parse_type_spec(expr, b, tokens, type_start, true, m) {
+                            .Some(cp) => {
+                                out.push_str(cp.text)
+                                prev_kind = .Some(.Ident)
+                                prev_s = 0u64
+                                prev_e = 0u64
+                                i = cp.end_idx
+                            },
+                            .None => {
+                                prev_kind = .Some(.Ident)
+                                prev_s = tok.start
+                                prev_e = tok.end
+                                i = type_start
+                            },
+                        }
+                    } else if k == .Ident && try_match_typed_literal_prefix(expr, b, tokens, i) is .Some(lit_idx) {
+                        let ti = i
+                        while ti < lit_idx {
+                            if tokens[ti].kind == .Comment {
+                                out.push_str("/* *** */")
+                            } else {
+                                out.push_bytes(b[tokens[ti].start..tokens[ti].end])
+                            }
+                            ti += 1u64
+                        }
+                        prev_kind = .Some(.Ident)
+                        prev_s = 0u64
+                        prev_e = 0u64
+                        i = lit_idx
+                    } else if k == .Ident && (
+                        is_sql_keyword(key)
+                            || is_pg_niladic_func(key)
+                            || (is_pg_builtin_func(key) && is_followed_by_lparen(tokens, i))
+                    ) {
+                        out.push_bytes(b[tok.start..tok.end])
+                        prev_kind = .Some(.Ident)
+                        prev_s = tok.start
+                        prev_e = tok.end
+                        i += 1u64
+                    } else {
+                        push_resolved_standalone(mut out, m, key)
+                        prev_kind = .Some(k)
+                        prev_s = 0u64
+                        prev_e = 0u64
+                        i += 1u64
+                    }
+                }
             }
         } else {
             prev_was_cast_kw = false
-            out.push_str(tok.text)
+            out.push_bytes(b[tok.start..tok.end])
             prev_kind = .Some(k)
-            prev_ident = ""
+            prev_s = 0u64
+            prev_e = 0u64
             i += 1u64
         }
     }
-    out.finish()
+    out.into_str_lossy()
+}
+
+priv fn rewrite_expr_literals_only(expr: str) -> str {
+    if expr.len() == 0u64 {
+        return ""
+    }
+    let tokens = try {
+        pgclot_core.sql_lex.tokenize_spans(expr, .Expression)?
+    } catch {
+        pgclot_core.model.CoreError.SqlValidationError { .. } => return "'***'",
+        other => {
+            let _ = other
+            return "'***'"
+        },
+    }
+    let empty_m = empty_identifier_map()
+    rewrite_expr_with_spans(expr, tokens, false, empty_m)
 }
 
 pub fn redact_sql_literals(sql: str) -> str {
-    rewrite_expr_single_pass(sql, .None)
+    rewrite_expr_literals_only(sql)
 }
 
 // ---------------------------------------------------------------------------
 // Applying redaction to AnalysisResult (all 12 expression fields + metadata)
 // ---------------------------------------------------------------------------
 
-priv fn redact_opt_expr(e: Option<str>, map_opt: Option<IdentifierMap>) -> Option<str> {
+priv fn redact_opt_expr_lit(e: Option<str>) -> Option<str> {
     match e {
-        .Some(s) => .Some(rewrite_expr_single_pass(s, map_opt)),
+        .Some(s) => .Some(rewrite_expr_literals_only(s)),
         .None => .None,
     }
 }
 
-priv fn redact_vec_expr(e: Option<Vec<str>>, map_opt: Option<IdentifierMap>) -> Option<Vec<str>> {
+priv fn redact_vec_expr_lit(e: Option<Vec<str>>) -> Option<Vec<str>> {
     match e {
         .Some(list) => {
-            let out: Vec<str> = []
+            let out: Vec<str> = std.Vec.with_capacity(list.len())
             for s in list {
-                out.push(rewrite_expr_single_pass(s, map_opt))
+                out.push(rewrite_expr_literals_only(s))
             }
             .Some(out)
         },
@@ -1412,18 +1737,76 @@ priv fn redact_vec_expr(e: Option<Vec<str>>, map_opt: Option<IdentifierMap>) -> 
     }
 }
 
-priv fn map_opt_str(o: Option<str>, m: std.BTreeMap<str, str>, keep_pg_catalog: bool) -> Option<str> {
+priv fn rewrite_expr_cached(
+    expr: str,
+    m: IdentifierMap,
+    tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+    mut cursor: u64,
+) -> str {
+    let idx = cursor
+    cursor += 1u64
+    if expr.len() == 0u64 {
+        return ""
+    }
+    if idx < tok_cache.len() {
+        match tok_cache[idx] {
+            .Some(tokens) => return rewrite_expr_with_spans(expr, tokens, true, m),
+            .None => return "'***'",
+        }
+    }
+    let tokens = try {
+        pgclot_core.sql_lex.tokenize_spans(expr, .Expression)?
+    } catch {
+        pgclot_core.model.CoreError.SqlValidationError { .. } => return "'***'",
+        other => {
+            let _ = other
+            return "'***'"
+        },
+    }
+    rewrite_expr_with_spans(expr, tokens, true, m)
+}
+
+priv fn redact_opt_expr_all(
+    e: Option<str>,
+    m: IdentifierMap,
+    tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+    mut cursor: u64,
+) -> Option<str> {
+    match e {
+        .Some(s) => .Some(rewrite_expr_cached(s, m, tok_cache, mut cursor)),
+        .None => .None,
+    }
+}
+
+priv fn redact_vec_expr_all(
+    e: Option<Vec<str>>,
+    m: IdentifierMap,
+    tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+    mut cursor: u64,
+) -> Option<Vec<str>> {
+    match e {
+        .Some(list) => {
+            let out: Vec<str> = std.Vec.with_capacity(list.len())
+            for s in list {
+                out.push(rewrite_expr_cached(s, m, tok_cache, mut cursor))
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+}
+
+priv fn map_opt_str(o: Option<str>, m: std.Map<str, str>, keep_pg_catalog: bool) -> Option<str> {
     match o {
         .None => .None,
         .Some(s) => {
             if s.len() == 0u64 {
                 return .Some("")
             }
-            let k = normalize_struct_key(s)
-            if keep_pg_catalog && k == "pg_catalog" {
+            if keep_pg_catalog && s == "pg_catalog" {
                 return .Some("pg_catalog")
             }
-            match m.get_cloned(k) {
+            match m.get_cloned_str(s) {
                 .Some(v) => .Some(v),
                 .None => .Some(s.clone()),
             }
@@ -1431,14 +1814,13 @@ priv fn map_opt_str(o: Option<str>, m: std.BTreeMap<str, str>, keep_pg_catalog: 
     }
 }
 
-priv fn map_subplan_name(o: Option<str>, cte_map: std.BTreeMap<str, str>) -> Option<str> {
+priv fn map_subplan_name(o: Option<str>, cte_map: std.Map<str, str>) -> Option<str> {
     match o {
         .None => .None,
         .Some(sp) => {
             match extract_cte_from_subplan(sp) {
                 .Some(pair) => {
-                    let k = normalize_struct_key(pair.0)
-                    let alias = cte_map.get_cloned(k) ?? pair.0
+                    let alias = cte_map.get_cloned_str(pair.0) ?? pair.0
                     let out: str = "CTE "
                     out.push(alias)
                     out.push(pair.1)
@@ -1450,89 +1832,122 @@ priv fn map_subplan_name(o: Option<str>, cte_map: std.BTreeMap<str, str>) -> Opt
     }
 }
 
-priv fn redact_node_in_place(
-    mut n: pgclot_core.model.PlanNode,
-    map_opt: Option<IdentifierMap>,
-) {
-    n.details.filter = redact_opt_expr(n.details.filter, map_opt)
-    n.details.index_cond = redact_opt_expr(n.details.index_cond, map_opt)
-    n.details.hash_cond = redact_opt_expr(n.details.hash_cond, map_opt)
-    n.details.merge_cond = redact_opt_expr(n.details.merge_cond, map_opt)
-    n.details.join_filter = redact_opt_expr(n.details.join_filter, map_opt)
-    n.details.recheck_cond = redact_opt_expr(n.details.recheck_cond, map_opt)
-    n.details.one_time_filter = redact_opt_expr(n.details.one_time_filter, map_opt)
-    n.details.function_call = redact_opt_expr(n.details.function_call, map_opt)
-    n.details.sort_key = redact_vec_expr(n.details.sort_key, map_opt)
-    n.details.group_key = redact_vec_expr(n.details.group_key, map_opt)
-    n.details.cache_key = redact_opt_expr(n.details.cache_key, map_opt)
-    n.details.output = redact_vec_expr(n.details.output, map_opt)
-    if map_opt is .Some(m) {
-        n.schema = map_opt_str(n.schema, m.sch, true)
-        n.relation = map_opt_str(n.relation, m.tbl, false)
-        n.alias = map_opt_str(n.alias, m.tbl, false)
-        n.index_name = map_opt_str(n.index_name, m.idx, false)
-        n.cte_name = map_opt_str(n.cte_name, m.cte, false)
-        n.subplan_name = map_subplan_name(n.subplan_name, m.cte)
+priv fn redact_node_literals(mut n: pgclot_core.model.PlanNode) {
+    n.filter = redact_opt_expr_lit(n.filter)
+    if n.details.is_some() {
+        let bx = n.take_or_init_details()
+        let sl = bx.view_of_mut()
+        sl[0u64].index_cond = redact_opt_expr_lit(sl[0u64].index_cond)
+        sl[0u64].hash_cond = redact_opt_expr_lit(sl[0u64].hash_cond)
+        sl[0u64].merge_cond = redact_opt_expr_lit(sl[0u64].merge_cond)
+        sl[0u64].join_filter = redact_opt_expr_lit(sl[0u64].join_filter)
+        sl[0u64].recheck_cond = redact_opt_expr_lit(sl[0u64].recheck_cond)
+        sl[0u64].one_time_filter = redact_opt_expr_lit(sl[0u64].one_time_filter)
+        sl[0u64].function_call = redact_opt_expr_lit(sl[0u64].function_call)
+        sl[0u64].sort_key = redact_vec_expr_lit(sl[0u64].sort_key)
+        sl[0u64].group_key = redact_vec_expr_lit(sl[0u64].group_key)
+        sl[0u64].cache_key = redact_opt_expr_lit(sl[0u64].cache_key)
+        sl[0u64].output = redact_vec_expr_lit(sl[0u64].output)
+        n.details = .Some(move bx)
     }
 }
 
-priv fn apply_redaction_to_plan(
-    move plan: pgclot_core.model.AnalysisResult,
-    mode: RedactMode,
-    map_opt: Option<IdentifierMap>,
-) -> pgclot_core.model.AnalysisResult {
-    if mode == .None {
-        return plan
+priv fn redact_node_all(
+    mut n: pgclot_core.model.PlanNode,
+    m: IdentifierMap,
+    tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+    mut cursor: u64,
+) {
+    n.filter = redact_opt_expr_all(n.filter, m, tok_cache, mut cursor)
+    n.schema = map_opt_str(n.schema, m.sch, true)
+    n.relation = map_opt_str(n.relation, m.tbl, false)
+    n.alias = map_opt_str(n.alias, m.tbl, false)
+    if n.details.is_some() {
+        let bx = n.take_or_init_details()
+        let sl = bx.view_of_mut()
+        sl[0u64].index_cond = redact_opt_expr_all(sl[0u64].index_cond, m, tok_cache, mut cursor)
+        sl[0u64].hash_cond = redact_opt_expr_all(sl[0u64].hash_cond, m, tok_cache, mut cursor)
+        sl[0u64].merge_cond = redact_opt_expr_all(sl[0u64].merge_cond, m, tok_cache, mut cursor)
+        sl[0u64].join_filter = redact_opt_expr_all(sl[0u64].join_filter, m, tok_cache, mut cursor)
+        sl[0u64].recheck_cond = redact_opt_expr_all(sl[0u64].recheck_cond, m, tok_cache, mut cursor)
+        sl[0u64].one_time_filter = redact_opt_expr_all(sl[0u64].one_time_filter, m, tok_cache, mut cursor)
+        sl[0u64].function_call = redact_opt_expr_all(sl[0u64].function_call, m, tok_cache, mut cursor)
+        sl[0u64].sort_key = redact_vec_expr_all(sl[0u64].sort_key, m, tok_cache, mut cursor)
+        sl[0u64].group_key = redact_vec_expr_all(sl[0u64].group_key, m, tok_cache, mut cursor)
+        sl[0u64].cache_key = redact_opt_expr_all(sl[0u64].cache_key, m, tok_cache, mut cursor)
+        sl[0u64].output = redact_vec_expr_all(sl[0u64].output, m, tok_cache, mut cursor)
+        sl[0u64].index_name = map_opt_str(sl[0u64].index_name, m.idx, false)
+        sl[0u64].cte_name = map_opt_str(sl[0u64].cte_name, m.cte, false)
+        sl[0u64].subplan_name = map_subplan_name(sl[0u64].subplan_name, m.cte)
+        n.details = .Some(move bx)
     }
+}
+
+priv fn apply_redaction_literals(
+    move plan: pgclot_core.model.AnalysisResult,
+) -> pgclot_core.model.AnalysisResult {
     let out = plan
     let ni = 0u64
     while ni < out.nodes.len() {
-        redact_node_in_place(mut out.nodes[ni], map_opt)
+        redact_node_literals(mut out.nodes[ni])
         ni += 1u64
     }
-
     let si = 0u64
     while si < out.meta.settings.len() {
         let redacted = redact_setting_value(out.meta.settings[si].1)
         out.meta.settings[si].1 = redacted
         si += 1u64
     }
+    out.redacted = true
+    out
+}
 
-    if mode == .All && map_opt is .Some(m) {
-        let ti = 0u64
-        while ti < out.triggers.len() {
-            let tk = normalize_struct_key(out.triggers[ti].trigger_name)
-            if tk.len() > 0u64 {
-                if m.trg.get_cloned(tk) is .Some(v) {
-                    out.triggers[ti].trigger_name = v
-                }
-            }
-            let rk = normalize_struct_key(out.triggers[ti].relation)
-            if rk.len() > 0u64 {
-                if m.tbl.get_cloned(rk) is .Some(v) {
-                    out.triggers[ti].relation = v
-                }
-            }
-            let cn = map_opt_str(out.triggers[ti].constraint_name, m.trg, false)
-            out.triggers[ti].constraint_name = cn
-            ti += 1u64
-        }
-
-        let bi = 0u64
-        while bi < out.top_bottlenecks.len() {
-            let idx = out.top_bottlenecks[bi].node_id.to_u64()
-            if idx < out.nodes.len() {
-                let target = pgclot_core.metrics.bottleneck_target(out.nodes[idx])
-                out.top_bottlenecks[bi].target = target
-            }
-            bi += 1u64
-        }
-
-        out.meta.label = ""
-        let empty_tags: Vec<str> = []
-        out.meta.tags = empty_tags
+priv fn apply_redaction_all(
+    move plan: pgclot_core.model.AnalysisResult,
+    m: IdentifierMap,
+    tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
+    mut cursor: u64,
+) -> pgclot_core.model.AnalysisResult {
+    let out = plan
+    let ni = 0u64
+    while ni < out.nodes.len() {
+        redact_node_all(mut out.nodes[ni], m, tok_cache, mut cursor)
+        ni += 1u64
     }
-
+    let si = 0u64
+    while si < out.meta.settings.len() {
+        let redacted = redact_setting_value(out.meta.settings[si].1)
+        out.meta.settings[si].1 = redacted
+        si += 1u64
+    }
+    let ti = 0u64
+    while ti < out.triggers.len() {
+        if out.triggers[ti].trigger_name.len() > 0u64 {
+            if m.trg.get_cloned_str(out.triggers[ti].trigger_name) is .Some(v) {
+                out.triggers[ti].trigger_name = v
+            }
+        }
+        if out.triggers[ti].relation.len() > 0u64 {
+            if m.tbl.get_cloned_str(out.triggers[ti].relation) is .Some(v) {
+                out.triggers[ti].relation = v
+            }
+        }
+        let cn = map_opt_str(out.triggers[ti].constraint_name, m.trg, false)
+        out.triggers[ti].constraint_name = cn
+        ti += 1u64
+    }
+    let bi = 0u64
+    while bi < out.top_bottlenecks.len() {
+        let idx = out.top_bottlenecks[bi].node_id.to_u64()
+        if idx < out.nodes.len() {
+            let target = pgclot_core.metrics.bottleneck_target(out.nodes[idx])
+            out.top_bottlenecks[bi].target = target
+        }
+        bi += 1u64
+    }
+    out.meta.label = ""
+    let empty_tags: Vec<str> = []
+    out.meta.tags = empty_tags
     out.redacted = true
     out
 }
@@ -1543,10 +1958,11 @@ pub fn redact_analysis(
 ) -> pgclot_core.model.AnalysisResult {
     match mode {
         .None => plan,
-        .LiteralsOnly => apply_redaction_to_plan(move plan, .LiteralsOnly, .None),
+        .LiteralsOnly => apply_redaction_literals(move plan),
         .All => {
-            let m = build_identifier_map(plan, plan, false)
-            apply_redaction_to_plan(move plan, .All, .Some(m))
+            let (m, tok_cache) = build_identifier_map(plan, plan, false)
+            let cursor = 0u64
+            apply_redaction_all(move plan, m, tok_cache, mut cursor)
         },
     }
 }
@@ -1569,8 +1985,8 @@ pub fn redact_diff_with_plans_owned(
     match mode {
         .None => RedactedDiff { diff, plan_a, plan_b },
         .LiteralsOnly => {
-            let red_a = redact_analysis(move plan_a, .LiteralsOnly)
-            let red_b = redact_analysis(move plan_b, .LiteralsOnly)
+            let red_a = apply_redaction_literals(move plan_a)
+            let red_b = apply_redaction_literals(move plan_b)
             let out_diff = diff
             out_diff.plan_a_nodes = red_a.nodes.clone()
             out_diff.plan_b_nodes = red_b.nodes.clone()
@@ -1578,9 +1994,10 @@ pub fn redact_diff_with_plans_owned(
             RedactedDiff { diff: out_diff, plan_a: red_a, plan_b: red_b }
         },
         .All => {
-            let m = build_identifier_map(plan_a, plan_b, true)
-            let red_a = apply_redaction_to_plan(move plan_a, .All, .Some(m.clone()))
-            let red_b = apply_redaction_to_plan(move plan_b, .All, .Some(m))
+            let (m, tok_cache) = build_identifier_map(plan_a, plan_b, true)
+            let cursor = 0u64
+            let red_a = apply_redaction_all(move plan_a, m, tok_cache, mut cursor)
+            let red_b = apply_redaction_all(move plan_b, m, tok_cache, mut cursor)
             let out_diff = diff
             out_diff.a.ref_name = "a"
             out_diff.b.ref_name = "b"
@@ -1597,8 +2014,60 @@ pub fn redact_diff_with_plans_owned(
     }
 }
 
+// Zero-clone diff redaction when the caller only needs the final `DiffResult` (non-TUI CLI/export).
+pub fn redact_diff_owned(
+    move diff: pgclot_core.model.DiffResult,
+    move plan_a: pgclot_core.model.AnalysisResult,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    mode: RedactMode,
+    keep_nodes: bool,
+) -> pgclot_core.model.DiffResult {
+    let need_nodes = keep_nodes || diff.diff_mode == .Estimate
+    match mode {
+        .None => {
+            let out_diff = diff
+            if need_nodes {
+                out_diff.plan_a_nodes = plan_a.nodes
+                out_diff.plan_b_nodes = plan_b.nodes
+            }
+            out_diff
+        },
+        .LiteralsOnly => {
+            let out_diff = diff
+            if need_nodes {
+                let red_a = apply_redaction_literals(move plan_a)
+                let red_b = apply_redaction_literals(move plan_b)
+                out_diff.plan_a_nodes = red_a.nodes
+                out_diff.plan_b_nodes = red_b.nodes
+            }
+            out_diff.redacted = true
+            out_diff
+        },
+        .All => {
+            let (m, tok_cache) = build_identifier_map(plan_a, plan_b, true)
+            let cursor = 0u64
+            let red_a = apply_redaction_all(move plan_a, m, tok_cache, mut cursor)
+            let red_b = apply_redaction_all(move plan_b, m, tok_cache, mut cursor)
+            let out_diff = diff
+            out_diff.a.ref_name = "a"
+            out_diff.b.ref_name = "b"
+            out_diff = pgclot_core.diff_match.rebuild_diff_labels(
+                move out_diff,
+                red_a,
+                red_b,
+            )
+            if need_nodes {
+                out_diff.plan_a_nodes = red_a.nodes
+                out_diff.plan_b_nodes = red_b.nodes
+            }
+            out_diff.redacted = true
+            out_diff
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Lossless raw JSON literal redaction (span-preserving)
+// Single-pass streaming RFC 8259 JSON validator + span-preserving literal redactor
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq)
@@ -1609,39 +2078,146 @@ priv enum JsonContext {
     Other,
 }
 
+@derive(Copy)
+priv struct JsonWalkState {
+    depth: u32,
+    containers: u64,
+    values: u64,
+    line: u32,
+}
+
+@inline
 priv fn is_json_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-priv fn skip_json_ws(s: str, from: u64, mut out: std.text.Builder) -> u64 {
+@inline
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn skip_json_ws_copy(b: [u8], from: u64, mut st: JsonWalkState, mut out: std.bytes.Bytes) -> u64 {
     let i = from
-    let n = s.len()
-    while i < n && is_json_ws(s.byte(i)) {
-        out.push_byte(s.byte(i))
+    let n = b.len()
+    while i < n && is_json_ws(b[i]) {
+        if b[i] == '\n' {
+            st.line += 1u32
+        }
         i += 1u64
+    }
+    if i > from {
+        out.push_bytes(b[from..i])
     }
     i
 }
 
-priv fn scan_json_string_end(s: str, start: u64) -> u64 {
-    let n = s.len()
+priv fn scan_validate_json_string(b: [u8], start: u64, mut st: JsonWalkState) -> (u64, bool) fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    if start >= n || b[start] != '"' {
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: start, message: "expected '\"'" }
+    }
     let i = start + 1u64
-    let esc = false
+    let has_esc = false
     while i < n {
-        let b = s.byte(i)
-        if esc {
-            esc = false
-            i += 1u64
-        } else if b == '\\' {
-            esc = true
-            i += 1u64
-        } else if b == '"' {
-            return i + 1u64
+        let c = b[i]
+        if c == '"' {
+            return (i + 1u64, has_esc)
+        }
+        if c == '\\' {
+            has_esc = true
+            if i + 1u64 >= n {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated escape in string" }
+            }
+            let e = b[i + 1u64]
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                i += 2u64
+            } else if e == 'u' {
+                if i + 6u64 > n
+                    || !is_hex_byte(b[i + 2u64])
+                    || !is_hex_byte(b[i + 3u64])
+                    || !is_hex_byte(b[i + 4u64])
+                    || !is_hex_byte(b[i + 5u64])
+                {
+                    fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid \\u escape" }
+                }
+                i += 6u64
+            } else {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid escape sequence" }
+            }
+        } else if c < 0x20u8 {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unescaped control character in string" }
         } else {
             i += 1u64
         }
     }
-    n
+    fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: start, message: "unterminated string" }
+}
+
+priv fn validate_json_number(b: [u8], start: u64, st: JsonWalkState) -> u64 fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    let i = start
+    if i < n && b[i] == '-' {
+        i += 1u64
+    }
+    if i >= n {
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: start, message: "invalid number" }
+    }
+    if b[i] == '0' {
+        i += 1u64
+    } else if b[i] >= '1' && b[i] <= '9' {
+        i += 1u64
+        while i < n && is_digit(b[i]) {
+            i += 1u64
+        }
+    } else {
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid number" }
+    }
+    if i < n && b[i] == '.' {
+        i += 1u64
+        if i >= n || !is_digit(b[i]) {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid number fraction" }
+        }
+        while i < n && is_digit(b[i]) {
+            i += 1u64
+        }
+    }
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        i += 1u64
+        if i < n && (b[i] == '+' || b[i] == '-') {
+            i += 1u64
+        }
+        if i >= n || !is_digit(b[i]) {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid number exponent" }
+        }
+        while i < n && is_digit(b[i]) {
+            i += 1u64
+        }
+    }
+    i
+}
+
+@inline
+priv fn enter_container(mut st: JsonWalkState) fails { pgclot_core.model.CoreError } {
+    let nd = st.depth + 1u32
+    if nd > pgclot_core.model.MAX_JSON_DEPTH {
+        fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_JSON_DEPTH }
+    }
+    st.depth = nd
+    st.containers += 1u64
+    st.values += 1u64
+    if st.containers > pgclot_core.model.MAX_JSON_CONTAINERS
+        || st.values > pgclot_core.model.MAX_JSON_VALUES
+    {
+        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+    }
+}
+
+@inline
+priv fn count_comma_value(mut st: JsonWalkState) fails { pgclot_core.model.CoreError } {
+    st.values += 1u64
+    if st.values > pgclot_core.model.MAX_JSON_VALUES {
+        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+    }
 }
 
 priv fn hex_val(b: u8) -> u32 {
@@ -1656,24 +2232,24 @@ priv fn hex_val(b: u8) -> u32 {
     }
 }
 
-priv fn parse_hex4(s: str, at: u64) -> u32 {
-    let v = 0u32
-    let k = 0u64
-    while k < 4u64 && at + k < s.len() {
-        v = (v << 4u32) | hex_val(s.byte(at + k))
-        k += 1u64
-    }
-    v
+priv fn parse_hex4(b: [u8], at: u64) -> u32 {
+    (hex_val(b[at]) << 12u32)
+        | (hex_val(b[at + 1u64]) << 8u32)
+        | (hex_val(b[at + 2u64]) << 4u32)
+        | hex_val(b[at + 3u64])
 }
 
-priv fn unescape_json_str(s: str, start: u64, end: u64) -> str {
-    let out = std.text.Builder.new()
-    let i = start + 1u64
+priv fn unescape_json_str(b: [u8], start: u64, end: u64) -> str {
     let stop = if end > start + 1u64 { end - 1u64 } else { end }
+    let out = std.bytes.Bytes.with_capacity(stop - (start + 1u64))
+    let i = start + 1u64
+    let run_start = i
     while i < stop {
-        let b = s.byte(i)
-        if b == '\\' && i + 1u64 < stop {
-            let e = s.byte(i + 1u64)
+        if b[i] == '\\' && i + 1u64 < stop {
+            if i > run_start {
+                out.push_bytes(b[run_start..i])
+            }
+            let e = b[i + 1u64]
             if e == '"' {
                 out.push_byte('"')
                 i += 2u64
@@ -1699,12 +2275,12 @@ priv fn unescape_json_str(s: str, start: u64, end: u64) -> str {
                 out.push_byte('\t')
                 i += 2u64
             } else if e == 'u' && i + 6u64 <= stop {
-                let hi = parse_hex4(s, i + 2u64)
+                let hi = parse_hex4(b, i + 2u64)
                 i += 6u64
                 if hi >= 0xD800u32 && hi <= 0xDBFFu32 && i + 6u64 <= stop
-                    && s.byte(i) == '\\' && s.byte(i + 1u64) == 'u'
+                    && b[i] == '\\' && b[i + 1u64] == 'u'
                 {
-                    let lo = parse_hex4(s, i + 2u64)
+                    let lo = parse_hex4(b, i + 2u64)
                     if lo >= 0xDC00u32 && lo <= 0xDFFFu32 {
                         let cp = 0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
                         let _ = out.push_scalar(cp)
@@ -1717,429 +2293,450 @@ priv fn unescape_json_str(s: str, start: u64, end: u64) -> str {
                 } else {
                     let _ = out.push_scalar(hi)
                 }
-            } else if e < 128u8 {
+            } else {
                 out.push_byte(e)
                 i += 2u64
-            } else {
-                let d = std.text.decode_char_bounded(s, i + 1u64, stop)
-                let _ = out.push_scalar(d.c)
-                i += 1u64 + d.len
             }
-        } else if b < 128u8 {
-            out.push_byte(b)
+            run_start = i
+        } else {
             i += 1u64
-        } else {
-            let d = std.text.decode_char_bounded(s, i, stop)
-            let _ = out.push_scalar(d.c)
-            i += d.len
         }
     }
-    out.finish()
-}
-
-priv fn hex_digit_lower(n: u32) -> u8 {
-    if n < 10u32 { 48u8 + n.to_u8() } else { 97u8 + (n - 10u32).to_u8() }
-}
-
-priv fn push_json_escaped(mut out: std.text.Builder, s: str) {
-    out.push_byte('"')
-    for cp in s.chars() {
-        if cp == '"' {
-            out.push_str("\\\"")
-        } else if cp == '\\' {
-            out.push_str("\\\\")
-        } else if cp == 8u32 {
-            out.push_str("\\b")
-        } else if cp == 12u32 {
-            out.push_str("\\f")
-        } else if cp == '\n' {
-            out.push_str("\\n")
-        } else if cp == '\r' {
-            out.push_str("\\r")
-        } else if cp == '\t' {
-            out.push_str("\\t")
-        } else if cp < 32u32 {
-            out.push_str("\\u00")
-            out.push_byte(hex_digit_lower((cp >> 4u32) & 0x0Fu32))
-            out.push_byte(hex_digit_lower(cp & 0x0Fu32))
-        } else {
-            let _ = out.push_scalar(cp)
-        }
+    if i > run_start {
+        out.push_bytes(b[run_start..i])
     }
-    out.push_byte('"')
+    out.into_str_lossy()
 }
 
 priv fn is_structural_root_key(k: str) -> bool {
-    k == "Planning Time"
-        || k == "Execution Time"
-        || k == "Query Identifier"
-        || k == "Triggers"
-        || k == "JIT"
-        || k == "Planning"
-        || k == "Serialization"
-        || k == "WAL Records"
-        || k == "WAL FPI"
-        || k == "WAL Bytes"
-        || k.starts_with("WAL ")
+    let b: [u8] = k
+    if b.len() == 0u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'P' { return k == "Planning Time" || k == "Planning" }
+    if c0 == 'E' { return k == "Execution Time" }
+    if c0 == 'Q' { return k == "Query Identifier" }
+    if c0 == 'T' { return k == "Triggers" }
+    if c0 == 'J' { return k == "JIT" }
+    if c0 == 'S' { return k == "Serialization" }
+    if c0 == 'W' { return k == "WAL Records" || k == "WAL FPI" || k == "WAL Bytes" || k.starts_with("WAL ") }
+    false
 }
 
 priv fn is_structural_plan_node_key(k: str) -> bool {
-    k == "Node Type" || k == "Parent Relationship" || k == "Subplan Name"
-        || k == "CTE Name" || k == "Relation Name" || k == "Schema" || k == "Alias"
-        || k == "Index Name" || k == "Join Type" || k == "Strategy" || k == "Scan Direction"
-        || k == "Partial Mode" || k == "Sort Method" || k == "Sort Space Type"
-        || k == "Command" || k == "Operation" || k == "Sampling Method"
-        || k == "Hash Cond Type" || k == "Parallel Aware" || k == "Async Capable"
-        || k == "Single Copy"
+    let b: [u8] = k
+    if b.len() == 0u64 {
+        return false
+    }
+    let c0 = b[0u64]
+    if c0 == 'N' { return k == "Node Type" }
+    if c0 == 'P' { return k == "Parent Relationship" || k == "Partial Mode" || k == "Parallel Aware" }
+    if c0 == 'S' {
+        return k == "Subplan Name" || k == "Schema" || k == "Strategy"
+            || k == "Scan Direction" || k == "Sort Method" || k == "Sort Space Type"
+            || k == "Sampling Method" || k == "Single Copy"
+    }
+    if c0 == 'C' { return k == "CTE Name" || k == "Command" }
+    if c0 == 'R' { return k == "Relation Name" }
+    if c0 == 'A' { return k == "Alias" || k == "Async Capable" }
+    if c0 == 'I' { return k == "Index Name" }
+    if c0 == 'J' { return k == "Join Type" }
+    if c0 == 'O' { return k == "Operation" }
+    if c0 == 'H' { return k == "Hash Cond Type" }
+    false
 }
 
-priv fn redact_json_strings_opaque(s: str, pos0: u64, mut out: std.text.Builder) -> u64 {
-    let n = s.len()
-    let i = skip_json_ws(s, pos0, mut out)
+priv fn redact_json_strings_opaque(
+    s: str,
+    b: [u8],
+    pos0: u64,
+    mut st: JsonWalkState,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    let i = skip_json_ws_copy(b, pos0, mut st, mut out)
     if i >= n {
-        return i
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unexpected end of JSON" }
     }
-    let b = s.byte(i)
-    if b == '"' {
-        let ve = scan_json_string_end(s, i)
-        push_json_escaped(mut out, "'***'")
+    let c = b[i]
+    if c == '"' {
+        let (ve, _) = scan_validate_json_string(b, i, mut st)?
+        out.push_str("\"'***'\"")
         return ve
     }
-    if b == '[' {
+    if c == '[' {
+        enter_container(mut st)?
         out.push_byte('[')
         i += 1u64
-        let first = true
-        while i < n {
-            i = skip_json_ws(s, i, mut out)
-            if i >= n {
-                return i
-            }
-            if s.byte(i) == ']' {
-                out.push_byte(']')
-                return i + 1u64
-            }
-            if !first {
-                if s.byte(i) == ',' {
-                    out.push_byte(',')
-                    i += 1u64
-                    i = skip_json_ws(s, i, mut out)
-                }
-            }
-            first = false
-            i = redact_json_strings_opaque(s, i, mut out)
-        }
-        return i
-    }
-    if b == '{' {
-        out.push_byte('{')
-        i += 1u64
-        let first = true
-        while i < n {
-            i = skip_json_ws(s, i, mut out)
-            if i >= n {
-                return i
-            }
-            if s.byte(i) == '}' {
-                out.push_byte('}')
-                return i + 1u64
-            }
-            if !first {
-                if s.byte(i) == ',' {
-                    out.push_byte(',')
-                    i += 1u64
-                    i = skip_json_ws(s, i, mut out)
-                }
-            }
-            first = false
-            if i >= n || s.byte(i) != '"' {
-                return i
-            }
-            let ke = scan_json_string_end(s, i)
-            let raw_key: str = s[i..ke].clone()
-            out.push_str(raw_key)
-            i = skip_json_ws(s, ke, mut out)
-            if i < n && s.byte(i) == ':' {
-                out.push_byte(':')
-                i += 1u64
-            }
-            i = redact_json_strings_opaque(s, i, mut out)
-        }
-        return i
-    }
-    rewrite_json_value(s, i, .Other, mut out)
-}
-
-priv fn redact_json_strings_deep(s: str, pos0: u64, mut out: std.text.Builder) -> u64 {
-    let n = s.len()
-    let i = skip_json_ws(s, pos0, mut out)
-    if i >= n {
-        return i
-    }
-    let b = s.byte(i)
-    if b == '"' {
-        let ve = scan_json_string_end(s, i)
-        let decoded = unescape_json_str(s, i, ve)
-        let redacted = redact_sql_literals(decoded)
-        push_json_escaped(mut out, redacted)
-        return ve
-    }
-    if b == '[' {
-        out.push_byte('[')
-        i += 1u64
-        let first = true
-        while i < n {
-            i = skip_json_ws(s, i, mut out)
-            if i >= n {
-                return i
-            }
-            if s.byte(i) == ']' {
-                out.push_byte(']')
-                return i + 1u64
-            }
-            if !first {
-                if s.byte(i) == ',' {
-                    out.push_byte(',')
-                    i += 1u64
-                    i = skip_json_ws(s, i, mut out)
-                }
-            }
-            first = false
-            i = redact_json_strings_deep(s, i, mut out)
-        }
-        return i
-    }
-    if b == '{' {
-        out.push_byte('{')
-        i += 1u64
-        let first = true
-        while i < n {
-            i = skip_json_ws(s, i, mut out)
-            if i >= n {
-                return i
-            }
-            if s.byte(i) == '}' {
-                out.push_byte('}')
-                return i + 1u64
-            }
-            if !first {
-                if s.byte(i) == ',' {
-                    out.push_byte(',')
-                    i += 1u64
-                    i = skip_json_ws(s, i, mut out)
-                }
-            }
-            first = false
-            if i >= n || s.byte(i) != '"' {
-                return i
-            }
-            let ke = scan_json_string_end(s, i)
-            let raw_key: str = s[i..ke].clone()
-            out.push_str(raw_key)
-            i = skip_json_ws(s, ke, mut out)
-            if i < n && s.byte(i) == ':' {
-                out.push_byte(':')
-                i += 1u64
-            }
-            i = redact_json_strings_deep(s, i, mut out)
-        }
-        return i
-    }
-    rewrite_json_value(s, i, .Other, mut out)
-}
-
-priv fn rewrite_json_plans_array(s: str, pos0: u64, mut out: std.text.Builder) -> u64 {
-    let n = s.len()
-    let i = pos0
-    out.push_byte('[')
-    i += 1u64
-    let first = true
-    while i < n {
-        i = skip_json_ws(s, i, mut out)
-        if i >= n {
-            return i
-        }
-        if s.byte(i) == ']' {
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        if i < n && b[i] == ']' {
+            st.depth -= 1u32
             out.push_byte(']')
             return i + 1u64
         }
-        if !first {
-            if s.byte(i) == ',' {
-                out.push_byte(',')
-                i += 1u64
-                i = skip_json_ws(s, i, mut out)
+        while true {
+            i = redact_json_strings_opaque(s, b, i, mut st, mut out)?
+            i = skip_json_ws_copy(b, i, mut st, mut out)
+            if i >= n {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated array" }
             }
-        }
-        first = false
-        i = rewrite_json_value(s, i, .PlanNode, mut out)
-    }
-    i
-}
-
-priv fn rewrite_json_root_array(s: str, pos0: u64, mut out: std.text.Builder) -> u64 {
-    let n = s.len()
-    let i = pos0
-    out.push_byte('[')
-    i += 1u64
-    let first = true
-    while i < n {
-        i = skip_json_ws(s, i, mut out)
-        if i >= n {
-            return i
-        }
-        if s.byte(i) == ']' {
-            out.push_byte(']')
-            return i + 1u64
-        }
-        if !first {
-            if s.byte(i) == ',' {
-                out.push_byte(',')
-                i += 1u64
-                i = skip_json_ws(s, i, mut out)
+            if b[i] == ']' {
+                st.depth -= 1u32
+                out.push_byte(']')
+                return i + 1u64
             }
+            if b[i] != ',' {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ',' or ']'" }
+            }
+            count_comma_value(mut st)?
+            out.push_byte(',')
+            i += 1u64
         }
-        first = false
-        i = rewrite_json_value(s, i, .Root, mut out)
+        return i
     }
-    i
-}
-
-priv fn rewrite_json_object(s: str, pos0: u64, ctx: JsonContext, mut out: std.text.Builder) -> u64 {
-    let n = s.len()
-    let i = pos0
-    out.push_byte('{')
-    i += 1u64
-    let first = true
-    while i < n {
-        i = skip_json_ws(s, i, mut out)
-        if i >= n {
-            return i
-        }
-        if s.byte(i) == '}' {
+    if c == '{' {
+        enter_container(mut st)?
+        out.push_byte('{')
+        i += 1u64
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        if i < n && b[i] == '}' {
+            st.depth -= 1u32
             out.push_byte('}')
             return i + 1u64
         }
-        if !first {
-            if s.byte(i) == ',' {
-                out.push_byte(',')
-                i += 1u64
-                i = skip_json_ws(s, i, mut out)
+        while true {
+            i = skip_json_ws_copy(b, i, mut st, mut out)
+            let (ke, _) = scan_validate_json_string(b, i, mut st)?
+            out.push_bytes(b[i..ke])
+            i = skip_json_ws_copy(b, ke, mut st, mut out)
+            if i >= n || b[i] != ':' {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ':'" }
             }
-        }
-        first = false
-        if i >= n || s.byte(i) != '"' {
-            return i
-        }
-        let ke = scan_json_string_end(s, i)
-        let raw_key: str = s[i..ke].clone()
-        let key = unescape_json_str(s, i, ke)
-        out.push_str(raw_key)
-        i = skip_json_ws(s, ke, mut out)
-        if i < n && s.byte(i) == ':' {
             out.push_byte(':')
             i += 1u64
+            i = redact_json_strings_opaque(s, b, i, mut st, mut out)?
+            i = skip_json_ws_copy(b, i, mut st, mut out)
+            if i >= n {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated object" }
+            }
+            if b[i] == '}' {
+                st.depth -= 1u32
+                out.push_byte('}')
+                return i + 1u64
+            }
+            if b[i] != ',' {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ',' or '}'" }
+            }
+            count_comma_value(mut st)?
+            out.push_byte(',')
+            i += 1u64
         }
-        i = skip_json_ws(s, i, mut out)
-        if i >= n {
-            return i
-        }
-        let vb = s.byte(i)
-        if ctx == .Root {
-            if key == "Plan" {
-                i = rewrite_json_value(s, i, .PlanNode, mut out)
-            } else if key == "Settings" {
-                i = rewrite_json_value(s, i, .SettingsObj, mut out)
-            } else if key == "Query Text" || key == "Query Parameters" {
-                i = redact_json_strings_deep(s, i, mut out)
-            } else if is_structural_root_key(key) {
-                i = rewrite_json_value(s, i, .Other, mut out)
-            } else if vb == '"' || vb == '[' || vb == '{' {
-                i = redact_json_strings_opaque(s, i, mut out)
-            } else {
-                i = rewrite_json_value(s, i, .Other, mut out)
-            }
-        } else if ctx == .SettingsObj {
-            if vb == '"' {
-                let ve = scan_json_string_end(s, i)
-                let decoded = unescape_json_str(s, i, ve)
-                let redacted = redact_setting_value(decoded)
-                push_json_escaped(mut out, redacted)
-                i = ve
-            } else {
-                i = rewrite_json_value(s, i, .Other, mut out)
-            }
-        } else if ctx == .PlanNode {
-            if key == "Plans" && vb == '[' {
-                i = rewrite_json_plans_array(s, i, mut out)
-            } else if key == "Workers" || is_structural_plan_node_key(key) {
-                i = rewrite_json_value(s, i, .Other, mut out)
-            } else if vb == '"' || vb == '[' || vb == '{' {
-                i = redact_json_strings_deep(s, i, mut out)
-            } else {
-                i = rewrite_json_value(s, i, .Other, mut out)
-            }
+        return i
+    }
+    rewrite_json_value(s, b, i, .Other, mut st, mut out)?
+}
+
+priv fn redact_json_strings_deep(
+    s: str,
+    b: [u8],
+    pos0: u64,
+    mut st: JsonWalkState,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    let i = skip_json_ws_copy(b, pos0, mut st, mut out)
+    if i >= n {
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unexpected end of JSON" }
+    }
+    let c = b[i]
+    if c == '"' {
+        let (ve, has_esc) = scan_validate_json_string(b, i, mut st)?
+        let redacted = if !has_esc {
+            rewrite_expr_literals_only(s[(i + 1u64)..(ve - 1u64)])
         } else {
-            i = rewrite_json_value(s, i, .Other, mut out)
+            let decoded = unescape_json_str(b, i, ve)
+            rewrite_expr_literals_only(decoded)
         }
+        std.json.push_str(mut out, redacted)
+        return ve
+    }
+    if c == '[' {
+        enter_container(mut st)?
+        out.push_byte('[')
+        i += 1u64
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        if i < n && b[i] == ']' {
+            st.depth -= 1u32
+            out.push_byte(']')
+            return i + 1u64
+        }
+        while true {
+            i = redact_json_strings_deep(s, b, i, mut st, mut out)?
+            i = skip_json_ws_copy(b, i, mut st, mut out)
+            if i >= n {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated array" }
+            }
+            if b[i] == ']' {
+                st.depth -= 1u32
+                out.push_byte(']')
+                return i + 1u64
+            }
+            if b[i] != ',' {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ',' or ']'" }
+            }
+            count_comma_value(mut st)?
+            out.push_byte(',')
+            i += 1u64
+        }
+        return i
+    }
+    if c == '{' {
+        enter_container(mut st)?
+        out.push_byte('{')
+        i += 1u64
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        if i < n && b[i] == '}' {
+            st.depth -= 1u32
+            out.push_byte('}')
+            return i + 1u64
+        }
+        while true {
+            i = skip_json_ws_copy(b, i, mut st, mut out)
+            let (ke, _) = scan_validate_json_string(b, i, mut st)?
+            out.push_bytes(b[i..ke])
+            i = skip_json_ws_copy(b, ke, mut st, mut out)
+            if i >= n || b[i] != ':' {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ':'" }
+            }
+            out.push_byte(':')
+            i += 1u64
+            i = redact_json_strings_deep(s, b, i, mut st, mut out)?
+            i = skip_json_ws_copy(b, i, mut st, mut out)
+            if i >= n {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated object" }
+            }
+            if b[i] == '}' {
+                st.depth -= 1u32
+                out.push_byte('}')
+                return i + 1u64
+            }
+            if b[i] != ',' {
+                fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ',' or '}'" }
+            }
+            count_comma_value(mut st)?
+            out.push_byte(',')
+            i += 1u64
+        }
+        return i
+    }
+    rewrite_json_value(s, b, i, .Other, mut st, mut out)?
+}
+
+priv fn rewrite_json_array(
+    s: str,
+    b: [u8],
+    pos0: u64,
+    elem_ctx: JsonContext,
+    mut st: JsonWalkState,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    enter_container(mut st)?
+    out.push_byte('[')
+    let i = skip_json_ws_copy(b, pos0 + 1u64, mut st, mut out)
+    if i < n && b[i] == ']' {
+        st.depth -= 1u32
+        out.push_byte(']')
+        return i + 1u64
+    }
+    while true {
+        i = rewrite_json_value(s, b, i, elem_ctx, mut st, mut out)?
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        if i >= n {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated array" }
+        }
+        if b[i] == ']' {
+            st.depth -= 1u32
+            out.push_byte(']')
+            return i + 1u64
+        }
+        if b[i] != ',' {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ',' or ']'" }
+        }
+        count_comma_value(mut st)?
+        out.push_byte(',')
+        i += 1u64
     }
     i
 }
 
-priv fn rewrite_json_value(s: str, pos0: u64, ctx: JsonContext, mut out: std.text.Builder) -> u64 {
-    let n = s.len()
-    let i = skip_json_ws(s, pos0, mut out)
-    if i >= n {
-        return i
-    }
-    let b = s.byte(i)
-    if b == '{' {
-        return rewrite_json_object(s, i, ctx, mut out)
-    }
-    if b == '[' {
-        if ctx == .Root {
-            return rewrite_json_root_array(s, i, mut out)
+priv fn rewrite_json_field_value(
+    s: str,
+    b: [u8],
+    i: u64,
+    vb: u8,
+    ctx: JsonContext,
+    key: str,
+    mut st: JsonWalkState,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { pgclot_core.model.CoreError } {
+    if ctx == .Root {
+        if key == "Plan" {
+            return rewrite_json_value(s, b, i, .PlanNode, mut st, mut out)?
+        } else if key == "Settings" {
+            return rewrite_json_value(s, b, i, .SettingsObj, mut st, mut out)?
+        } else if key == "Query Text" || key == "Query Parameters" {
+            return redact_json_strings_deep(s, b, i, mut st, mut out)?
+        } else if is_structural_root_key(key) {
+            return rewrite_json_value(s, b, i, .Other, mut st, mut out)?
+        } else if vb == '"' || vb == '[' || vb == '{' {
+            return redact_json_strings_opaque(s, b, i, mut st, mut out)?
+        } else {
+            return rewrite_json_value(s, b, i, .Other, mut st, mut out)?
         }
-        out.push_byte('[')
-        i += 1u64
-        let first = true
-        while i < n {
-            i = skip_json_ws(s, i, mut out)
-            if i >= n {
-                return i
-            }
-            if s.byte(i) == ']' {
-                out.push_byte(']')
-                return i + 1u64
-            }
-            if !first {
-                if s.byte(i) == ',' {
-                    out.push_byte(',')
-                    i += 1u64
-                    i = skip_json_ws(s, i, mut out)
+    }
+    // PlanNode
+    if key == "Plans" && vb == '[' {
+        rewrite_json_array(s, b, i, .PlanNode, mut st, mut out)?
+    } else if key == "Workers" || is_structural_plan_node_key(key) {
+        rewrite_json_value(s, b, i, .Other, mut st, mut out)?
+    } else if vb == '"' || vb == '[' || vb == '{' {
+        redact_json_strings_deep(s, b, i, mut st, mut out)?
+    } else {
+        rewrite_json_value(s, b, i, .Other, mut st, mut out)?
+    }
+}
+
+priv fn rewrite_json_object(
+    s: str,
+    b: [u8],
+    pos0: u64,
+    ctx: JsonContext,
+    mut st: JsonWalkState,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    enter_container(mut st)?
+    out.push_byte('{')
+    let i = skip_json_ws_copy(b, pos0 + 1u64, mut st, mut out)
+    if i < n && b[i] == '}' {
+        st.depth -= 1u32
+        out.push_byte('}')
+        return i + 1u64
+    }
+    while true {
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        let (ke, key_has_esc) = scan_validate_json_string(b, i, mut st)?
+        out.push_bytes(b[i..ke])
+        let key_start = i
+        i = skip_json_ws_copy(b, ke, mut st, mut out)
+        if i >= n || b[i] != ':' {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ':'" }
+        }
+        out.push_byte(':')
+        i = skip_json_ws_copy(b, i + 1u64, mut st, mut out)
+        if i >= n {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unexpected end of JSON" }
+        }
+        let vb = b[i]
+        if ctx == .Other {
+            i = rewrite_json_value(s, b, i, .Other, mut st, mut out)?
+        } else if ctx == .SettingsObj {
+            if vb == '"' {
+                let (ve, val_has_esc) = scan_validate_json_string(b, i, mut st)?
+                if !val_has_esc {
+                    if is_setting_value_allowed(s[(i + 1u64)..(ve - 1u64)]) {
+                        out.push_bytes(b[i..ve])
+                    } else {
+                        out.push_str("\"'***'\"")
+                    }
+                } else {
+                    let redacted = redact_setting_value(unescape_json_str(b, i, ve))
+                    std.json.push_str(mut out, redacted)
                 }
+                i = ve
+            } else {
+                i = rewrite_json_value(s, b, i, .Other, mut st, mut out)?
             }
-            first = false
-            i = rewrite_json_value(s, i, .Other, mut out)
+        } else if key_has_esc {
+            let uk = unescape_json_str(b, key_start, ke)
+            i = rewrite_json_field_value(s, b, i, vb, ctx, uk, mut st, mut out)?
+        } else {
+            i = rewrite_json_field_value(s, b, i, vb, ctx, s[(key_start + 1u64)..(ke - 1u64)], mut st, mut out)?
         }
-        return i
+        i = skip_json_ws_copy(b, i, mut st, mut out)
+        if i >= n {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unterminated object" }
+        }
+        if b[i] == '}' {
+            st.depth -= 1u32
+            out.push_byte('}')
+            return i + 1u64
+        }
+        if b[i] != ',' {
+            fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "expected ',' or '}'" }
+        }
+        count_comma_value(mut st)?
+        out.push_byte(',')
+        i += 1u64
     }
-    if b == '"' {
-        let se = scan_json_string_end(s, i)
-        let slice: str = s[i..se].clone()
-        out.push_str(slice)
+    i
+}
+
+priv fn rewrite_json_value(
+    s: str,
+    b: [u8],
+    pos0: u64,
+    ctx: JsonContext,
+    mut st: JsonWalkState,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { pgclot_core.model.CoreError } {
+    let n = b.len()
+    let i = skip_json_ws_copy(b, pos0, mut st, mut out)
+    if i >= n {
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unexpected end of JSON" }
+    }
+    let c = b[i]
+    if c == '{' {
+        return rewrite_json_object(s, b, i, ctx, mut st, mut out)?
+    }
+    if c == '[' {
+        let elem_ctx: JsonContext = if ctx == .Root { .Root } else { .Other }
+        return rewrite_json_array(s, b, i, elem_ctx, mut st, mut out)?
+    }
+    if c == '"' {
+        let (se, _) = scan_validate_json_string(b, i, mut st)?
+        out.push_bytes(b[i..se])
         return se
     }
-    // Primitive (number, true, false, null): copy exact original byte slice losslessly.
-    let start = i
-    while i < n {
-        let c = s.byte(i)
-        if is_json_ws(c) || c == ',' || c == '}' || c == ']' || c == ':' {
-            break
+    if c == 't' {
+        if i + 4u64 <= n && b[i + 1u64] == 'r' && b[i + 2u64] == 'u' && b[i + 3u64] == 'e' {
+            out.push_str("true")
+            return i + 4u64
         }
-        i += 1u64
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid literal" }
     }
-    let prim: str = s[start..i].clone()
-    out.push_str(prim)
-    i
+    if c == 'f' {
+        if i + 5u64 <= n && b[i + 1u64] == 'a' && b[i + 2u64] == 'l' && b[i + 3u64] == 's' && b[i + 4u64] == 'e' {
+            out.push_str("false")
+            return i + 5u64
+        }
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid literal" }
+    }
+    if c == 'n' {
+        if i + 4u64 <= n && b[i + 1u64] == 'u' && b[i + 2u64] == 'l' && b[i + 3u64] == 'l' {
+            out.push_str("null")
+            return i + 4u64
+        }
+        fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "invalid literal" }
+    }
+    if c == '-' || is_digit(c) {
+        let end = validate_json_number(b, i, st)?
+        out.push_bytes(b[i..end])
+        return end
+    }
+    fail pgclot_core.model.CoreError.InvalidJson { line: st.line, byte: i, message: "unexpected character" }
 }
 
 pub fn redact_raw_json_literals(
@@ -2147,70 +2744,86 @@ pub fn redact_raw_json_literals(
     max_input_bytes: u64,
 ) -> str fails { pgclot_core.model.CoreError } {
     let clean = pgclot_core.parse_json.strip_psql_wrapper(raw_json, max_input_bytes)?
-    let _ = pgclot_core.parse_json.prescan_json_limits(clean)?
-    let _ = try {
-        std.json.Doc.parse_with(clean, std.json.ParseOptions { max_depth: 300u64 })?
-    } catch {
-        e => {
-            let loc = e.location(clean)
-            fail pgclot_core.model.CoreError.InvalidJson {
-                line: loc.line.to_u32(),
-                byte: loc.offset,
-                message: e.format(),
-            }
-        },
+    let b: [u8] = clean
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let st = JsonWalkState { depth: 0u32, containers: 0u64, values: 0u64, line: 1u32 }
+    let pos = rewrite_json_value(clean, b, 0u64, .Root, mut st, mut out)?
+    let end_pos = skip_json_ws_copy(b, pos, mut st, mut out)
+    if end_pos < b.len() {
+        fail pgclot_core.model.CoreError.InvalidJson {
+            line: st.line,
+            byte: end_pos,
+            message: "trailing characters after JSON value",
+        }
     }
-    let out = std.text.Builder.with_capacity(clean.len())
-    let pos = rewrite_json_value(clean, 0u64, .Root, mut out)
-    let _ = skip_json_ws(clean, pos, mut out)
-    out.finish()
+    out.into_str_lossy()
 }
 
 // ---------------------------------------------------------------------------
-// Fail-closed plain-text EXPLAIN redaction for --save --redact
+// Fail-closed plain-text EXPLAIN redaction for --save --redact (zero-resplit)
 // ---------------------------------------------------------------------------
 
 priv fn is_structural_text_line(trimmed: str) -> bool {
-    if trimmed.len() == 0u64 {
+    let b: [u8] = trimmed
+    let n = b.len()
+    if n == 0u64 {
         return true
     }
-    // Child node headers and subplan headers
-    if trimmed.starts_with("-> ") {
-        let rest = trimmed[3u64..trimmed.len()].trim_start()
+    let c0 = b[0u64]
+    if c0 == '-' && trimmed.starts_with("-> ") {
+        let rest = trimmed[3u64..n].trim_start_view()
         return pgclot_core.parse_text.is_known_plan_head(rest)
     }
-    if trimmed.starts_with("CTE ") || trimmed.starts_with("InitPlan ") || trimmed.starts_with("SubPlan ") {
-        return true
+    if c0 == 'B' {
+        return trimmed.starts_with("Buffers:") || trimmed.starts_with("Buckets:") || trimmed.starts_with("Batches:")
     }
-    // Known structural properties and footer lines (allowlist)
-    trimmed.starts_with("Buffers:")
-        || trimmed.starts_with("I/O Timings:")
-        || trimmed.starts_with("WAL:")
-        || trimmed.starts_with("Rows Removed by ")
-        || trimmed.starts_with("Sort Method:")
-        || trimmed.starts_with("Full-sort Groups:")
-        || trimmed.starts_with("Pre-sorted Groups:")
-        || trimmed.starts_with("Buckets:")
-        || trimmed.starts_with("Batches:")
-        || trimmed.starts_with("Planned Partitions:")
-        || trimmed.starts_with("Heap Blocks:")
-        || trimmed.starts_with("Heap Fetches:")
-        || trimmed.starts_with("Subplans Removed:")
-        || trimmed.starts_with("Workers Planned:")
-        || trimmed.starts_with("Workers Launched:")
-        || trimmed.starts_with("Worker ")
-        || trimmed.starts_with("Single Copy:")
-        || trimmed == "Planning:"
-        || trimmed.starts_with("Planning Time:")
-        || trimmed.starts_with("Execution Time:")
-        || trimmed.starts_with("Query Identifier:")
-        || trimmed == "JIT:"
-        || trimmed.starts_with("Functions:")
-        || trimmed.starts_with("Options:")
-        || trimmed.starts_with("Timing:")
-        || trimmed.starts_with("Serialization:")
-        || trimmed.starts_with("Trigger ")
-        || trimmed.starts_with("Memory:")
+    if c0 == 'C' {
+        return trimmed.starts_with("CTE ")
+    }
+    if c0 == 'E' {
+        return trimmed.starts_with("Execution Time:")
+    }
+    if c0 == 'F' {
+        return trimmed.starts_with("Full-sort Groups:") || trimmed.starts_with("Functions:")
+    }
+    if c0 == 'H' {
+        return trimmed.starts_with("Heap Blocks:") || trimmed.starts_with("Heap Fetches:")
+    }
+    if c0 == 'I' {
+        return trimmed.starts_with("InitPlan ") || trimmed.starts_with("I/O Timings:")
+    }
+    if c0 == 'J' {
+        return trimmed == "JIT:"
+    }
+    if c0 == 'M' {
+        return trimmed.starts_with("Memory:")
+    }
+    if c0 == 'O' {
+        return trimmed.starts_with("Options:")
+    }
+    if c0 == 'P' {
+        return trimmed == "Planning:" || trimmed.starts_with("Planning Time:")
+            || trimmed.starts_with("Pre-sorted Groups:") || trimmed.starts_with("Planned Partitions:")
+    }
+    if c0 == 'Q' {
+        return trimmed.starts_with("Query Identifier:")
+    }
+    if c0 == 'R' {
+        return trimmed.starts_with("Rows Removed by ")
+    }
+    if c0 == 'S' {
+        return trimmed.starts_with("SubPlan ") || trimmed.starts_with("Sort Method:")
+            || trimmed.starts_with("Subplans Removed:") || trimmed.starts_with("Single Copy:")
+            || trimmed.starts_with("Serialization:")
+    }
+    if c0 == 'T' {
+        return trimmed.starts_with("Timing:") || trimmed.starts_with("Trigger ")
+    }
+    if c0 == 'W' {
+        return trimmed.starts_with("WAL:") || trimmed.starts_with("Workers Planned:")
+            || trimmed.starts_with("Workers Launched:") || trimmed.starts_with("Worker ")
+    }
+    false
 }
 
 priv struct TextQuoteState {
@@ -2221,25 +2834,31 @@ priv struct TextQuoteState {
     dollar_tag: str,
 }
 
+@inline
 priv fn is_dq_ident_start(b: u8) -> bool {
     (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128u8
 }
 
+@inline
 priv fn is_dq_ident_cont(b: u8) -> bool {
     is_dq_ident_start(b) || (b >= '0' && b <= '9')
 }
 
+@inline
 priv fn is_sql_ident_cont(b: u8) -> bool {
     is_dq_ident_cont(b) || b == '$'
 }
 
-priv fn eq_at(s: str, pos: u64, lit: str) -> bool {
-    if pos + lit.len() > s.len() {
+@inline
+priv fn eq_at_bytes(b: [u8], pos: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let n = lb.len()
+    if pos + n > b.len() {
         return false
     }
     let i = 0u64
-    while i < lit.len() {
-        if s.byte(pos + i) != lit.byte(i) {
+    while i < n {
+        if b[pos + i] != lb[i] {
             return false
         }
         i += 1u64
@@ -2247,37 +2866,38 @@ priv fn eq_at(s: str, pos: u64, lit: str) -> bool {
     true
 }
 
-priv fn match_dollar_tag_at(s: str, pos: u64) -> Option<str> {
-    let n = s.len()
-    if pos >= n || s.byte(pos) != '$' {
+priv fn match_dollar_tag_len(b: [u8], pos: u64) -> Option<u64> {
+    let n = b.len()
+    if pos >= n || b[pos] != '$' {
         return .None
     }
     let i = pos + 1u64
-    if i < n && s.byte(i) == '$' {
-        return .Some(r"$$")
+    if i < n && b[i] == '$' {
+        return .Some(2u64)
     }
-    if i < n && is_dq_ident_start(s.byte(i)) {
+    if i < n && is_dq_ident_start(b[i]) {
         i += 1u64
-        while i < n && is_dq_ident_cont(s.byte(i)) {
+        while i < n && is_dq_ident_cont(b[i]) {
             i += 1u64
         }
-        if i < n && s.byte(i) == '$' {
-            return .Some(s[pos..(i + 1u64)].clone())
+        if i < n && b[i] == '$' {
+            return .Some(i + 1u64 - pos)
         }
     }
     .None
 }
 
 priv fn advance_text_quote_state(s: str, mut qs: TextQuoteState) {
-    let n = s.len()
+    let b: [u8] = s
+    let n = b.len()
     let i = 0u64
     while i < n {
-        let b = s.byte(i)
+        let c = b[i]
         if qs.block_comment_depth > 0u32 {
-            if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+            if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
                 qs.block_comment_depth += 1u32
                 i += 2u64
-            } else if b == '*' && i + 1u64 < n && s.byte(i + 1u64) == '/' {
+            } else if c == '*' && i + 1u64 < n && b[i + 1u64] == '/' {
                 qs.block_comment_depth -= 1u32
                 i += 2u64
             } else {
@@ -2285,19 +2905,19 @@ priv fn advance_text_quote_state(s: str, mut qs: TextQuoteState) {
             }
         } else if qs.dollar_tag.len() > 0u64 {
             let tlen = qs.dollar_tag.len()
-            if eq_at(s, i, qs.dollar_tag) {
+            if eq_at_bytes(b, i, qs.dollar_tag) {
                 qs.dollar_tag = ""
                 i += tlen
                 continue
             }
             i += 1u64
         } else if qs.in_sq {
-            if qs.sq_escape && b == '\\' {
+            if qs.sq_escape && c == '\\' {
                 i += 2u64
                 continue
             }
-            if b == '\'' {
-                if i + 1u64 < n && s.byte(i + 1u64) == '\'' {
+            if c == '\'' {
+                if i + 1u64 < n && b[i + 1u64] == '\'' {
                     i += 2u64
                     continue
                 }
@@ -2306,8 +2926,8 @@ priv fn advance_text_quote_state(s: str, mut qs: TextQuoteState) {
             }
             i += 1u64
         } else if qs.in_dq {
-            if b == '"' {
-                if i + 1u64 < n && s.byte(i + 1u64) == '"' {
+            if c == '"' {
+                if i + 1u64 < n && b[i + 1u64] == '"' {
                     i += 2u64
                     continue
                 }
@@ -2315,32 +2935,32 @@ priv fn advance_text_quote_state(s: str, mut qs: TextQuoteState) {
             }
             i += 1u64
         } else {
-            if b == '-' && i + 1u64 < n && s.byte(i + 1u64) == '-' {
-                // Line comment runs through end of current line.
+            if c == '-' && i + 1u64 < n && b[i + 1u64] == '-' {
                 break
-            } else if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+            } else if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
                 qs.block_comment_depth = 1u32
                 i += 2u64
-            } else if b == '"' {
+            } else if c == '"' {
                 qs.in_dq = true
                 i += 1u64
-            } else if b == '\'' {
+            } else if c == '\'' {
                 let esc = false
-                if i > 0u64 && (s.byte(i - 1u64) == 'e' || s.byte(i - 1u64) == 'E') {
-                    if i == 1u64 || !is_sql_ident_cont(s.byte(i - 2u64)) {
+                if i > 0u64 && (b[i - 1u64] == 'e' || b[i - 1u64] == 'E') {
+                    if i == 1u64 || !is_sql_ident_cont(b[i - 2u64]) {
                         esc = true
                     }
                 }
                 qs.in_sq = true
                 qs.sq_escape = esc
                 i += 1u64
-            } else if b == '$' {
-                if (i == 0u64 || !is_sql_ident_cont(s.byte(i - 1u64)))
-                    && match_dollar_tag_at(s, i) is .Some(tag)
-                {
-                    let tlen = tag.len()
-                    qs.dollar_tag = tag
-                    i += tlen
+            } else if c == '$' {
+                if (i == 0u64 || !is_sql_ident_cont(b[i - 1u64])) {
+                    if match_dollar_tag_len(b, i) is .Some(tlen) {
+                        qs.dollar_tag = s[i..(i + tlen)].clone()
+                        i += tlen
+                    } else {
+                        i += 1u64
+                    }
                 } else {
                     i += 1u64
                 }
@@ -2351,31 +2971,33 @@ priv fn advance_text_quote_state(s: str, mut qs: TextQuoteState) {
     }
 }
 
+@inline
 priv fn is_in_open_quote(qs: TextQuoteState) -> bool {
     qs.in_sq || qs.in_dq || qs.block_comment_depth > 0u32 || qs.dollar_tag.len() > 0u64
 }
 
 priv fn split_text_settings_pairs(rest: str) -> Vec<str> {
+    let b: [u8] = rest
     let out: Vec<str> = []
-    let n = rest.len()
+    let n = b.len()
     let start = 0u64
     let in_sq = false
     let i = 0u64
     while i < n {
-        let b = rest.byte(i)
+        let c = b[i]
         if in_sq {
-            if b == '\'' {
-                if i + 1u64 < n && rest.byte(i + 1u64) == '\'' {
+            if c == '\'' {
+                if i + 1u64 < n && b[i + 1u64] == '\'' {
                     i += 2u64
                     continue
                 }
                 in_sq = false
             }
         } else {
-            if b == '\'' {
+            if c == '\'' {
                 in_sq = true
-            } else if b == ',' {
-                let p = rest[start..i].trim().clone()
+            } else if c == ',' {
+                let p = rest[start..i].trim()
                 if p.len() > 0u64 {
                     out.push(p)
                 }
@@ -2384,7 +3006,7 @@ priv fn split_text_settings_pairs(rest: str) -> Vec<str> {
         }
         i += 1u64
     }
-    let tail = rest[start..n].trim().clone()
+    let tail = rest[start..n].trim()
     if tail.len() > 0u64 {
         out.push(tail)
     }
@@ -2393,27 +3015,30 @@ priv fn split_text_settings_pairs(rest: str) -> Vec<str> {
 
 priv fn unquote_setting_val(v_raw: str) -> str {
     let t = v_raw.trim()
-    if t.len() >= 2u64 && t.byte(0u64) == '\'' && t.byte(t.len() - 1u64) == '\'' {
-        let inner: str = t[1u64..(t.len() - 1u64)].clone()
+    let b: [u8] = t
+    let n = b.len()
+    if n >= 2u64 && b[0u64] == '\'' && b[n - 1u64] == '\'' {
+        let inner: str = t[1u64..(n - 1u64)].clone()
         std.text.replace(inner, "''", "'")
     } else {
-        t.clone()
+        t
     }
 }
 
 priv fn redact_text_settings_line(rest: str) -> str {
     let pairs = split_text_settings_pairs(rest)
-    let out = std.text.Builder.new()
+    let out = std.bytes.Bytes.with_capacity(rest.len())
     let i = 0u64
     while i < pairs.len() {
         if i > 0u64 {
             out.push_str(", ")
         }
         let p = pairs[i]
+        let pb: [u8] = p
         let eq_pos: Option<u64> = .None
         let j = 0u64
-        while j < p.len() {
-            if p.byte(j) == '=' {
+        while j < pb.len() {
+            if pb[j] == '=' {
                 eq_pos = .Some(j)
                 break
             }
@@ -2421,8 +3046,8 @@ priv fn redact_text_settings_line(rest: str) -> str {
         }
         match eq_pos {
             .Some(ep) => {
-                let k = p[0u64..ep].trim().clone()
-                let v_raw = p[(ep + 1u64)..p.len()].trim().clone()
+                let k = p[0u64..ep].trim_view()
+                let v_raw = p[(ep + 1u64)..pb.len()].trim_view()
                 let v = unquote_setting_val(v_raw)
                 let red = redact_setting_value(v)
                 out.push_str(k)
@@ -2441,28 +3066,30 @@ priv fn redact_text_settings_line(rest: str) -> str {
         }
         i += 1u64
     }
-    out.finish()
+    out.into_str_lossy()
 }
 
 priv fn find_text_key_colon(trimmed: str) -> Option<u64> {
-    let n = trimmed.len()
+    let b: [u8] = trimmed
+    let n = b.len()
     if n == 0u64 {
         return .None
     }
-    let first = trimmed.byte(0u64)
+    let first = b[0u64]
     if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')) {
         return .None
     }
+    let limit = if n < 40u64 { n } else { 40u64 }
     let i = 0u64
-    while i < n && i < 40u64 {
-        let b = trimmed.byte(i)
-        if b == ':' {
-            if i > 0u64 && (i + 1u64 == n || trimmed.byte(i + 1u64) == ' ') {
+    while i < limit {
+        let c = b[i]
+        if c == ':' {
+            if i > 0u64 && (i + 1u64 == n || b[i + 1u64] == ' ') {
                 return .Some(i)
             }
             return .None
         }
-        if b == '\'' || b == '"' || b == '(' || b == ')' || b == '=' {
+        if c == '\'' || c == '"' || c == '(' || c == ')' || c == '=' {
             return .None
         }
         i += 1u64
@@ -2470,35 +3097,32 @@ priv fn find_text_key_colon(trimmed: str) -> Option<u64> {
     .None
 }
 
+@inline
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    let k = 0u64
+    while k < count {
+        out.push_byte(' ')
+        k += 1u64
+    }
+}
+
 pub fn redact_raw_text_literals(
     raw_text: str,
     max_input_bytes: u64,
 ) -> str fails { pgclot_core.model.CoreError } {
-    let clean = pgclot_core.parse_text.preprocess_text_for_redact(raw_text, max_input_bytes)?
-    // Split into logical lines first so multi-line expression continuations
-    // (including multi-line single-quoted literals) are redacted together.
-    let lines: Vec<str> = []
-    let n = clean.len()
-    let p = 0u64
-    while p < n {
-        let e = p
-        while e < n && clean.byte(e) != '\n' {
-            e += 1u64
-        }
-        lines.push(clean[p..e].clone())
-        p = if e < n { e + 1u64 } else { n }
-    }
+    let prep = pgclot_core.parse_text.preprocess_text_lines(raw_text, max_input_bytes)?
+    let lines = prep.lines
+    let owned = prep.owned
 
-    let out = std.text.Builder.with_capacity(clean.len())
+    let out = std.bytes.Bytes.with_capacity(raw_text.len())
     let i = 0u64
     while i < lines.len() {
-        let line = lines[i]
-        let lead = 0u64
-        while lead < line.len() && line.byte(lead) == ' ' {
-            lead += 1u64
+        let sp = lines[i]
+        let trimmed: view str = if sp.owned_idx == 0u32 {
+            raw_text[sp.start..sp.end]
+        } else {
+            owned[(sp.owned_idx - 1u32).to_u64()][sp.start..sp.end]
         }
-        let indent_str = line[0u64..lead].clone()
-        let trimmed = line[lead..line.len()].clone()
 
         if i > 0u64 {
             out.push_byte('\n')
@@ -2507,62 +3131,68 @@ pub fn redact_raw_text_literals(
         if (i == 0u64 && !trimmed.starts_with("Query Text:") && !trimmed.starts_with("Query Parameters:"))
             || is_structural_text_line(trimmed)
         {
-            out.push_str(line)
+            push_spaces(mut out, sp.indent)
+            out.push_str(trimmed)
             i += 1u64
             continue
         }
 
         if trimmed.starts_with("Settings:") {
-            out.push_str(indent_str)
+            push_spaces(mut out, sp.indent)
             out.push_str("Settings: ")
-            out.push_str(redact_text_settings_line(trimmed[9u64..trimmed.len()].clone()))
+            out.push_str(redact_text_settings_line(trimmed[9u64..trimmed.len()]))
             i += 1u64
             continue
         }
 
-        // Gather continuation lines belonging to this non-structural property/expression block.
-        let block = std.text.Builder.new()
-        let key_prefix = ""
-        let first_body = ""
+        let block = std.bytes.Bytes.with_capacity(trimmed.len() + 32u64)
+        let tb: [u8] = trimmed
+        let key_end = 0u64
+        let body_start = 0u64
         match find_text_key_colon(trimmed) {
             .Some(cp) => {
-                let end_p = if cp + 1u64 < trimmed.len() && trimmed.byte(cp + 1u64) == ' ' {
+                let end_p = if cp + 1u64 < tb.len() && tb[cp + 1u64] == ' ' {
                     cp + 2u64
                 } else {
                     cp + 1u64
                 }
-                key_prefix = trimmed[0u64..end_p].clone()
-                first_body = trimmed[end_p..trimmed.len()].clone()
+                key_end = end_p
+                body_start = end_p
             },
             .None => {
-                first_body = trimmed.clone()
+                key_end = 0u64
+                body_start = 0u64
             },
         }
+        let first_body: view str = trimmed[body_start..trimmed.len()]
         block.push_str(first_body)
         let qs = TextQuoteState { in_sq: false, sq_escape: false, in_dq: false, block_comment_depth: 0u32, dollar_tag: "" }
         advance_text_quote_state(first_body, mut qs)
         let j = i + 1u64
         while j < lines.len() {
-            let nl = lines[j]
-            let nlead = 0u64
-            while nlead < nl.len() && nl.byte(nlead) == ' ' {
-                nlead += 1u64
+            let nsp = lines[j]
+            let nt: view str = if nsp.owned_idx == 0u32 {
+                raw_text[nsp.start..nsp.end]
+            } else {
+                owned[(nsp.owned_idx - 1u32).to_u64()][nsp.start..nsp.end]
             }
-            let nt = nl[nlead..nl.len()].clone()
             if !is_in_open_quote(qs)
                 && (is_structural_text_line(nt) || find_text_key_colon(nt) is .Some(_))
             {
                 break
             }
             block.push_byte('\n')
-            block.push_str(nl)
-            advance_text_quote_state(nl, mut qs)
+            push_spaces(mut block, nsp.indent)
+            block.push_str(nt)
+            advance_text_quote_state(nt, mut qs)
             j += 1u64
         }
-        out.push_str(indent_str)
-        out.push_str(key_prefix)
-        out.push_str(redact_sql_literals(block.finish()))
+        push_spaces(mut out, sp.indent)
+        if key_end > 0u64 {
+            out.push_str(trimmed[0u64..key_end])
+        }
+        out.push_str(rewrite_expr_literals_only(block.into_str_lossy()))
         i = j
     }
-    out.finish()
+    out.into_str_lossy()
 }

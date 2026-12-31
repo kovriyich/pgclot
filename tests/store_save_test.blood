@@ -490,3 +490,47 @@ test "two OS processes concurrently open, save, and list without corruption" {
         assert idx.next_run_id == 21i64
     }
 }
+
+test "P2 #4: index.json parser accepts valid RFC 8259 \\uXXXX-escaped keys" {
+    let escaped_idx = "{\"\\u0073chema_version\":1,\"\\u006eext_run_id\":2,\"\\u0071ueries\":[{\"\\u0066ingerprint\":\"fp1\",\"fp_source\":\"sql\",\"label\":\"\",\"sample_sql\":\"SELECT 1\",\"created_at_ns\":1,\"last_seen_at_ns\":1}],\"\\u0072uns\":[{\"\\u0069d\":1,\"query_fingerprint\":\"fp1\",\"created_at_ns\":1,\"source\":\"file\",\"input_format\":\"json\",\"is_analyzed\":true,\"pg_version\":\"\",\"label\":\"\",\"git_rev\":\"\",\"execution_ms\":1.5,\"planning_ms\":0.5,\"total_buffers\":0,\"shared_read_blocks\":0,\"temp_written_blocks\":0,\"max_row_skew\":1.0,\"node_count\":1,\"critical_advice_count\":0,\"raw_bytes\":10}],\"\\u0074ags\":[{\"\\u0074ag\":\"base\",\"query_fingerprint\":\"fp1\",\"run_id\":1,\"updated_at_ns\":1}]}"
+    let idx = pgclot.adapters.store.parse_index_bytes(escaped_idx)?
+    assert idx.schema_version == 1i64
+    assert idx.next_run_id == 2i64
+    assert idx.queries.len() == 1u64
+    assert idx.queries[0].fingerprint == "fp1"
+    assert idx.runs.len() == 1u64
+    assert idx.runs[0].id == 1i64
+    assert idx.tags.len() == 1u64
+    assert idx.tags[0].tag == "base"
+}
+
+test "P2 #5: save_run normalizes non-finite floats so cached_index matches on-disk index.json" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("pgclot_p2_5_")?
+        defer t.close_quiet()
+        let dir = "${t.path()}/hist"
+        let s = pgclot.adapters.store.Store.open(dir)?
+        defer pgclot.adapters.store.Store.close(move s)
+
+        let raw = r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"t","Actual Total Time":5.0,"Actual Rows":10,"Actual Loops":1},"Execution Time":5.0,"Planning Time":1.0}]"#
+        let a = analyze(raw, .Some("SELECT 1"))?
+        a.summary.execution_ms = std.f64.NAN
+        a.summary.planning_ms = std.f64.INFINITY
+        a.nodes[0].rows.skew_factor = .Some(std.f64.INFINITY)
+        let _ = pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .None, false))?
+
+        let (_sk, cached) = pgclot.adapters.store.take_index_locked(mut s, pgclot.adapters.store.INDEX_MAX_BYTES)?
+        let disk = pgclot.adapters.store.read_index(dir)?
+        assert cached.runs.len() == 1u64
+        assert disk.runs.len() == 1u64
+        assert std.f64.is_finite(cached.runs[0].execution_ms)
+        assert std.f64.is_finite(cached.runs[0].planning_ms)
+        assert std.f64.is_finite(cached.runs[0].max_row_skew)
+        assert cached.runs[0].execution_ms == disk.runs[0].execution_ms
+        assert cached.runs[0].planning_ms == disk.runs[0].planning_ms
+        assert cached.runs[0].max_row_skew == disk.runs[0].max_row_skew
+        assert cached.runs[0].execution_ms == 0.0
+        assert cached.runs[0].planning_ms == 0.0
+        assert cached.runs[0].max_row_skew == 1.0
+    }
+}

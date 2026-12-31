@@ -633,7 +633,8 @@ test "inspector shows parallel worker tables" {
         let found = false
         let i = 0u64
         while i < plan.nodes.len() {
-            if !found && plan.nodes[i].parallel.workers.len() > 0u64 {
+            let has_workers = if plan.nodes[i].parallel is .Some(pb) { pb.view().workers.len() > 0u64 } else { false }
+            if !found && has_workers {
                 found = true
                 let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[i], 0u64)
                 let text = lines_text(lines)
@@ -818,7 +819,7 @@ test "inspector spill counts written temp blocks only" {
         let plan = fixture("08_disk_spill_and_lossy.json")?
         let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[0u64], 0u64)
         let text = lines_text(lines)
-        let expect = pgclot.adapters.tui.text.fmt_bytes(plan.nodes[0u64].buffers_exclusive.temp_spill_bytes())
+        let expect = pgclot.adapters.tui.text.fmt_bytes(plan.nodes[0u64].buffers_exclusive().temp_spill_bytes())
         assert text.contains("Spill")
         assert text.contains(expect)
     }
@@ -1541,5 +1542,74 @@ test "TUI cross-screen filter resize on History does not leave Tree filter_editi
         clean.set_viewport(100u64, 16u64)
         assert st.tree.viewport_rows == clean.tree.viewport_rows
         assert st.tree.inspector_max == clean.tree.inspector_max
+    }
+}
+
+test "P2 #6: AdviceViewState.cycle_sort switches top_nodes directly without ensure_buffers_top" {
+    provide { std.sys.Host } {
+        let raw = "[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Actual Startup Time\":0.0,\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Plan Rows\":1,\"Total Cost\":100.0,\"Shared Hit Blocks\":1,\"Shared Read Blocks\":0,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"fast_buf\",\"Alias\":\"fast_buf\",\"Actual Startup Time\":0.0,\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Plan Rows\":1,\"Total Cost\":50.0,\"Shared Hit Blocks\":9000,\"Shared Read Blocks\":0},{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"slow_nobuf\",\"Alias\":\"slow_nobuf\",\"Actual Startup Time\":0.0,\"Actual Total Time\":99.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Plan Rows\":1,\"Total Cost\":50.0,\"Shared Hit Blocks\":10,\"Shared Read Blocks\":0}]}}]"
+        let plan = analyze(raw)?
+        let adv = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan)
+        assert adv.sort_by == pgclot.adapters.tui.view_advice.AdviceSort.Time
+        assert adv.top_nodes.len() >= 2u64
+        assert adv.top_nodes[0u64].target == "slow_nobuf"
+
+        adv.cycle_sort()
+        assert adv.sort_by == pgclot.adapters.tui.view_advice.AdviceSort.Buffers
+        assert adv.top_nodes[0u64].target == "fast_buf"
+
+        adv.cycle_sort()
+        assert adv.sort_by == pgclot.adapters.tui.view_advice.AdviceSort.Time
+        assert adv.top_nodes[0u64].target == "slow_nobuf"
+    }
+}
+
+test "P2 #7: Line.add_styled, add_pill, and add_dim sanitize terminal escape sequences" {
+    let payload = "\x1b]0;pwned\x07safe"
+    let l1 = pgclot.adapters.tui.text.Line.new()
+    l1.add_styled(payload, pgclot.adapters.tui.text.TextStyle {
+        fg: pgclot.adapters.tui.text.C_DEF,
+        bg: pgclot.adapters.tui.text.BG_NONE,
+        bold: true,
+        dim: false,
+        underline: false,
+    })
+    assert line_text(l1) == "safe"
+
+    let l2 = pgclot.adapters.tui.text.Line.new()
+    l2.add_pill(payload, pgclot.adapters.tui.text.C_RED, pgclot.adapters.tui.text.BG_CRIT_TINT)
+    assert line_text(l2) == "safe"
+
+    let l3 = pgclot.adapters.tui.text.Line.new()
+    l3.add_dim(payload)
+    assert line_text(l3) == "safe"
+}
+
+test "P2 #8: TuiAppState.plan_b is retained after from_diff and apply_diff" {
+    provide { std.sys.Host } {
+        let pa = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
+        let pb = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
+        let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, pb.clone())
+        assert st.plan_a.is_some()
+        assert st.plan_b.is_some()
+        if st.plan_b is .Some(kept_b) {
+            assert kept_b.nodes.len() == pb.nodes.len()
+        }
+
+        let rd = pgclot_core.diff_analyses_with_plans(pa, pb, pgclot_core.DiffRequest {
+            ref_a: "#1",
+            ref_b: "#2",
+            diff_opts: pgclot_core.model.DiffOptions.default(),
+            redact: pgclot_core.redact.RedactMode.None,
+        })
+        let st2 = pgclot.adapters.tui.views.TuiAppState.from_plan(pa.clone())
+        assert st2.plan_b.is_none()
+        st2.apply_diff(move rd)
+        assert st2.plan_a.is_some()
+        assert st2.plan_b.is_some()
+        if st2.plan_b is .Some(kept_b2) {
+            assert kept_b2.nodes.len() == pb.nodes.len()
+        }
     }
 }

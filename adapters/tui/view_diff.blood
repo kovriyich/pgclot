@@ -11,8 +11,12 @@ pub struct DiffViewState {
     pub scroll_offset: u64,
     pub viewport_rows: u64,
     cached_rows: Vec<u64>,
-    cost_a: std.BTreeMap<u32, f64>,
-    cost_b: std.BTreeMap<u32, f64>,
+    cost_a_dense: Vec<f64>,
+    cost_a_has: Vec<bool>,
+    cost_a_extra: Map<u32, f64>,
+    cost_b_dense: Vec<f64>,
+    cost_b_has: Vec<bool>,
+    cost_b_extra: Map<u32, f64>,
 }
 
 pub fn DiffViewState.empty() -> DiffViewState {
@@ -23,17 +27,47 @@ pub fn DiffViewState.empty() -> DiffViewState {
         scroll_offset: 0u64,
         viewport_rows: 10u64,
         cached_rows: [],
-        cost_a: std.BTreeMap.new<u32, f64>(),
-        cost_b: std.BTreeMap.new<u32, f64>(),
+        cost_a_dense: [],
+        cost_a_has: [],
+        cost_a_extra: Map.new<u32, f64>(),
+        cost_b_dense: [],
+        cost_b_has: [],
+        cost_b_extra: Map.new<u32, f64>(),
     }
 }
 
-priv fn build_cost_map(nodes: Vec<pgclot_core.model.PlanNode>) -> std.BTreeMap<u32, f64> {
-    let m = std.BTreeMap.new<u32, f64>()
-    for n in nodes {
-        m.insert(n.id, n.cost.total)
+priv fn build_cost_table(nodes: Vec<pgclot_core.model.PlanNode>) -> (Vec<f64>, Vec<bool>, Map<u32, f64>) {
+    let n = nodes.len()
+    let max_dense = if n * 4u64 + 16u64 < 65536u64 { n * 4u64 + 16u64 } else { 65536u64 }
+    let max_id = 0u64
+    for nd in nodes {
+        let id_u = nd.id.to_u64()
+        if id_u < max_dense && id_u + 1u64 > max_id {
+            max_id = id_u + 1u64
+        }
     }
-    m
+    let dense = Vec.filled<f64>(max_id, 0.0)
+    let has = Vec.filled<bool>(max_id, false)
+    let extra = Map.new<u32, f64>()
+    for nd in nodes {
+        let id_u = nd.id.to_u64()
+        if id_u < max_id {
+            dense[id_u] = nd.cost.total
+            has[id_u] = true
+        } else {
+            extra.insert(nd.id, nd.cost.total)
+        }
+    }
+    (dense, has, extra)
+}
+
+priv fn lookup_cost(dense: Vec<f64>, has: Vec<bool>, extra: Map<u32, f64>, id: u32) -> Option<f64> {
+    let id_u = id.to_u64()
+    if id_u < has.len() {
+        if has[id_u] { Option.Some(dense[id_u]) } else { Option.None }
+    } else {
+        extra.lookup(id)
+    }
 }
 
 /// `f` predicate (as in the HTML viewer): not unchanged, or the operator / join order changed.
@@ -44,7 +78,7 @@ pub fn row_is_changed(nd: pgclot_core.model.NodeDiff) -> bool {
 }
 
 priv fn compute_rows(d: pgclot_core.model.DiffResult, changed_only: bool) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let out = Vec.with_capacity<u64>(d.node_diffs.len())
     let i = 0u64
     while i < d.node_diffs.len() {
         if !changed_only || row_is_changed(d.node_diffs[i]) {
@@ -56,8 +90,17 @@ priv fn compute_rows(d: pgclot_core.model.DiffResult, changed_only: bool) -> Vec
 }
 
 pub fn DiffViewState.from_diff(move diff: pgclot_core.model.DiffResult) -> DiffViewState {
-    let ca = build_cost_map(diff.plan_a_nodes)
-    let cb = build_cost_map(diff.plan_b_nodes)
+    let is_est = diff.diff_mode == pgclot_core.model.DiffMode.Estimate
+    let (ca_d, ca_h, ca_e): (Vec<f64>, Vec<bool>, Map<u32, f64>) = if is_est {
+        build_cost_table(diff.plan_a_nodes)
+    } else {
+        (Vec.new<f64>(), Vec.new<bool>(), Map.new<u32, f64>())
+    }
+    let (cb_d, cb_h, cb_e): (Vec<f64>, Vec<bool>, Map<u32, f64>) = if is_est {
+        build_cost_table(diff.plan_b_nodes)
+    } else {
+        (Vec.new<f64>(), Vec.new<bool>(), Map.new<u32, f64>())
+    }
     let ridx = compute_rows(diff, false)
     DiffViewState {
         diff: Option.Some(diff),
@@ -66,8 +109,12 @@ pub fn DiffViewState.from_diff(move diff: pgclot_core.model.DiffResult) -> DiffV
         scroll_offset: 0u64,
         viewport_rows: 10u64,
         cached_rows: ridx,
-        cost_a: ca,
-        cost_b: cb,
+        cost_a_dense: ca_d,
+        cost_a_has: ca_h,
+        cost_a_extra: ca_e,
+        cost_b_dense: cb_d,
+        cost_b_has: cb_h,
+        cost_b_extra: cb_e,
     }
 }
 
@@ -239,14 +286,14 @@ priv fn advice_refs_text(refs: Vec<pgclot_core.model.AdviceRef>) -> str {
     out
 }
 
-/// Δ of `cost.total` for one pair via O(log N) id map lookup (added: +b, removed: -a).
+/// Δ of `cost.total` for one pair via O(1) flat table lookup (added: +b, removed: -a).
 priv fn cost_delta(s: DiffViewState, nd: pgclot_core.model.NodeDiff) -> Option<f64> {
     let a: Option<f64> = match nd.node_a_id {
-        .Some(id) => s.cost_a.get_cloned(id),
+        .Some(id) => lookup_cost(s.cost_a_dense, s.cost_a_has, s.cost_a_extra, id),
         .None => Option.None,
     }
     let b: Option<f64> = match nd.node_b_id {
-        .Some(id) => s.cost_b.get_cloned(id),
+        .Some(id) => lookup_cost(s.cost_b_dense, s.cost_b_has, s.cost_b_extra, id),
         .None => Option.None,
     }
     match (a, b) {
@@ -273,7 +320,7 @@ pub fn DiffViewState.lines(s: DiffViewState, cols: u64, rows: u64) -> Vec<pgclot
     if !s.has_diff() {
         return pgclot.adapters.tui.view_tree.centered_hint(NO_DIFF_HINT, cols, rows)
     }
-    let out: Vec<pgclot.adapters.tui.text.Line> = []
+    let out = Vec.with_capacity<pgclot.adapters.tui.text.Line>(rows)
     let (show_col_rule, show_foot_rule, body) = body_height(rows)
     let rlen = s.cached_rows.len()
     let sel = if rlen == 0u64 { 0u64 } else if s.selected_idx >= rlen { rlen - 1u64 } else { s.selected_idx }
@@ -283,38 +330,38 @@ pub fn DiffViewState.lines(s: DiffViewState, cols: u64, rows: u64) -> Vec<pgclot
         let compact = cols < 110u64
         if d.redacted {
             l1.add_pill(" REDACTED ", pgclot.adapters.tui.text.C_BLUE, pgclot.adapters.tui.text.BG_RAISED)
-            l1.add(" ", pgclot.adapters.tui.text.C_DEF)
+            l1.add_raw(" ", pgclot.adapters.tui.text.C_DEF)
         }
         if d.diff_mode == pgclot_core.model.DiffMode.Estimate {
             l1.add_pill(" ESTIMATE DIFF ", pgclot.adapters.tui.text.C_YELLOW, pgclot.adapters.tui.text.BG_WARN_TINT)
-            l1.add(" Verdict: ", pgclot.adapters.tui.text.C_GRAY)
+            l1.add_raw(" Verdict: ", pgclot.adapters.tui.text.C_GRAY)
             verdict_pill(d.verdict, mut l1)
-            l1.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
-            l1.add("Cost Δ ${md_text(d.diff_summary.root_total_cost, false)}", pgclot.adapters.tui.text.C_DEF)
+            l1.add_raw(" │ ", pgclot.adapters.tui.text.C_FAINT)
+            l1.add_owned("Cost Δ ${md_text(d.diff_summary.root_total_cost, false)}", pgclot.adapters.tui.text.C_DEF)
             if !compact {
-                l1.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
-                l1.add("Shape changes ${d.shape_changes.len()}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_raw(" │ ", pgclot.adapters.tui.text.C_FAINT)
+                l1.add_owned("Shape changes ${d.shape_changes.len()}", pgclot.adapters.tui.text.C_DEF)
             }
         } else {
-            l1.add("Verdict: ", pgclot.adapters.tui.text.C_GRAY)
+            l1.add_raw("Verdict: ", pgclot.adapters.tui.text.C_GRAY)
             verdict_pill(d.verdict, mut l1)
-            l1.add(" │ ", pgclot.adapters.tui.text.C_FAINT)
+            l1.add_raw(" │ ", pgclot.adapters.tui.text.C_FAINT)
             if compact {
-                l1.add("Exec ${pgclot.adapters.tui.text.fmt_compact_ms(d.diff_summary.execution_ms.a)}->${pgclot.adapters.tui.text.fmt_compact_ms(d.diff_summary.execution_ms.b)} (${pgclot.adapters.tui.text.fmt_delta_pct(d.diff_summary.execution_ms.delta_pct)})", pgclot.adapters.tui.text.C_DEF)
-                l1.add(" │ Buf ${pgclot.adapters.tui.text.fmt_delta_pct(d.diff_summary.total_buffers.delta_pct)}", pgclot.adapters.tui.text.C_DEF)
-                l1.add(" │ Spill ${pgclot.adapters.tui.text.fmt_delta_pct(d.diff_summary.temp_written_blocks.delta_pct)}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned("Exec ${pgclot.adapters.tui.text.fmt_compact_ms(d.diff_summary.execution_ms.a)}->${pgclot.adapters.tui.text.fmt_compact_ms(d.diff_summary.execution_ms.b)} (${pgclot.adapters.tui.text.fmt_delta_pct(d.diff_summary.execution_ms.delta_pct)})", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned(" │ Buf ${pgclot.adapters.tui.text.fmt_delta_pct(d.diff_summary.total_buffers.delta_pct)}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned(" │ Spill ${pgclot.adapters.tui.text.fmt_delta_pct(d.diff_summary.temp_written_blocks.delta_pct)}", pgclot.adapters.tui.text.C_DEF)
             } else {
-                l1.add("Exec Δ ${md_text(d.diff_summary.execution_ms, true)}", pgclot.adapters.tui.text.C_DEF)
-                l1.add(" │ Plan Δ ${md_text(d.diff_summary.planning_ms, true)}", pgclot.adapters.tui.text.C_DEF)
-                l1.add(" │ Buffers Δ ${md_text(d.diff_summary.total_buffers, false)}", pgclot.adapters.tui.text.C_DEF)
-                l1.add(" │ Spill Δ ${md_text(d.diff_summary.temp_written_blocks, false)}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned("Exec Δ ${md_text(d.diff_summary.execution_ms, true)}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned(" │ Plan Δ ${md_text(d.diff_summary.planning_ms, true)}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned(" │ Buffers Δ ${md_text(d.diff_summary.total_buffers, false)}", pgclot.adapters.tui.text.C_DEF)
+                l1.add_owned(" │ Spill Δ ${md_text(d.diff_summary.temp_written_blocks, false)}", pgclot.adapters.tui.text.C_DEF)
             }
         }
-        out.push(l1.fit(cols))
+        out.push(l1.fit_owned(cols))
         let l2 = pgclot.adapters.tui.text.Line.new()
         let mode = if s.filter_changed_only { "Changed & Regressions only" } else { "All nodes" }
-        l2.add("[f] ", pgclot.adapters.tui.text.C_BLOOD)
-        l2.add("Filter: ${mode}  (${rlen} rows)", pgclot.adapters.tui.text.C_GRAY)
+        l2.add_raw("[f] ", pgclot.adapters.tui.text.C_BLOOD)
+        l2.add_owned("Filter: ${mode}  (${rlen} rows)", pgclot.adapters.tui.text.C_GRAY)
         let ind = if rlen == 0u64 {
             "0/0"
         } else if body == 0u64 {
@@ -327,33 +374,34 @@ pub fn DiffViewState.lines(s: DiffViewState, cols: u64, rows: u64) -> Vec<pgclot
         let u2 = l2.width()
         let ilen = pgclot.adapters.tui.text.display_width(ind)
         if cols > u2 + ilen {
-            l2.add(pgclot.adapters.tui.text.repeat(" ", cols - u2 - ilen), pgclot.adapters.tui.text.C_DEF)
-            l2.add(ind, pgclot.adapters.tui.text.C_FAINT)
+            l2.add_owned(pgclot.adapters.tui.text.spaces(cols - u2 - ilen), pgclot.adapters.tui.text.C_DEF)
+            l2.add_owned(move ind, pgclot.adapters.tui.text.C_FAINT)
         }
-        out.push(l2.fit(cols))
+        out.push(l2.fit_owned(cols))
         let half = if cols > 3u64 { (cols - 1u64) / 2u64 } else { cols }
         let other = if cols > half + 1u64 { cols - half - 1u64 } else { 0u64 }
         let ph = pgclot.adapters.tui.text.Line.new()
-        ph.add_bold(pgclot.adapters.tui.text.pad_end("A: ${pgclot.adapters.tui.text.sanitize(d.a.ref_name)}", half), pgclot.adapters.tui.text.C_CYAN)
-        ph.add("│", pgclot.adapters.tui.text.C_FAINT)
+        ph.add_bold_owned(pgclot.adapters.tui.text.pad_end("A: ${pgclot.adapters.tui.text.sanitize(d.a.ref_name)}", half), pgclot.adapters.tui.text.C_CYAN)
+        ph.add_raw("│", pgclot.adapters.tui.text.C_FAINT)
         let b_hdr = "B: ${pgclot.adapters.tui.text.sanitize(d.b.ref_name)}"
         let d_hdr = if d.diff_mode == pgclot_core.model.DiffMode.Estimate { "Δ cost" } else { "Δ Excl ms" }
         let b_gap = pgclot.adapters.tui.text.display_width(b_hdr) + pgclot.adapters.tui.text.display_width(d_hdr)
         if other > b_gap {
-            ph.add_bold(b_hdr, pgclot.adapters.tui.text.C_CYAN)
-            ph.add(pgclot.adapters.tui.text.repeat(" ", other - b_gap), pgclot.adapters.tui.text.C_DEF)
-            ph.add(d_hdr, pgclot.adapters.tui.text.C_GRAY)
+            ph.add_bold_owned(move b_hdr, pgclot.adapters.tui.text.C_CYAN)
+            ph.add_owned(pgclot.adapters.tui.text.spaces(other - b_gap), pgclot.adapters.tui.text.C_DEF)
+            ph.add_raw(d_hdr, pgclot.adapters.tui.text.C_GRAY)
         } else {
-            ph.add_bold(pgclot.adapters.tui.text.pad_end(b_hdr, other), pgclot.adapters.tui.text.C_CYAN)
+            ph.add_bold_owned(pgclot.adapters.tui.text.pad_end(b_hdr, other), pgclot.adapters.tui.text.C_CYAN)
         }
-        out.push(ph.fit(cols))
+        out.push(ph.fit_owned(cols))
         if show_col_rule {
             let hr = pgclot.adapters.tui.text.Line.new()
-            hr.add(pgclot.adapters.tui.text.repeat("─", half), pgclot.adapters.tui.text.C_FAINT)
-            hr.add("┼", pgclot.adapters.tui.text.C_FAINT)
-            hr.add(pgclot.adapters.tui.text.repeat("─", other), pgclot.adapters.tui.text.C_FAINT)
-            out.push(hr.fit(cols))
+            hr.add_owned(pgclot.adapters.tui.text.repeat("─", half), pgclot.adapters.tui.text.C_FAINT)
+            hr.add_raw("┼", pgclot.adapters.tui.text.C_FAINT)
+            hr.add_owned(pgclot.adapters.tui.text.repeat("─", other), pgclot.adapters.tui.text.C_FAINT)
+            out.push(hr.fit_owned(cols))
         }
+        let estimate = d.diff_mode == pgclot_core.model.DiffMode.Estimate
         let r = 0u64
         while r < body {
             let li = scroll + r
@@ -364,15 +412,14 @@ pub fn DiffViewState.lines(s: DiffViewState, cols: u64, rows: u64) -> Vec<pgclot
                 let bmark = if nd.status == pgclot_core.model.NodeDiffStatus.Added { "[+] " } else { "" }
                 let row = pgclot.adapters.tui.text.Line.new()
                 if li == sel {
-                    row.add_bold("▎", pgclot.adapters.tui.text.C_BLOOD)
+                    row.add_bold_raw("▎", pgclot.adapters.tui.text.C_BLOOD)
                 } else {
-                    row.add(" ", pgclot.adapters.tui.text.C_DEF)
+                    row.add_raw(" ", pgclot.adapters.tui.text.C_DEF)
                 }
                 let half_in = if half > 1u64 { half - 1u64 } else { 0u64 }
-                row.add(pgclot.adapters.tui.text.pad_end(side_text(nd.node_a_id, nd.label_a, amark), half_in), fg)
-                row.add("│", pgclot.adapters.tui.text.C_FAINT)
+                row.add_owned(pgclot.adapters.tui.text.pad_end(side_text(nd.node_a_id, nd.label_a, amark), half_in), fg)
+                row.add_raw("│", pgclot.adapters.tui.text.C_FAINT)
                 let btxt = side_text(nd.node_b_id, nd.label_b, bmark)
-                let estimate = d.diff_mode == pgclot_core.model.DiffMode.Estimate
                 let delta_txt = if !row_is_changed(nd) {
                     ""
                 } else if estimate {
@@ -383,19 +430,21 @@ pub fn DiffViewState.lines(s: DiffViewState, cols: u64, rows: u64) -> Vec<pgclot
                 let dlen = pgclot.adapters.tui.text.display_width(delta_txt)
                 if dlen > 0u64 && other > dlen + 2u64 {
                     let b_room = other - dlen - 1u64
-                    row.add(pgclot.adapters.tui.text.pad_end(btxt, b_room), fg)
-                    row.add(" ", fg)
-                    row.add(delta_txt, fg)
+                    row.add_owned(pgclot.adapters.tui.text.pad_end(btxt, b_room), fg)
+                    row.add_raw(" ", fg)
+                    row.add_owned(move delta_txt, fg)
                 } else {
-                    row.add(pgclot.adapters.tui.text.pad_end(btxt, other), fg)
+                    row.add_owned(pgclot.adapters.tui.text.pad_end(btxt, other), fg)
                 }
-                let fl = row.fit(cols)
+                let fl = row.fit_owned(cols)
                 if li == sel { fl.set_selected() }
-                out.push(fl)
+                out.push(move fl)
             } else if rlen == 0u64 && r == 0u64 {
-                out.push(pgclot.adapters.tui.text.Line.plain("No changed or regressed nodes.").fit(cols))
+                let empty_msg = pgclot.adapters.tui.text.Line.new()
+                empty_msg.add_raw("No changed or regressed nodes.", pgclot.adapters.tui.text.C_DEF)
+                out.push(empty_msg.fit_owned(cols))
             } else {
-                out.push(pgclot.adapters.tui.text.Line.new())
+                out.push(pgclot.adapters.tui.text.Line.new().fit_owned(cols))
             }
             r += 1u64
         }
@@ -408,35 +457,35 @@ pub fn DiffViewState.lines(s: DiffViewState, cols: u64, rows: u64) -> Vec<pgclot
         let d3 = pgclot.adapters.tui.text.Line.new()
         if sel < rlen {
             let nd = d.node_diffs[s.cached_rows[sel]]
-            d1.add("Match: ", pgclot.adapters.tui.text.C_GRAY)
-            d1.add(nd.match_kind.as_str(), pgclot.adapters.tui.text.C_DEF)
-            d1.add(" │ Status: ", pgclot.adapters.tui.text.C_GRAY)
-            d1.add_bold(nd.status.as_str(), row_color(nd))
-            d1.add(" │ Reason: ${pgclot.adapters.tui.text.sanitize(nd.reason)}", pgclot.adapters.tui.text.C_DEF)
-            if d.diff_mode == pgclot_core.model.DiffMode.Estimate {
-                d2.add("Δ cost ${fmt_cost_delta(cost_delta(s, nd))} │ Δ rows ${pgclot.adapters.tui.text.fmt_signed_fixed(nd.delta_rows, 0u8)}", pgclot.adapters.tui.text.C_GRAY)
+            d1.add_raw("Match: ", pgclot.adapters.tui.text.C_GRAY)
+            d1.add_raw(nd.match_kind.as_str(), pgclot.adapters.tui.text.C_DEF)
+            d1.add_raw(" │ Status: ", pgclot.adapters.tui.text.C_GRAY)
+            d1.add_bold_raw(nd.status.as_str(), row_color(nd))
+            d1.add_owned(" │ Reason: ${pgclot.adapters.tui.text.sanitize(nd.reason)}", pgclot.adapters.tui.text.C_DEF)
+            if estimate {
+                d2.add_owned("Δ cost ${fmt_cost_delta(cost_delta(s, nd))} │ Δ rows ${pgclot.adapters.tui.text.fmt_signed_fixed(nd.delta_rows, 0u8)}", pgclot.adapters.tui.text.C_GRAY)
             } else {
-                d2.add("Δ excl ${pgclot.adapters.tui.text.fmt_signed_ms(nd.delta_exclusive_ms)} │ Δ incl ${pgclot.adapters.tui.text.fmt_signed_ms(nd.delta_inclusive_ms)} │ Δ buffers ${pgclot.adapters.tui.text.fmt_signed_i64(nd.delta_exclusive_buffers)} │ Δ rows ${pgclot.adapters.tui.text.fmt_signed_fixed(nd.delta_rows, 0u8)}", pgclot.adapters.tui.text.C_GRAY)
+                d2.add_owned("Δ excl ${pgclot.adapters.tui.text.fmt_signed_ms(nd.delta_exclusive_ms)} │ Δ incl ${pgclot.adapters.tui.text.fmt_signed_ms(nd.delta_inclusive_ms)} │ Δ buffers ${pgclot.adapters.tui.text.fmt_signed_i64(nd.delta_exclusive_buffers)} │ Δ rows ${pgclot.adapters.tui.text.fmt_signed_fixed(nd.delta_rows, 0u8)}", pgclot.adapters.tui.text.C_GRAY)
             }
         }
         let add_fg = if d.advice_added.len() > 0u64 { pgclot.adapters.tui.text.C_RED } else { pgclot.adapters.tui.text.C_GRAY }
         let res_fg = if d.advice_resolved.len() > 0u64 { pgclot.adapters.tui.text.C_GREEN } else { pgclot.adapters.tui.text.C_GRAY }
-        d3.add("Advice added (+${d.advice_added.len()})", add_fg)
+        d3.add_owned("Advice added (+${d.advice_added.len()})", add_fg)
         if d.advice_added.len() > 0u64 {
-            d3.add(" ${advice_refs_text(d.advice_added)}", pgclot.adapters.tui.text.C_RED)
+            d3.add_owned(" ${advice_refs_text(d.advice_added)}", pgclot.adapters.tui.text.C_RED)
         }
-        d3.add(" │ resolved (-${d.advice_resolved.len()})", res_fg)
+        d3.add_owned(" │ resolved (-${d.advice_resolved.len()})", res_fg)
         if d.advice_resolved.len() > 0u64 {
-            d3.add(" ${advice_refs_text(d.advice_resolved)}", pgclot.adapters.tui.text.C_GREEN)
+            d3.add_owned(" ${advice_refs_text(d.advice_resolved)}", pgclot.adapters.tui.text.C_GREEN)
         }
-        d3.add(" │ Shape changes (${d.shape_changes.len()})", pgclot.adapters.tui.text.C_DEF)
-        out.push(d1.fit(cols))
-        out.push(d2.fit(cols))
-        out.push(d3.fit(cols))
+        d3.add_owned(" │ Shape changes (${d.shape_changes.len()})", pgclot.adapters.tui.text.C_DEF)
+        out.push(d1.fit_owned(cols))
+        out.push(d2.fit_owned(cols))
+        out.push(d3.fit_owned(cols))
     }
     // pad / trim to exactly `rows`
     while out.len() < rows {
-        out.push(pgclot.adapters.tui.text.Line.new())
+        out.push(pgclot.adapters.tui.text.Line.new().fit_owned(cols))
     }
     if out.len() > rows {
         out.truncate(rows)

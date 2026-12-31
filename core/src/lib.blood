@@ -61,6 +61,27 @@ pub struct DiffRequest {
 
 pub fn core_version() -> str { "2.0.0" }
 
+priv fn is_direct_text_fast_start(raw_input: str) -> bool {
+    let b: [u8] = raw_input
+    let n = b.len()
+    let i = if n >= 3u64 && b[0u64] == 0xEFu8 && b[1u64] == 0xBBu8 && b[2u64] == 0xBFu8 {
+        3u64
+    } else {
+        0u64
+    }
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+        i += 1u64
+    }
+    if i >= n {
+        return false
+    }
+    let c = b[i]
+    if c == '[' || c == '{' || c == '|' || c == '"' || c == '+' || c == '-' || c == '=' || c == 0xE2u8 {
+        return false
+    }
+    pgclot_core.parse_text.looks_like_direct_text_explain(raw_input)
+}
+
 pub fn analyze_input(
     raw_input: str,
     opts: AnalyzeOptions,
@@ -76,23 +97,40 @@ pub fn analyze_input(
         }
     }
     let parse_opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: opts.max_input_bytes }
-    let raw = try {
-        pgclot_core.parse_json.parse_explain_json(raw_input, parse_opts)?
-    } catch {
-        e => {
-            let try_text = match e {
-                .PlainTextUnsupported => true,
-                .InvalidJson { .. } => pgclot_core.parse_text.looks_like_text_explain(raw_input),
-                _ => false,
-            }
-            if try_text {
-                pgclot_core.parse_text.parse_explain_text(raw_input, parse_opts)?
-            } else {
-                fail e
-            }
-        },
+    let plan = if is_direct_text_fast_start(raw_input) {
+        try {
+            let flat = pgclot_core.parse_text.parse_explain_text_flat(raw_input, parse_opts)?
+            pgclot_core.metrics.compute_metrics_from_flat(move flat, opts.sql)
+        } catch {
+            text_err => {
+                try {
+                    let flat = pgclot_core.parse_json.parse_explain_json_flat(raw_input, parse_opts)?
+                    pgclot_core.metrics.compute_metrics_from_flat(move flat, opts.sql)
+                } catch {
+                    _ => fail text_err,
+                }
+            },
+        }
+    } else {
+        try {
+            let flat = pgclot_core.parse_json.parse_explain_json_flat(raw_input, parse_opts)?
+            pgclot_core.metrics.compute_metrics_from_flat(move flat, opts.sql)
+        } catch {
+            e => {
+                let try_text = match e {
+                    .PlainTextUnsupported => true,
+                    .InvalidJson { .. } => pgclot_core.parse_text.looks_like_text_explain(raw_input),
+                    _ => false,
+                }
+                if try_text {
+                    let flat = pgclot_core.parse_text.parse_explain_text_flat(raw_input, parse_opts)?
+                    pgclot_core.metrics.compute_metrics_from_flat(move flat, opts.sql)
+                } else {
+                    fail e
+                }
+            },
+        }
     }
-    let plan = pgclot_core.metrics.compute_metrics_with_sql(raw, opts.sql)
     plan = pgclot_core.advice.attach_advice(move plan)
     let ov = opts.meta_overrides
     if ov.run_id is .Some(rid) {
@@ -132,19 +170,53 @@ pub fn diff_analyses_with_plans_owned(
     move plan_b: pgclot_core.model.AnalysisResult,
     req: DiffRequest,
 ) -> pgclot_core.redact.RedactedDiff {
-    let d = pgclot_core.diff.diff_plans(
+    if req.redact == .None {
+        let d = pgclot_core.diff.diff_plans(
+            plan_a,
+            req.ref_a,
+            plan_b,
+            req.ref_b,
+            req.diff_opts,
+        )
+        return pgclot_core.redact.RedactedDiff { diff: d, plan_a, plan_b }
+    }
+    let d = pgclot_core.diff.diff_plans_no_nodes(
         plan_a,
         req.ref_a,
         plan_b,
         req.ref_b,
         req.diff_opts,
     )
-    if req.redact == .None {
-        return pgclot_core.redact.RedactedDiff { diff: d, plan_a, plan_b }
-    }
     let rd = pgclot_core.redact.redact_diff_with_plans_owned(move d, move plan_a, move plan_b, req.redact)
     rd.diff.redacted = true
     rd
+}
+
+// Zero-clone owned diff facade for CLI/export paths that only need `DiffResult`.
+pub fn diff_analyses_owned(
+    move plan_a: pgclot_core.model.AnalysisResult,
+    move plan_b: pgclot_core.model.AnalysisResult,
+    req: DiffRequest,
+    keep_nodes: bool,
+) -> pgclot_core.model.DiffResult {
+    if req.redact == .None {
+        return pgclot_core.diff.diff_plans_owned(
+            move plan_a,
+            req.ref_a,
+            move plan_b,
+            req.ref_b,
+            req.diff_opts,
+            keep_nodes,
+        )
+    }
+    let d = pgclot_core.diff.diff_plans_no_nodes(
+        plan_a,
+        req.ref_a,
+        plan_b,
+        req.ref_b,
+        req.diff_opts,
+    )
+    pgclot_core.redact.redact_diff_owned(move d, move plan_a, move plan_b, req.redact, keep_nodes)
 }
 
 pub fn diff_analyses(
@@ -161,7 +233,7 @@ pub fn diff_analyses(
             req.diff_opts,
         )
     }
-    diff_analyses_with_plans_owned(plan_a.clone(), plan_b.clone(), req).diff
+    diff_analyses_owned(plan_a.clone(), plan_b.clone(), req, true)
 }
 
 pub fn redact_analysis(

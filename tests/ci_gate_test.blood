@@ -49,7 +49,7 @@ priv fn cfg() -> pgclot.adapters.ci_gate.CiGateConfig {
 }
 
 priv fn run(d: pgclot_core.model.DiffResult, a: pgclot_core.model.AnalysisResult, b: pgclot_core.model.AnalysisResult, c: pgclot.adapters.ci_gate.CiGateConfig) -> u8 {
-    pgclot.adapters.ci_gate.evaluate(d, a, b, c).exit_code
+    pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, c).exit_code
 }
 
 // Analyzed base diff with buffers; metrics are overridden per test.
@@ -70,7 +70,7 @@ test "disabled gate returns exit 0 with no warnings or failures" {
     d.diff_summary.execution_ms = md(10.0, 500.0, .Some(4900.0))
     let disabled = pgclot.adapters.ci_gate.CiGateConfig.default()
     disabled.fail_on_spill = true
-    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, disabled)
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, disabled)
     assert ev.exit_code == 0u8
     assert ev.warnings.is_empty()
     assert ev.failures.is_empty()
@@ -234,7 +234,7 @@ test "fail-on-critical: warn to critical escalation fixture" {
         // Isolate the rule: the pair also regresses buffers, which must not mask this check.
         c.max_buffer_regression = 100000.0
         c.max_time_regression = 100000.0
-        let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, c)
+        let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, c)
         assert ev.exit_code == 1u8
         assert ev.failures.any { f => f.starts_with("fail-on-critical") }
         let c2 = cfg()
@@ -250,7 +250,7 @@ test "fail-on-shape-change: counts only, no raw identifiers" {
     c.fail_on_shape_change = true
     assert run(d, a, b, c) == 0u8
     d.shape_changes.push("Seq Scan on secret_table -> Index Scan using secret_idx")
-    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, c)
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, c)
     assert ev.exit_code == 1u8
     for f in ev.failures {
         assert !f.contains("secret")
@@ -264,7 +264,7 @@ test "estimate: cost gate warns and thresholds at 15%" {
     let b = cost_plan(120.0)?
     let d = dp(a, b)
     assert d.diff_mode is .Estimate
-    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, cfg())
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, cfg())
     assert ev.exit_code == 1u8
     assert ev.warnings.len() == 1u64
     assert ev.warnings[0] == "estimate-only diff; gating on root_total_cost"
@@ -304,7 +304,7 @@ test "estimate: each ANALYZE-only flag is exit 2" {
     assert run(d, a, b, c4) == 2u8
     let c5 = cfg()
     c5.fail_on_critical = true
-    let ev = pgclot.adapters.ci_gate.evaluate(d, a, b, c5)
+    let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, c5)
     assert ev.exit_code == 2u8
     let msg = ev.error ?? ""
     assert msg.contains("requires EXPLAIN ANALYZE; got estimate-only plan")

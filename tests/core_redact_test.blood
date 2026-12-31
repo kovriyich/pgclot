@@ -61,7 +61,7 @@ priv fn assert_no_secrets_in_node_literals(n: pgclot_core.model.PlanNode) {
         "$$tag$$secret$$tag$$",
         "inner@mail.com",
     ]
-    let d = n.details
+    let d = n.to_raw_details()
     let exprs: Vec<str> = []
     if d.filter is .Some(s) { exprs.push(s.clone()) }
     if d.index_cond is .Some(s) { exprs.push(s.clone()) }
@@ -102,12 +102,14 @@ test "redact literals covers all 12 expression fields and fails closed" {
     assert red.redacted
     let root = red.nodes[0]
     assert root.relation == .Some("orders")
-    assert root.index_name == .Some("idx_orders_uid")
+    let root_idx: Option<str> = if root.details is .Some(db) { db.view().index_name.clone() } else { .None }
+    assert root_idx == .Some("idx_orders_uid")
     assert_no_secrets_in_node_literals(root)
     assert_no_secrets_in_node_literals(red.nodes[1])
     // IN lists collapsed to single placeholder preserving ::type cast
-    assert (root.details.index_cond ?? "").contains("IN (<N>)")
-    assert (root.details.hash_cond ?? "").contains("IN ('***'::text)")
+    let rd0 = root.to_raw_details()
+    assert (rd0.index_cond ?? "").contains("IN (<N>)")
+    assert (rd0.hash_cond ?? "").contains("IN ('***'::text)")
     // Settings strict allowlist
     for kv in red.meta.settings {
         if kv.0 == "work_mem" { assert kv.1 == "16MB" }
@@ -206,7 +208,8 @@ test "redact-all single pass hides all identifiers and preserves <N> and PG type
     assert json.contains("<N>")
     assert json.contains("::character varying")
     // CTE from Subplan Name was pseudonymized
-    assert (red.nodes[1].subplan_name ?? "").starts_with("CTE cte_")
+    let sp1 = if red.nodes[1].details is .Some(db) { db.view().subplan_name ?? "" } else { "" }
+    assert sp1.starts_with("CTE cte_")
     // Determinism
     let plan2 = pgclot_core.analyze_input(sample_12_fields_json(), opts)?
     let red2 = pgclot_core.redact_analysis(move plan2, .All)
@@ -346,16 +349,17 @@ test "review fix 5: redact-all keeps distinct catalog case for Orders vs orders"
     assert red.nodes[1].relation != red.nodes[2].relation
     let t_upper = red.nodes[1].relation ?? ""
     let t_lower = red.nodes[2].relation ?? ""
-    assert (red.nodes[0].details.hash_cond ?? "").contains("${t_upper}.col_")
-    assert (red.nodes[0].details.hash_cond ?? "").contains("${t_lower}.col_")
-    assert !((red.nodes[1].details.filter ?? "").contains("col_0"))
+    let hc0 = red.nodes[0].to_raw_details().hash_cond ?? ""
+    assert hc0.contains("${t_upper}.col_")
+    assert hc0.contains("${t_lower}.col_")
+    assert !((red.nodes[1].filter ?? "").contains("col_0"))
 }
 
 test "review fix 6: redact-all preserves pg_catalog.text and maps IN custom enum without col_0" {
     let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"items\",\"Schema\":\"public\",\"Alias\":\"items\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1.0,\"Plan Width\":8,\"Actual Total Time\":1.0,\"Actual Rows\":1.0,\"Actual Loops\":1,\"Filter\":\"((name = 'foo'::pg_catalog.text) AND (kind IN ('a'::my_custom_enum, 'b'::my_custom_enum)))\"},\"Execution Time\":1.0}]"
     let plan = analyze_str(raw)?
     let red = pgclot_core.redact_analysis(move plan, .All)
-    let flt = red.nodes[0].details.filter ?? ""
+    let flt = red.nodes[0].filter ?? ""
     assert flt.contains("::pg_catalog.text")
     assert !flt.contains("::pg_catalog.col_")
     assert !flt.contains("my_custom_enum")
@@ -406,7 +410,7 @@ test "HIGH-4 & HIGH-12: context-scoped PG type/builtin allowlists and prefixed s
     let raw = r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"users","Schema":"public","Alias":"users","Startup Cost":0.0,"Total Cost":10.0,"Plan Rows":1.0,"Plan Width":8,"Actual Total Time":1.0,"Actual Rows":1.0,"Actual Loops":1,"Filter":"(name = 'alice' AND date > DATE '2025-01-01' AND age > 18 AND age(created_at) > INTERVAL '1 day' AND length = 10 AND CAST(name AS character varying(20)) = 'bob' AND created_at < current_date AND bits = B'0101' AND hx = X'FF')"},"Execution Time":1.0}]"#
     let plan = analyze_str(raw)?
     let red = pgclot_core.redact_analysis(move plan, .All)
-    let flt = red.nodes[0].details.filter ?? ""
+    let flt = red.nodes[0].filter ?? ""
     // Unqualified column names `name`, `date`, `age`, `length`, `bits`, `hx` must NOT leak
     assert !flt.contains("name =")
     assert !flt.contains("date >")
@@ -449,7 +453,7 @@ test "Blocker #1, #2, #3 & P2 #1: dot-chain comment redaction, non-ASCII dollar 
     let raw = r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"users","Schema":"public","Alias":"users","Startup Cost":0.0,"Total Cost":10.0,"Plan Rows":1.0,"Plan Width":8,"Actual Total Time":1.0,"Actual Rows":1.0,"Actual Loops":1,"Filter":"((users/* SECRET_TOKEN=hunter2 */.email = 'x') AND (public/* s1 */.users/* s2 */.email = 'y'))"},"Execution Time":1.0}]"#
     let plan1 = analyze_str(raw)?
     let red_all = pgclot_core.redact_analysis(move plan1, .All)
-    let flt_all = red_all.nodes[0].details.filter ?? ""
+    let flt_all = red_all.nodes[0].filter ?? ""
     assert !flt_all.contains("SECRET_TOKEN")
     assert !flt_all.contains("hunter2")
     assert !flt_all.contains("s1")
@@ -460,7 +464,7 @@ test "Blocker #1, #2, #3 & P2 #1: dot-chain comment redaction, non-ASCII dollar 
 
     let plan2 = analyze_str(raw)?
     let red_lit = pgclot_core.redact_analysis(move plan2, .LiteralsOnly)
-    let flt_lit = red_lit.nodes[0].details.filter ?? ""
+    let flt_lit = red_lit.nodes[0].filter ?? ""
     assert !flt_lit.contains("SECRET_TOKEN")
     assert !flt_lit.contains("hunter2")
     assert flt_lit.contains("/* *** */")

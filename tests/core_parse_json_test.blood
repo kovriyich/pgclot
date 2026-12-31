@@ -493,9 +493,10 @@ test "HIGH-11: float loops, u32 clamp, QID unescape/float rejection, negative ti
 test "Medium #1, #4 & Low #8, #9: Incremental Sort spill, null buffer keys, ellipsis wrap, WAL and Planning IO" {
     let inc = r#"[{"Plan":{"Node Type":"Incremental Sort","Sort Key":["a","b"],"Actual Total Time":15.0,"Actual Rows":100,"Actual Loops":1,"Full-sort Groups":{"Group Count":10,"Sort Methods Used":["quicksort"],"Sort Space Memory":{"Average Sort Space Used":25,"Peak Sort Space Used":32}},"Pre-sorted Groups":{"Group Count":5,"Sort Methods Used":["quicksort","external merge"],"Sort Space Disk":{"Average Sort Space Used":512,"Peak Sort Space Used":2048}}},"Execution Time":15.0}]"#
     let a = pgclot_core.analyze_input(inc, pgclot_core.AnalyzeOptions.default())?
-    assert a.nodes[0].details.sort_space_type == .Some("Disk")
-    assert a.nodes[0].details.sort_space_kb == .Some(2048u64)
-    assert a.nodes[0].details.sort_method == .Some("external merge")
+    let d0 = a.nodes[0].to_raw_details()
+    assert d0.sort_space_type == .Some("Disk")
+    assert d0.sort_space_kb == .Some(2048u64)
+    assert d0.sort_method == .Some("external merge")
     assert a.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
 
     let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
@@ -554,22 +555,137 @@ test "P2 #2 & #3c: trailing spaces after +/↵ in psql wrapper and parallel Incr
     // P2 #3c: parallel Incremental Sort worker disk spill matches parse_text and triggers TEMP_DISK_SPILL
     let par_inc_json = r#"[{"Plan":{"Node Type":"Gather Merge","Workers Planned":2,"Workers Launched":2,"Actual Total Time":15.0,"Actual Rows":1000,"Actual Loops":1,"Plans":[{"Node Type":"Incremental Sort","Parent Relationship":"Outer","Sort Key":["a","b"],"Actual Total Time":12.0,"Actual Rows":1000,"Actual Loops":3,"Full-sort Groups":{"Group Count":10,"Sort Methods Used":["quicksort"],"Sort Space Memory":{"Average Sort Space Used":25,"Peak Sort Space Used":32}},"Workers":[{"Worker Number":0,"Pre-sorted Groups":{"Group Count":5,"Sort Methods Used":["quicksort","external merge"],"Sort Space Disk":{"Average Sort Space Used":1024,"Peak Sort Space Used":4096}}},{"Worker Number":1,"Pre-sorted Groups":{"Group Count":8,"Sort Methods Used":["quicksort","external merge"],"Sort Space Disk":{"Average Sort Space Used":2048,"Peak Sort Space Used":8192}}}]}]},"Execution Time":16.0}]"#
     let a = pgclot_core.analyze_input(par_inc_json, pgclot_core.AnalyzeOptions.default())?
-    assert a.nodes[1].details.sort_space_type == .Some("Disk")
-    assert a.nodes[1].details.sort_space_kb == .Some(8192u64)
-    assert a.nodes[1].details.sort_method == .Some("external merge")
+    let d1 = a.nodes[1].to_raw_details()
+    assert d1.sort_space_type == .Some("Disk")
+    assert d1.sort_space_kb == .Some(8192u64)
+    assert d1.sort_method == .Some("external merge")
     assert a.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
 
     // Flat Sort Space Type: "Disk" inside worker Full-sort Groups also triggers TEMP_DISK_SPILL
     let flat_worker_disk = r#"[{"Plan":{"Node Type":"Incremental Sort","Actual Total Time":10.0,"Actual Rows":100,"Actual Loops":1,"Workers":[{"Worker Number":0,"Full-sort Groups":{"Sort Methods Used":["external merge"],"Sort Space Type":"Disk","Sort Space Used":4096}}]},"Execution Time":10.0}]"#
     let af = pgclot_core.analyze_input(flat_worker_disk, pgclot_core.AnalyzeOptions.default())?
-    assert af.nodes[0].details.sort_space_type == .Some("Disk")
-    assert af.nodes[0].details.sort_space_kb == .Some(4096u64)
+    let daf = af.nodes[0].to_raw_details()
+    assert daf.sort_space_type == .Some("Disk")
+    assert daf.sort_space_kb == .Some(4096u64)
     assert af.advices.any { adv => adv.code == "TEMP_DISK_SPILL" }
 
     // Leader Disk spill is preserved when workers stay in Memory
     let leader_disk_worker_mem = r#"[{"Plan":{"Node Type":"Incremental Sort","Actual Total Time":10.0,"Actual Rows":100,"Actual Loops":1,"Full-sort Groups":{"Sort Methods Used":["external merge"],"Sort Space Disk":{"Peak Sort Space Used":6000}},"Workers":[{"Worker Number":0,"Full-sort Groups":{"Sort Methods Used":["quicksort"],"Sort Space Memory":{"Peak Sort Space Used":64}}}]},"Execution Time":10.0}]"#
     let al = pgclot_core.analyze_input(leader_disk_worker_mem, pgclot_core.AnalyzeOptions.default())?
-    assert al.nodes[0].details.sort_space_type == .Some("Disk")
-    assert al.nodes[0].details.sort_space_kb == .Some(6000u64)
-    assert al.nodes[0].details.sort_method == .Some("external merge")
+    let dal = al.nodes[0].to_raw_details()
+    assert dal.sort_space_type == .Some("Disk")
+    assert dal.sort_space_kb == .Some(6000u64)
+    assert dal.sort_method == .Some("external merge")
+}
+
+test "Blocker 1: psql-wrapped JSON with Output Result and auto_explain JSON with multiline Query Text Result" {
+    // Repro 1: psql-wrapped JSON whose Output array contains "Result"
+    let psql_json = "QUERY PLAN\n---\n[\n  {\n    \"Plan\": {\n      \"Node Type\": \"Result\",\n      \"Output\": [\n        \"Result\"\n      ]\n    }\n  }\n]\n(1 row)\n"
+    assert !pgclot_core.parse_text.looks_like_text_explain(psql_json)
+    let r1 = pgclot_core.analyze_input(psql_json, pgclot_core.AnalyzeOptions.default())?
+    assert r1.input_format == "json"
+    assert r1.nodes.len() == 1u64
+    assert r1.nodes[0].node_type == "Result"
+
+    // Repro 2: auto_explain JSON with multiline Query Text containing a bare "Result" line before '{'
+    let auto_json = "2026-01-01 00:00:00 UTC [1] LOG:  duration: 1.000 ms  plan:\nQuery Text: SELECT\nResult\nFROM t;\n{\n  \"Plan\": {\n    \"Node Type\": \"Result\"\n  }\n}\n"
+    assert !pgclot_core.parse_text.looks_like_text_explain(auto_json)
+    let r2 = pgclot_core.analyze_input(auto_json, pgclot_core.AnalyzeOptions.default())?
+    assert r2.input_format == "json"
+    assert r2.nodes.len() == 1u64
+    assert r2.nodes[0].node_type == "Result"
+}
+
+test "P2 #1: duplicate Plans, Plans null, and duplicate root Plan preserve flat-vs-raw parity" {
+    let opts = pgclot_core.parse_json.ParseOptions { max_input_bytes: 0u64 }
+
+    // Case 1: duplicate "Plans" replaces first subtree without leaving orphaned nodes or stale flags
+    let dup_plans = r#"[{"Plan":{"Node Type":"Gather","Plans":[{"Node Type":"Seq Scan","Actual Total Time":5.0,"Actual Rows":10,"Actual Loops":1,"Shared Hit Blocks":42,"I/O Read Time":1.2},{"Node Type":"Seq Scan"}],"Plans":[{"Node Type":"Index Scan","Relation Name":"t"}]}}]"#
+    let flat1 = pgclot_core.parse_json.parse_explain_json_flat(dup_plans, opts)?
+    let raw1 = pgclot_core.parse_json.parse_explain_json(dup_plans, opts)?
+    assert flat1.nodes.len() == 2u64
+    assert flat1.nodes[1].id == 1u32
+    assert flat1.nodes[1].node_type == "Index Scan"
+    assert flat1.child_len[0] == 1u32
+    assert !flat1.has_actual
+    assert !flat1.has_buffers
+    assert !flat1.has_io_timing
+    assert raw1.plan.plans.len() == 1u64
+    assert raw1.plan.plans[0].node_type == "Index Scan"
+    assert !raw1.has_buffers
+    assert !raw1.has_io_timing
+
+    // Case 2: duplicate "Plans": null clears prior children and flags
+    let dup_null = r#"[{"Plan":{"Node Type":"Limit","Plans":[{"Node Type":"Seq Scan","Actual Rows":1,"Actual Loops":1,"Shared Read Blocks":7,"Shared I/O Read Time":0.5}],"Plans":null}}]"#
+    let flat2 = pgclot_core.parse_json.parse_explain_json_flat(dup_null, opts)?
+    let raw2 = pgclot_core.parse_json.parse_explain_json(dup_null, opts)?
+    assert flat2.nodes.len() == 1u64
+    assert flat2.child_len[0] == 0u32
+    assert !flat2.has_actual
+    assert !flat2.has_buffers
+    assert !flat2.has_io_timing
+    assert raw2.plan.plans.len() == 0u64
+    assert !raw2.has_buffers
+    assert !raw2.has_io_timing
+
+    // Case 3: duplicate root "Plan" resets plan-level flags (has_actual/has_buffers/has_io_timing)
+    // while preserving root-level Planning buffer flags
+    let dup_root = r#"[{"Planning":{"Shared Hit Blocks":3},"Plan":{"Node Type":"Seq Scan","Actual Total Time":9.0,"Actual Rows":1,"Actual Loops":1,"Shared Read Blocks":10,"I/O Read Time":2.0},"Plan":{"Node Type":"Result"}}]"#
+    let flat3 = pgclot_core.parse_json.parse_explain_json_flat(dup_root, opts)?
+    let raw3 = pgclot_core.parse_json.parse_explain_json(dup_root, opts)?
+    assert flat3.nodes.len() == 1u64
+    assert flat3.nodes[0].node_type == "Result"
+    assert !flat3.has_actual
+    assert flat3.has_buffers
+    assert !flat3.has_io_timing
+    assert raw3.plan.node_type == "Result"
+    assert raw3.has_buffers
+    assert !raw3.has_io_timing
+
+    // Duplicate root "Plan" without Planning buffers clears has_buffers too
+    let dup_root_clean = r#"[{"Plan":{"Node Type":"Seq Scan","Actual Total Time":9.0,"Actual Rows":1,"Actual Loops":1,"Shared Read Blocks":10,"I/O Read Time":2.0},"Plan":{"Node Type":"Result"}}]"#
+    let flat4 = pgclot_core.parse_json.parse_explain_json_flat(dup_root_clean, opts)?
+    assert !flat4.has_actual
+    assert !flat4.has_buffers
+    assert !flat4.has_io_timing
+}
+
+test "P2 residual: auto_explain JSON with plan-like line in Query Text parses as json and plain-text auto_explain parses as text" {
+    let ae_json_with_fake_plan = "2026-01-01 00:00:00 UTC [123] LOG:  duration: 1.234 ms  plan:\nQuery Text: SELECT *\n/*\nSeq Scan on fake (cost=0.00..1.00 rows=1 width=4)\n*/\nFROM t\n{\n  \"Plan\": {\n    \"Node Type\": \"Index Scan\",\n    \"Relation Name\": \"real_table\"\n  }\n}\n"
+    assert !pgclot_core.parse_text.looks_like_direct_text_explain(ae_json_with_fake_plan)
+    let res_json = pgclot_core.analyze_input(ae_json_with_fake_plan, pgclot_core.AnalyzeOptions.default())?
+    assert res_json.input_format == "json"
+    assert res_json.nodes.len() == 1u64
+    assert res_json.nodes[0].node_type == "Index Scan"
+    assert res_json.nodes[0].relation == .Some("real_table")
+
+    // Plain-text auto_explain still takes JSON-first -> PlainTextUnsupported -> text fallback cleanly
+    let ae_text = "2026-01-01 00:00:00 UTC [123] LOG:  duration: 1.234 ms  plan:\nQuery Text: SELECT * FROM users\nSeq Scan on users  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..0.50 rows=1 loops=1)\n"
+    assert !pgclot_core.parse_text.looks_like_direct_text_explain(ae_text)
+    assert pgclot_core.parse_text.looks_like_text_explain(ae_text)
+    let res_text = pgclot_core.analyze_input(ae_text, pgclot_core.AnalyzeOptions.default())?
+    assert res_text.input_format == "text"
+    assert res_text.nodes.len() == 1u64
+    assert res_text.nodes[0].node_type == "Seq Scan"
+    assert res_text.nodes[0].relation == .Some("users")
+
+    // Plain-text auto_explain with multi-line JSONB literal in Filter falls back to text after InvalidJson
+    let ae_text_jsonb = "2026-01-01 00:00:00 UTC [123] LOG:  duration: 1.234 ms  plan:\nQuery Text: SELECT * FROM docs WHERE payload = '{\"a\": 1}'::jsonb\nSeq Scan on docs  (cost=0.00..10.00 rows=1 width=32) (actual time=0.01..0.50 rows=1 loops=1)\n  Filter: (payload = '\n  {\"a\": 1}\n  '::jsonb)\n"
+    assert !pgclot_core.parse_text.looks_like_direct_text_explain(ae_text_jsonb)
+    assert pgclot_core.parse_text.looks_like_text_explain(ae_text_jsonb)
+    let res_jsonb = pgclot_core.analyze_input(ae_text_jsonb, pgclot_core.AnalyzeOptions.default())?
+    assert res_jsonb.input_format == "text"
+    assert res_jsonb.nodes.len() == 1u64
+    assert res_jsonb.nodes[0].node_type == "Seq Scan"
+    assert res_jsonb.nodes[0].relation == .Some("docs")
+
+    // Plain-text auto_explain with multi-line wrapped PG array literal in Filter falls back to text after InvalidJson
+    let ae_text_array = "2026-01-01 00:00:00 UTC [123] LOG:  duration: 1.234 ms  plan:\nQuery Text: SELECT * FROM docs WHERE tags = '{a,b,c}'::text[]\nSeq Scan on docs  (cost=0.00..10.00 rows=1 width=32) (actual time=0.01..0.50 rows=1 loops=1)\n  Filter: (tags = '\n  {a,b,c}\n  '::text[])\n"
+    assert !pgclot_core.parse_text.looks_like_direct_text_explain(ae_text_array)
+    assert pgclot_core.parse_text.looks_like_text_explain(ae_text_array)
+    let res_array = pgclot_core.analyze_input(ae_text_array, pgclot_core.AnalyzeOptions.default())?
+    assert res_array.input_format == "text"
+    assert res_array.nodes.len() == 1u64
+    assert res_array.nodes[0].node_type == "Seq Scan"
+    assert res_array.nodes[0].relation == .Some("docs")
 }
