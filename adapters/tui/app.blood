@@ -75,31 +75,16 @@ priv fn load_plans(opts: TuiLaunchOptions, id_a: i64, id_b: Option<i64>) -> (pgc
     let .Some(store) = opened else {
         fail pgclot.adapters.store_bsqlite.StoreError.NotFound { message: "no history database at ${path}" }
     }
+    defer pgclot.adapters.store_bsqlite.Store.close(move store)
     // single run: honour the session redact mode; diff: both sides raw, redaction is applied by the diff facade
     let mode = match id_b {
         .Some(_) => pgclot_core.redact.RedactMode.None,
         .None => opts.redact_mode,
     }
-    let err: Option<pgclot.adapters.store_bsqlite.StoreError> = Option.None
-    let out_a: Option<pgclot_core.model.AnalysisResult> = Option.None
-    let out_b: Option<pgclot_core.model.AnalysisResult> = Option.None
-    try {
-        let a = pgclot.adapters.store_bsqlite_ops.load_run(mut store, id_a, mode)?
-        let b: Option<pgclot_core.model.AnalysisResult> = match id_b {
-            .Some(bid) => Option.Some(pgclot.adapters.store_bsqlite_ops.load_run(mut store, bid, mode)?),
-            .None => Option.None,
-        }
-        out_a = Option.Some(a)
-        out_b = b
-    } catch {
-        e => { err = Option.Some(e) },
-    }
-    pgclot.adapters.store_bsqlite.Store.close(move store)
-    if err is .Some(e) {
-        fail e
-    }
-    let .Some(plan_a) = out_a else {
-        fail pgclot.adapters.store_bsqlite.StoreError.NotFound { message: "run #${id_a} not found" }
+    let plan_a = pgclot.adapters.store_bsqlite_ops.load_run(mut store, id_a, mode)?
+    let out_b: Option<pgclot_core.model.AnalysisResult> = match id_b {
+        .Some(bid) => Option.Some(pgclot.adapters.store_bsqlite_ops.load_run(mut store, bid, mode)?),
+        .None => Option.None,
     }
     (plan_a, out_b)
 }

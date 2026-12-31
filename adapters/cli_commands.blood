@@ -539,16 +539,8 @@ priv fn load_db_run(db_path: str, raw: str, fp: Option<str>) -> pgclot_core.mode
     let .Some(store) = opened else {
         fail cmd_err("history database '${db_path}' does not exist")
     }
-    let res: std.Result<pgclot_core.model.AnalysisResult, CmdError> = try {
-        std.Result.Ok(load_from_store(mut store, raw, fp)?)
-    } catch {
-        e => std.Result.Err(e),
-    }
-    pgclot.adapters.store_bsqlite.Store.close(move store)
-    match res {
-        .Ok(p) => p,
-        .Err(e) => fail e,
-    }
+    defer pgclot.adapters.store_bsqlite.Store.close(move store)
+    load_from_store(mut store, raw, fp)?
 }
 
 priv fn load_non_db_ref(raw: str, cap: u64) -> pgclot_core.model.AnalysisResult
@@ -787,16 +779,13 @@ priv fn save_analysis(
     } catch {
         e => fail e_store(e),
     }
-    let res: std.Result<pgclot.adapters.store_bsqlite.SaveResult, pgclot.adapters.store_bsqlite.StoreError> = try {
-        std.Result.Ok(pgclot.adapters.store_bsqlite.save_run(mut store, req)?)
+    defer pgclot.adapters.store_bsqlite.Store.close(move store)
+    let r = try {
+        pgclot.adapters.store_bsqlite.save_run(mut store, req)?
     } catch {
-        e => std.Result.Err(e),
+        e => fail e_store(e),
     }
-    pgclot.adapters.store_bsqlite.Store.close(move store)
-    match res {
-        .Ok(r) => Saved { run_id: r.run_id, fingerprint: r.query_fingerprint.clone(), fp_source: r.fp_source, warnings: r.warnings.clone() },
-        .Err(e) => fail e_store(e),
-    }
+    Saved { run_id: r.run_id, fingerprint: r.query_fingerprint.clone(), fp_source: r.fp_source, warnings: r.warnings.clone() }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1000,35 +989,31 @@ priv fn load_two_db_runs(
     let .Some(store) = opened else {
         fail cmd_err("history database '${db_path}' does not exist")
     }
+    defer pgclot.adapters.store_bsqlite.Store.close(move store)
     // Single Store handle + shared read snapshot across both references (no TOCTOU skew).
-    let res: std.Result<(pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult), CmdError> = try {
-        let _ = try {
-            pgclot.adapters.store_bsqlite.exec_sql(mut store.db, "BEGIN")?
-        } catch {
-            e => fail e_store(e),
-        }
-        let inner: std.Result<(pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult), CmdError> = try {
-            let pa = load_from_store(mut store, raw_a, fp)?
-            let pb = load_from_store(mut store, raw_b, fp)?
-            std.Result.Ok((pa, pb))
-        } catch {
-            e => std.Result.Err(e),
-        }
-        let _ = try {
-            pgclot.adapters.store_bsqlite.exec_sql(mut store.db, "COMMIT")?
-        } catch {
-            pgclot.adapters.store_bsqlite.StoreError.Sqlite { .. }
-            | pgclot.adapters.store_bsqlite.StoreError.BusyTimeout { .. }
-            | pgclot.adapters.store_bsqlite.StoreError.Io { .. }
-            | pgclot.adapters.store_bsqlite.StoreError.Corrupt { .. } => 0i64,
-            e => fail e_store(e),
-        }
-        inner
+    let _ = try {
+        pgclot.adapters.store_bsqlite.exec_sql(mut store.db, "BEGIN")?
+    } catch {
+        e => fail e_store(e),
+    }
+    let inner: std.Result<(pgclot_core.model.AnalysisResult, pgclot_core.model.AnalysisResult), CmdError> = try {
+        let pa = load_from_store(mut store, raw_a, fp)?
+        let pb = load_from_store(mut store, raw_b, fp)?
+        std.Result.Ok((pa, pb))
     } catch {
         e => std.Result.Err(e),
     }
-    pgclot.adapters.store_bsqlite.Store.close(move store)
-    match res {
+    let end_stmt = if inner.is_ok() { "COMMIT" } else { "ROLLBACK" }
+    let _ = try {
+        pgclot.adapters.store_bsqlite.exec_sql(mut store.db, end_stmt)?
+    } catch {
+        pgclot.adapters.store_bsqlite.StoreError.Sqlite { .. }
+        | pgclot.adapters.store_bsqlite.StoreError.BusyTimeout { .. }
+        | pgclot.adapters.store_bsqlite.StoreError.Io { .. }
+        | pgclot.adapters.store_bsqlite.StoreError.Corrupt { .. } => 0i64,
+        e => fail e_store(e),
+    }
+    match inner {
         .Ok(pair) => pair,
         .Err(e) => fail e,
     }
@@ -1544,16 +1529,13 @@ pub fn exec_history_tag(o: TagOptions) -> CommandOutcome needs { std.sys.Fs, std
         let .Some(store) = opened else {
             fail cmd_err("history database '${db_path}' does not exist")
         }
-        let res: std.Result<i64, pgclot.adapters.store_bsqlite.StoreError> = try {
-            std.Result.Ok(pgclot.adapters.store_bsqlite_ops.assign_tag(mut store, o.reference, o.name, o.force, o.fp)?)
+        defer pgclot.adapters.store_bsqlite.Store.close(move store)
+        let id = try {
+            pgclot.adapters.store_bsqlite_ops.assign_tag(mut store, o.reference, o.name, o.force, o.fp)?
         } catch {
-            e => std.Result.Err(e),
+            e => fail e_store(e),
         }
-        pgclot.adapters.store_bsqlite.Store.close(move store)
-        match res {
-            .Ok(id) => write_stdout("Tagged run #${id} as @${o.name}", true)?,
-            .Err(e) => fail e_store(e),
-        }
+        write_stdout("Tagged run #${id} as @${o.name}", true)?
         exit_with(0u8)
     } catch {
         e => fail_outcome(e),
@@ -1581,21 +1563,16 @@ pub fn exec_history_prune(o: PruneCommandOptions) -> CommandOutcome needs { std.
             max_db_mb: o.max_db_mb,
             include_tagged: o.include_tagged,
         }
-        let res: std.Result<pgclot.adapters.store_bsqlite_ops.PruneResult, pgclot.adapters.store_bsqlite.StoreError> = try {
-            std.Result.Ok(pgclot.adapters.store_bsqlite_ops.prune_history(mut store, popts)?)
+        defer pgclot.adapters.store_bsqlite.Store.close(move store)
+        let r = try {
+            pgclot.adapters.store_bsqlite_ops.prune_history(mut store, popts)?
         } catch {
-            e => std.Result.Err(e),
+            e => fail e_store(e),
         }
-        pgclot.adapters.store_bsqlite.Store.close(move store)
-        match res {
-            .Ok(r) => {
-                for w in r.warnings {
-                    std.sys.Stdio.eprintln(w)
-                }
-                write_stdout("Pruned ${r.deleted_runs} run(s), ${r.deleted_tags} tag(s), ${r.deleted_queries} query(ies)", true)?
-            },
-            .Err(e) => fail e_store(e),
+        for w in r.warnings {
+            std.sys.Stdio.eprintln(w)
         }
+        write_stdout("Pruned ${r.deleted_runs} run(s), ${r.deleted_tags} tag(s), ${r.deleted_queries} query(ies)", true)?
         exit_with(0u8)
     } catch {
         e => fail_outcome(e),

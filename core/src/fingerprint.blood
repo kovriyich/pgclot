@@ -150,7 +150,7 @@ priv fn relations_fingerprint(base: Vec<str>, cte: Vec<str>, root_node_type: str
             first = false
         }
     }
-    sha256_hex16(std.bytes.of_str(canonical))
+    sha256_hex16(canonical)
 }
 
 priv fn relation_entry(schema: Option<str>, relation: str, alias: Option<str>) -> str {
@@ -190,7 +190,7 @@ priv fn sql_branch(sql: Option<str>) -> Option<str> {
     let .Some(s) = sql else { return .None }
     let normalized = pgclot_core.sql_lex.normalize_sql(s)
     if normalized.len() > 0u64 {
-        .Some(sha256_hex16(std.bytes.of_str(normalized)))
+        .Some(sha256_hex16(normalized))
     } else {
         .None
     }

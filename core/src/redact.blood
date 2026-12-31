@@ -2152,8 +2152,7 @@ pub fn redact_raw_json_literals(
         std.json.Doc.parse_with(clean, std.json.ParseOptions { max_depth: 300u64 })?
     } catch {
         e => {
-            let bytes = std.bytes.of_str(clean)
-            let loc = e.location(bytes)
+            let loc = e.location(clean)
             fail pgclot_core.model.CoreError.InvalidJson {
                 line: loc.line.to_u32(),
                 byte: loc.offset,

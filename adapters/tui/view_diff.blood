@@ -184,7 +184,7 @@ priv fn verdict_pill(v: pgclot_core.model.Verdict, mut l: pgclot.adapters.tui.te
     }
 }
 
-priv fn row_color(nd: pgclot_core.model.NodeDiff) -> u8 {
+priv fn row_color(nd: pgclot_core.model.NodeDiff) -> pgclot.adapters.tui.text.Fg {
     if nd.match_kind == pgclot_core.model.MatchKind.OperatorChanged || nd.match_kind == pgclot_core.model.MatchKind.JoinReordered {
         return pgclot.adapters.tui.text.C_YELLOW
     }

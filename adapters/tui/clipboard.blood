@@ -22,9 +22,8 @@ pub fn base64_encode(bytes: [u8]) -> str {
 
 /// `ESC ] 52 ; c ; <base64> BEL`.
 pub fn format_osc52(text: str) -> str {
-    let raw = std.bytes.of_str(text)
     let out: str = "\x1b]52;c;"
-    out.push(base64_encode(raw.view_of()))
+    out.push(base64_encode(text))
     out.push("\x07")
     out
 }
@@ -117,8 +116,7 @@ priv fn attempt_local(argv: Vec<str>, text: str) -> Attempt needs { std.sys.Env,
         .Ok(c) => c,
         .Err(e) => return if e.kind == std.sys.IoKind.TimedOut { Attempt.TimedOut } else { Attempt.Failed },
     }
-    let raw = std.bytes.of_str(text)
-    let wrote = try std.sys.PipeChild.write_all(mut child, raw.view_of())
+    let wrote = try std.sys.PipeChild.write_all(mut child, text)
     if wrote is .Err(we) {
         std.sys.PipeChild.abort(move child)
         return if we.kind == std.sys.IoKind.TimedOut { Attempt.TimedOut } else { Attempt.Failed }
@@ -178,7 +176,6 @@ pub fn copy_to_clipboard_with_caps(
 /// Production entry point: writes OSC 52 through the terminal host (when supported), then tries local tools.
 pub fn copy_to_clipboard(text: str, mut host: terminal.Host, caps: terminal.Caps) -> ClipboardResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     copy_to_clipboard_with_caps(text, caps, { seq =>
-        let raw = std.bytes.of_str(seq)
-        host.write(raw.view_of())
+        host.write(seq)
     })
 }

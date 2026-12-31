@@ -207,9 +207,8 @@ pub fn AdviceViewState.total_items(s: AdviceViewState) -> u64 {
     s.advices.len() + s.top_nodes.len()
 }
 
-priv fn compute_scroll(s: AdviceViewState, cols: u64, rows: u64) -> u64 {
+priv fn compute_scroll_disp(s: AdviceViewState, rows: u64, disp: Vec<(pgclot.adapters.tui.text.Line, u64)>) -> u64 {
     let h = if rows == 0u64 { 1u64 } else { rows }
-    let disp = display(s, cols)
     if disp.len() <= h || s.selected_index == 0u64 {
         return 0u64
     }
@@ -243,6 +242,11 @@ priv fn compute_scroll(s: AdviceViewState, cols: u64, rows: u64) -> u64 {
         sc = disp.len() - h
     }
     sc
+}
+
+priv fn compute_scroll(s: AdviceViewState, cols: u64, rows: u64) -> u64 {
+    let disp = display(s, cols)
+    compute_scroll_disp(s, rows, disp)
 }
 
 pub fn AdviceViewState.set_viewport(mut s: AdviceViewState, cols: u64, rows: u64) {
@@ -478,7 +482,7 @@ pub fn AdviceViewState.lines(s: AdviceViewState, cols: u64, rows: u64) -> Vec<pg
         return pgclot.adapters.tui.view_tree.centered_hint(pgclot.adapters.tui.view_tree.NO_PLAN_HINT, cols, rows)
     }
     let disp = display(s, cols)
-    let sc = compute_scroll(s, cols, rows)
+    let sc = compute_scroll_disp(s, rows, disp)
     let out: Vec<pgclot.adapters.tui.text.Line> = []
     let r = 0u64
     while r < rows {

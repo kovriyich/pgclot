@@ -439,7 +439,7 @@ test "auto-prune by live_bytes (OCTET_LENGTH, multibyte) and the two warning kin
         assert r3.pruned_runs == 1i64
         assert r3.deleted_live_bytes == 358_400i64
         assert count_of(mut s, "SELECT COUNT(*) FROM runs")? == 2i64
-        assert pgclot.adapters.store_bsqlite.live_bytes(mut s.db)? <= 1_048_576i64
+        assert count_of(mut s, "SELECT COALESCE(SUM(OCTET_LENGTH(raw_input)), 0) FROM runs")? <= 1_048_576i64
         assert count_of(mut s, "SELECT COUNT(*) FROM runs WHERE id = ${r3.run_id}")? == 1i64
         assert r3.warnings.is_empty()
 

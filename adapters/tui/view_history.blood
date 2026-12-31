@@ -151,8 +151,7 @@ priv fn body_height(rows: u64) -> (bool, u64) {
     (show_col_hdr, body)
 }
 
-priv fn compute_scroll(s: HistoryViewState, body_h: u64) -> u64 {
-    let disp = display(s)
+priv fn compute_scroll_disp(s: HistoryViewState, body_h: u64, disp: Vec<(bool, u64)>) -> u64 {
     let h = if body_h == 0u64 { 1u64 } else { body_h }
     if disp.len() <= h || s.selected_idx == 0u64 {
         return 0u64
@@ -178,14 +177,19 @@ priv fn compute_scroll(s: HistoryViewState, body_h: u64) -> u64 {
     sc
 }
 
+priv fn compute_scroll(s: HistoryViewState, body_h: u64) -> u64 {
+    let disp = display(s)
+    compute_scroll_disp(s, body_h, disp)
+}
+
 pub fn HistoryViewState.set_viewport(mut s: HistoryViewState, rows: u64) {
     let (_sh, body) = body_height(rows)
     s.viewport_rows = body
     s.scroll_offset = compute_scroll(s, body)
 }
 
-pub fn HistoryViewState.set_filter(mut s: HistoryViewState, q: str) {
-    s.filter_query = q.clone()
+pub fn HistoryViewState.set_filter(mut s: HistoryViewState, move q: str) {
+    s.filter_query = q
     s.selected_idx = 0u64
     s.scroll_offset = 0u64
     s.refilter()
@@ -204,8 +208,8 @@ pub fn HistoryViewState.filter_push(mut s: HistoryViewState, code: u32) {
 pub fn HistoryViewState.filter_backspace(mut s: HistoryViewState) {
     if s.filter_query.len() == 0u64 { return }
     let prev = std.text.prev_grapheme(s.filter_query, s.filter_query.len())
-    let out: str = s.filter_query[0u64..prev]
-    s.set_filter(out.clone())
+    let out: str = s.filter_query[0u64..prev].clone()
+    s.set_filter(out)
 }
 
 pub fn HistoryViewState.move_down(mut s: HistoryViewState) {
@@ -350,7 +354,7 @@ pub fn HistoryViewState.lines(s: HistoryViewState, cols: u64, rows: u64, editing
     }
     let (show_col_hdr, body) = body_height(rows)
     let disp = display(s)
-    let sc = compute_scroll(s, body)
+    let sc = compute_scroll_disp(s, body, disp)
     let show_fp = s.filter_query.len() > 0u64
     let out: Vec<pgclot.adapters.tui.text.Line> = []
     let head = pgclot.adapters.tui.text.Line.new()

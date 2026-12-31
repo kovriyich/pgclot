@@ -612,20 +612,24 @@ priv fn invalid_msg(message: str) -> pgclot_core.model.CoreError {
     pgclot_core.model.CoreError.InvalidJson { line: 0u32, byte: 0u64, message: message.clone() }
 }
 
-priv fn opt_str(n: std.json.DocNode, key: str) -> Option<str> {
-    let .Some(v) = n.get(key) else { return .None }
-    if v.is_null() {
+priv fn field_str(v: Option<std.json.DocNode>) -> Option<str> {
+    let .Some(n) = v else { return .None }
+    if n.is_null() {
         return .None
     }
-    v.as_str()
+    n.as_str()
 }
 
-priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
-    let .Some(v) = n.get(key) else { return .None }
-    if v.is_null() {
+priv fn opt_str(n: std.json.DocNode, key: str) -> Option<str> {
+    field_str(n.get(key))
+}
+
+priv fn field_f64(v: Option<std.json.DocNode>) -> Option<f64> {
+    let .Some(n) = v else { return .None }
+    if n.is_null() {
         return .None
     }
-    match v.as_f64() {
+    match n.as_f64() {
         .Some(f) => {
             if !f.is_finite() {
                 .None
@@ -639,16 +643,20 @@ priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
     }
 }
 
-priv fn opt_u64(n: std.json.DocNode, key: str) -> Option<u64> {
-    let .Some(v) = n.get(key) else { return .None }
-    if v.is_null() {
+priv fn opt_f64(n: std.json.DocNode, key: str) -> Option<f64> {
+    field_f64(n.get(key))
+}
+
+priv fn field_u64(v: Option<std.json.DocNode>) -> Option<u64> {
+    let .Some(n) = v else { return .None }
+    if n.is_null() {
         return .None
     }
-    match v.as_u64() {
+    match n.as_u64() {
         .Some(x) => .Some(x),
-        .None => match v.as_i64() {
+        .None => match n.as_i64() {
             .Some(i) => if i >= 0 { .Some(i.to_u64()) } else { .None },
-            .None => match v.as_f64() {
+            .None => match n.as_f64() {
                 .Some(f) => {
                     if f.is_finite() && f >= 0.0 && f == f.trunc() && f < 18446744073709551616.0 {
                         .Some(f.to_u64())
@@ -662,52 +670,73 @@ priv fn opt_u64(n: std.json.DocNode, key: str) -> Option<u64> {
     }
 }
 
-priv fn opt_u32(n: std.json.DocNode, key: str) -> Option<u32> {
-    match opt_u64(n, key) {
-        .Some(v) => {
+priv fn opt_u64(n: std.json.DocNode, key: str) -> Option<u64> {
+    field_u64(n.get(key))
+}
+
+priv fn field_u32(v: Option<std.json.DocNode>) -> Option<u32> {
+    match field_u64(v) {
+        .Some(x) => {
             let max32 = std.u32.MAX.to_u64()
-            if v > max32 { .Some(std.u32.MAX) } else { .Some(v.to_u32()) }
+            if x > max32 { .Some(std.u32.MAX) } else { .Some(x.to_u32()) }
         },
         .None => .None,
     }
 }
 
-priv fn opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
-    let .Some(v) = n.get(key) else { return .None }
-    if v.is_null() {
+
+priv fn field_bool(v: Option<std.json.DocNode>) -> Option<bool> {
+    let .Some(n) = v else { return .None }
+    if n.is_null() {
         return .None
     }
-    v.as_bool()
+    n.as_bool()
 }
 
-priv fn req_str(n: std.json.DocNode, key: str) -> str fails { pgclot_core.model.CoreError } {
-    let .Some(v) = n.get(key) else {
+priv fn opt_bool(n: std.json.DocNode, key: str) -> Option<bool> {
+    field_bool(n.get(key))
+}
+
+priv fn req_field_str(v: Option<std.json.DocNode>) -> str fails { pgclot_core.model.CoreError } {
+    let .Some(n) = v else {
         fail invalid_msg("missing required field")
     }
-    let .Some(s) = v.as_str() else {
+    if n.is_null() {
+        fail invalid_msg("required field is not a string")
+    }
+    let .Some(s) = n.as_str() else {
         fail invalid_msg("required field is not a string")
     }
     s
 }
 
-priv fn opt_str_array(n: std.json.DocNode, key: str) -> Option<Vec<str>> {
-    let .Some(v) = n.get(key) else { return .None }
-    if v.is_null() || !v.is_array() {
+
+priv fn field_str_array(v: Option<std.json.DocNode>) -> Option<Vec<str>> {
+    let .Some(n) = v else { return .None }
+    if n.is_null() || !n.is_array() {
         return .None
     }
     let out: Vec<str> = []
-    let it = v.elems()
-    while it.next(v) is .Some(e) {
+    let it = n.elems()
+    while it.next(n) is .Some(e) {
         out.push(e.as_str() ?? "")
     }
     .Some(out)
 }
 
-priv fn has_non_null_key(n: std.json.DocNode, key: str) -> bool {
-    match n.get(key) {
-        .Some(v) => !v.is_null(),
+priv fn opt_str_array(n: std.json.DocNode, key: str) -> Option<Vec<str>> {
+    field_str_array(n.get(key))
+}
+
+priv fn has_value(v: Option<std.json.DocNode>) -> bool {
+    match v {
+        .Some(n) => !n.is_null(),
         .None => false,
     }
+}
+
+priv fn has_non_null_key(n: std.json.DocNode, key: str) -> bool {
+    has_value(n.get(key))
 }
 
 priv fn has_buffer_keys(n: std.json.DocNode) -> bool {
@@ -738,52 +767,301 @@ priv fn parse_wal(n: std.json.DocNode) -> pgclot_core.model.WalStats {
     }
 }
 
-priv fn parse_buffers(n: std.json.DocNode, mut st: ParseState) -> pgclot_core.model.Buffers {
-    if has_buffer_keys(n) {
-        st.has_buffers = true
+priv struct NodeFields {
+    node_type: Option<std.json.DocNode>,
+    parent_relationship: Option<std.json.DocNode>,
+    subplan_name: Option<std.json.DocNode>,
+    cte_name: Option<std.json.DocNode>,
+    relation_name: Option<std.json.DocNode>,
+    schema: Option<std.json.DocNode>,
+    alias: Option<std.json.DocNode>,
+    index_name: Option<std.json.DocNode>,
+    parallel_aware: Option<std.json.DocNode>,
+    single_copy: Option<std.json.DocNode>,
+    startup_cost: Option<std.json.DocNode>,
+    total_cost: Option<std.json.DocNode>,
+    plan_rows: Option<std.json.DocNode>,
+    plan_width: Option<std.json.DocNode>,
+    actual_startup_time: Option<std.json.DocNode>,
+    actual_total_time: Option<std.json.DocNode>,
+    actual_rows: Option<std.json.DocNode>,
+    actual_loops: Option<std.json.DocNode>,
+    workers_planned: Option<std.json.DocNode>,
+    workers_launched: Option<std.json.DocNode>,
+    workers: Option<std.json.DocNode>,
+    plans: Option<std.json.DocNode>,
+    worker_number: Option<std.json.DocNode>,
+    shared_hit: Option<std.json.DocNode>,
+    shared_read: Option<std.json.DocNode>,
+    shared_dirtied: Option<std.json.DocNode>,
+    shared_written: Option<std.json.DocNode>,
+    local_hit: Option<std.json.DocNode>,
+    local_read: Option<std.json.DocNode>,
+    local_dirtied: Option<std.json.DocNode>,
+    local_written: Option<std.json.DocNode>,
+    temp_read: Option<std.json.DocNode>,
+    temp_written: Option<std.json.DocNode>,
+    shared_io_read: Option<std.json.DocNode>,
+    shared_io_write: Option<std.json.DocNode>,
+    local_io_read: Option<std.json.DocNode>,
+    local_io_write: Option<std.json.DocNode>,
+    io_read: Option<std.json.DocNode>,
+    io_write: Option<std.json.DocNode>,
+    temp_io_read: Option<std.json.DocNode>,
+    temp_io_write: Option<std.json.DocNode>,
+    wal_records: Option<std.json.DocNode>,
+    wal_fpi: Option<std.json.DocNode>,
+    wal_bytes: Option<std.json.DocNode>,
+    filter: Option<std.json.DocNode>,
+    index_cond: Option<std.json.DocNode>,
+    hash_cond: Option<std.json.DocNode>,
+    merge_cond: Option<std.json.DocNode>,
+    join_filter: Option<std.json.DocNode>,
+    recheck_cond: Option<std.json.DocNode>,
+    one_time_filter: Option<std.json.DocNode>,
+    sort_key: Option<std.json.DocNode>,
+    group_key: Option<std.json.DocNode>,
+    cache_key: Option<std.json.DocNode>,
+    function_call: Option<std.json.DocNode>,
+    output: Option<std.json.DocNode>,
+    rows_removed_by_filter: Option<std.json.DocNode>,
+    rows_removed_by_join_filter: Option<std.json.DocNode>,
+    rows_removed_by_index_recheck: Option<std.json.DocNode>,
+    sort_method: Option<std.json.DocNode>,
+    sort_space_type: Option<std.json.DocNode>,
+    sort_space_used: Option<std.json.DocNode>,
+    full_sort_groups: Option<std.json.DocNode>,
+    pre_sorted_groups: Option<std.json.DocNode>,
+    hash_batches: Option<std.json.DocNode>,
+    lossy_heap_blocks: Option<std.json.DocNode>,
+    heap_fetches: Option<std.json.DocNode>,
+    subplans_removed: Option<std.json.DocNode>,
+    join_type: Option<std.json.DocNode>,
+    strategy: Option<std.json.DocNode>,
+    scan_direction: Option<std.json.DocNode>,
+    partial_mode: Option<std.json.DocNode>,
+    has_buffers: bool,
+    has_io: bool,
+}
+
+priv fn collect_node_fields(n: std.json.DocNode) -> NodeFields {
+    let out = NodeFields {
+        node_type: .None,
+        parent_relationship: .None,
+        subplan_name: .None,
+        cte_name: .None,
+        relation_name: .None,
+        schema: .None,
+        alias: .None,
+        index_name: .None,
+        parallel_aware: .None,
+        single_copy: .None,
+        startup_cost: .None,
+        total_cost: .None,
+        plan_rows: .None,
+        plan_width: .None,
+        actual_startup_time: .None,
+        actual_total_time: .None,
+        actual_rows: .None,
+        actual_loops: .None,
+        workers_planned: .None,
+        workers_launched: .None,
+        workers: .None,
+        plans: .None,
+        worker_number: .None,
+        shared_hit: .None,
+        shared_read: .None,
+        shared_dirtied: .None,
+        shared_written: .None,
+        local_hit: .None,
+        local_read: .None,
+        local_dirtied: .None,
+        local_written: .None,
+        temp_read: .None,
+        temp_written: .None,
+        shared_io_read: .None,
+        shared_io_write: .None,
+        local_io_read: .None,
+        local_io_write: .None,
+        io_read: .None,
+        io_write: .None,
+        temp_io_read: .None,
+        temp_io_write: .None,
+        wal_records: .None,
+        wal_fpi: .None,
+        wal_bytes: .None,
+        filter: .None,
+        index_cond: .None,
+        hash_cond: .None,
+        merge_cond: .None,
+        join_filter: .None,
+        recheck_cond: .None,
+        one_time_filter: .None,
+        sort_key: .None,
+        group_key: .None,
+        cache_key: .None,
+        function_call: .None,
+        output: .None,
+        rows_removed_by_filter: .None,
+        rows_removed_by_join_filter: .None,
+        rows_removed_by_index_recheck: .None,
+        sort_method: .None,
+        sort_space_type: .None,
+        sort_space_used: .None,
+        full_sort_groups: .None,
+        pre_sorted_groups: .None,
+        hash_batches: .None,
+        lossy_heap_blocks: .None,
+        heap_fetches: .None,
+        subplans_removed: .None,
+        join_type: .None,
+        strategy: .None,
+        scan_direction: .None,
+        partial_mode: .None,
+        has_buffers: false,
+        has_io: false,
     }
-    pgclot_core.model.Buffers {
-        shared_hit: opt_u64(n, "Shared Hit Blocks") ?? 0,
-        shared_read: opt_u64(n, "Shared Read Blocks") ?? 0,
-        shared_dirtied: opt_u64(n, "Shared Dirtied Blocks") ?? 0,
-        shared_written: opt_u64(n, "Shared Written Blocks") ?? 0,
-        local_hit: opt_u64(n, "Local Hit Blocks") ?? 0,
-        local_read: opt_u64(n, "Local Read Blocks") ?? 0,
-        local_dirtied: opt_u64(n, "Local Dirtied Blocks") ?? 0,
-        local_written: opt_u64(n, "Local Written Blocks") ?? 0,
-        temp_read: opt_u64(n, "Temp Read Blocks") ?? 0,
-        temp_written: opt_u64(n, "Temp Written Blocks") ?? 0,
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        if f.key_eq("Node Type") { out.node_type = .Some(f.value) }
+        else if f.key_eq("Parent Relationship") { out.parent_relationship = .Some(f.value) }
+        else if f.key_eq("Subplan Name") { out.subplan_name = .Some(f.value) }
+        else if f.key_eq("CTE Name") { out.cte_name = .Some(f.value) }
+        else if f.key_eq("Relation Name") { out.relation_name = .Some(f.value) }
+        else if f.key_eq("Schema") { out.schema = .Some(f.value) }
+        else if f.key_eq("Alias") { out.alias = .Some(f.value) }
+        else if f.key_eq("Index Name") { out.index_name = .Some(f.value) }
+        else if f.key_eq("Parallel Aware") { out.parallel_aware = .Some(f.value) }
+        else if f.key_eq("Single Copy") { out.single_copy = .Some(f.value) }
+        else if f.key_eq("Startup Cost") { out.startup_cost = .Some(f.value) }
+        else if f.key_eq("Total Cost") { out.total_cost = .Some(f.value) }
+        else if f.key_eq("Plan Rows") { out.plan_rows = .Some(f.value) }
+        else if f.key_eq("Plan Width") { out.plan_width = .Some(f.value) }
+        else if f.key_eq("Actual Startup Time") { out.actual_startup_time = .Some(f.value) }
+        else if f.key_eq("Actual Total Time") { out.actual_total_time = .Some(f.value) }
+        else if f.key_eq("Actual Rows") { out.actual_rows = .Some(f.value) }
+        else if f.key_eq("Actual Loops") { out.actual_loops = .Some(f.value) }
+        else if f.key_eq("Workers Planned") { out.workers_planned = .Some(f.value) }
+        else if f.key_eq("Workers Launched") { out.workers_launched = .Some(f.value) }
+        else if f.key_eq("Workers") { out.workers = .Some(f.value) }
+        else if f.key_eq("Plans") { out.plans = .Some(f.value) }
+        else if f.key_eq("Worker Number") { out.worker_number = .Some(f.value) }
+        else if f.key_eq("Shared Hit Blocks") { out.shared_hit = .Some(f.value) }
+        else if f.key_eq("Shared Read Blocks") { out.shared_read = .Some(f.value) }
+        else if f.key_eq("Shared Dirtied Blocks") { out.shared_dirtied = .Some(f.value) }
+        else if f.key_eq("Shared Written Blocks") { out.shared_written = .Some(f.value) }
+        else if f.key_eq("Local Hit Blocks") { out.local_hit = .Some(f.value) }
+        else if f.key_eq("Local Read Blocks") { out.local_read = .Some(f.value) }
+        else if f.key_eq("Local Dirtied Blocks") { out.local_dirtied = .Some(f.value) }
+        else if f.key_eq("Local Written Blocks") { out.local_written = .Some(f.value) }
+        else if f.key_eq("Temp Read Blocks") { out.temp_read = .Some(f.value) }
+        else if f.key_eq("Temp Written Blocks") { out.temp_written = .Some(f.value) }
+        else if f.key_eq("Shared I/O Read Time") { out.shared_io_read = .Some(f.value) }
+        else if f.key_eq("Shared I/O Write Time") { out.shared_io_write = .Some(f.value) }
+        else if f.key_eq("Local I/O Read Time") { out.local_io_read = .Some(f.value) }
+        else if f.key_eq("Local I/O Write Time") { out.local_io_write = .Some(f.value) }
+        else if f.key_eq("I/O Read Time") { out.io_read = .Some(f.value) }
+        else if f.key_eq("I/O Write Time") { out.io_write = .Some(f.value) }
+        else if f.key_eq("Temp I/O Read Time") { out.temp_io_read = .Some(f.value) }
+        else if f.key_eq("Temp I/O Write Time") { out.temp_io_write = .Some(f.value) }
+        else if f.key_eq("WAL Records") { out.wal_records = .Some(f.value) }
+        else if f.key_eq("WAL FPI") { out.wal_fpi = .Some(f.value) }
+        else if f.key_eq("WAL Bytes") { out.wal_bytes = .Some(f.value) }
+        else if f.key_eq("Filter") { out.filter = .Some(f.value) }
+        else if f.key_eq("Index Cond") { out.index_cond = .Some(f.value) }
+        else if f.key_eq("Hash Cond") { out.hash_cond = .Some(f.value) }
+        else if f.key_eq("Merge Cond") { out.merge_cond = .Some(f.value) }
+        else if f.key_eq("Join Filter") { out.join_filter = .Some(f.value) }
+        else if f.key_eq("Recheck Cond") { out.recheck_cond = .Some(f.value) }
+        else if f.key_eq("One-Time Filter") { out.one_time_filter = .Some(f.value) }
+        else if f.key_eq("Sort Key") { out.sort_key = .Some(f.value) }
+        else if f.key_eq("Group Key") { out.group_key = .Some(f.value) }
+        else if f.key_eq("Cache Key") { out.cache_key = .Some(f.value) }
+        else if f.key_eq("Function Call") { out.function_call = .Some(f.value) }
+        else if f.key_eq("Output") { out.output = .Some(f.value) }
+        else if f.key_eq("Rows Removed by Filter") { out.rows_removed_by_filter = .Some(f.value) }
+        else if f.key_eq("Rows Removed by Join Filter") { out.rows_removed_by_join_filter = .Some(f.value) }
+        else if f.key_eq("Rows Removed by Index Recheck") { out.rows_removed_by_index_recheck = .Some(f.value) }
+        else if f.key_eq("Sort Method") { out.sort_method = .Some(f.value) }
+        else if f.key_eq("Sort Space Type") { out.sort_space_type = .Some(f.value) }
+        else if f.key_eq("Sort Space Used") { out.sort_space_used = .Some(f.value) }
+        else if f.key_eq("Full-sort Groups") { out.full_sort_groups = .Some(f.value) }
+        else if f.key_eq("Pre-sorted Groups") { out.pre_sorted_groups = .Some(f.value) }
+        else if f.key_eq("Hash Batches") { out.hash_batches = .Some(f.value) }
+        else if f.key_eq("Lossy Heap Blocks") { out.lossy_heap_blocks = .Some(f.value) }
+        else if f.key_eq("Heap Fetches") { out.heap_fetches = .Some(f.value) }
+        else if f.key_eq("Subplans Removed") { out.subplans_removed = .Some(f.value) }
+        else if f.key_eq("Join Type") { out.join_type = .Some(f.value) }
+        else if f.key_eq("Strategy") { out.strategy = .Some(f.value) }
+        else if f.key_eq("Scan Direction") { out.scan_direction = .Some(f.value) }
+        else if f.key_eq("Partial Mode") { out.partial_mode = .Some(f.value) }
+    }
+    out.has_buffers = has_value(out.shared_hit) || has_value(out.shared_read)
+        || has_value(out.shared_dirtied) || has_value(out.shared_written)
+        || has_value(out.local_hit) || has_value(out.local_read)
+        || has_value(out.local_dirtied) || has_value(out.local_written)
+        || has_value(out.temp_read) || has_value(out.temp_written)
+    out.has_io = has_value(out.shared_io_read) || has_value(out.shared_io_write)
+        || has_value(out.local_io_read) || has_value(out.local_io_write)
+        || has_value(out.io_read) || has_value(out.io_write)
+        || has_value(out.temp_io_read) || has_value(out.temp_io_write)
+    out
+}
+
+priv fn parse_wal_fields(nf: NodeFields) -> pgclot_core.model.WalStats {
+    pgclot_core.model.WalStats {
+        records: field_u64(nf.wal_records) ?? 0,
+        fpi: field_u64(nf.wal_fpi) ?? 0,
+        bytes: field_u64(nf.wal_bytes) ?? 0,
     }
 }
 
-priv fn parse_io_timing(n: std.json.DocNode, mut st: ParseState) -> pgclot_core.model.IoTiming {
-    let has_modern = has_non_null_key(n, "Shared I/O Read Time")
-        || has_non_null_key(n, "Shared I/O Write Time")
-        || has_non_null_key(n, "Local I/O Read Time")
-        || has_non_null_key(n, "Local I/O Write Time")
-    let has_legacy = has_non_null_key(n, "I/O Read Time") || has_non_null_key(n, "I/O Write Time")
-    let has_temp = has_non_null_key(n, "Temp I/O Read Time") || has_non_null_key(n, "Temp I/O Write Time")
-    if has_modern || has_legacy || has_temp {
+priv fn parse_buffers_fields(nf: NodeFields, mut st: ParseState) -> pgclot_core.model.Buffers {
+    if nf.has_buffers {
+        st.has_buffers = true
+    }
+    pgclot_core.model.Buffers {
+        shared_hit: field_u64(nf.shared_hit) ?? 0,
+        shared_read: field_u64(nf.shared_read) ?? 0,
+        shared_dirtied: field_u64(nf.shared_dirtied) ?? 0,
+        shared_written: field_u64(nf.shared_written) ?? 0,
+        local_hit: field_u64(nf.local_hit) ?? 0,
+        local_read: field_u64(nf.local_read) ?? 0,
+        local_dirtied: field_u64(nf.local_dirtied) ?? 0,
+        local_written: field_u64(nf.local_written) ?? 0,
+        temp_read: field_u64(nf.temp_read) ?? 0,
+        temp_written: field_u64(nf.temp_written) ?? 0,
+    }
+}
+
+priv fn parse_io_timing_fields(nf: NodeFields, mut st: ParseState) -> pgclot_core.model.IoTiming {
+    let has_modern = has_value(nf.shared_io_read)
+        || has_value(nf.shared_io_write)
+        || has_value(nf.local_io_read)
+        || has_value(nf.local_io_write)
+    let has_legacy = has_value(nf.io_read) || has_value(nf.io_write)
+    let has_temp = has_value(nf.temp_io_read) || has_value(nf.temp_io_write)
+    if nf.has_io {
         st.has_io_timing = true
     }
     if has_modern {
         pgclot_core.model.IoTiming {
-            shared_read: opt_f64(n, "Shared I/O Read Time") ?? 0.0,
-            shared_write: opt_f64(n, "Shared I/O Write Time") ?? 0.0,
-            local_read: opt_f64(n, "Local I/O Read Time") ?? 0.0,
-            local_write: opt_f64(n, "Local I/O Write Time") ?? 0.0,
-            temp_read: opt_f64(n, "Temp I/O Read Time") ?? 0.0,
-            temp_write: opt_f64(n, "Temp I/O Write Time") ?? 0.0,
+            shared_read: field_f64(nf.shared_io_read) ?? 0.0,
+            shared_write: field_f64(nf.shared_io_write) ?? 0.0,
+            local_read: field_f64(nf.local_io_read) ?? 0.0,
+            local_write: field_f64(nf.local_io_write) ?? 0.0,
+            temp_read: field_f64(nf.temp_io_read) ?? 0.0,
+            temp_write: field_f64(nf.temp_io_write) ?? 0.0,
             io_legacy_combined: false,
         }
     } else if has_legacy {
         pgclot_core.model.IoTiming {
-            shared_read: opt_f64(n, "I/O Read Time") ?? 0.0,
-            shared_write: opt_f64(n, "I/O Write Time") ?? 0.0,
+            shared_read: field_f64(nf.io_read) ?? 0.0,
+            shared_write: field_f64(nf.io_write) ?? 0.0,
             local_read: 0.0,
             local_write: 0.0,
-            temp_read: opt_f64(n, "Temp I/O Read Time") ?? 0.0,
-            temp_write: opt_f64(n, "Temp I/O Write Time") ?? 0.0,
+            temp_read: field_f64(nf.temp_io_read) ?? 0.0,
+            temp_write: field_f64(nf.temp_io_write) ?? 0.0,
             io_legacy_combined: true,
         }
     } else if has_temp {
@@ -792,8 +1070,8 @@ priv fn parse_io_timing(n: std.json.DocNode, mut st: ParseState) -> pgclot_core.
             shared_write: 0.0,
             local_read: 0.0,
             local_write: 0.0,
-            temp_read: opt_f64(n, "Temp I/O Read Time") ?? 0.0,
-            temp_write: opt_f64(n, "Temp I/O Write Time") ?? 0.0,
+            temp_read: field_f64(nf.temp_io_read) ?? 0.0,
+            temp_write: field_f64(nf.temp_io_write) ?? 0.0,
             io_legacy_combined: false,
         }
     } else {
@@ -861,104 +1139,113 @@ priv fn parse_inc_sort_group(
     }
 }
 
-priv fn parse_details(n: std.json.DocNode) -> pgclot_core.model.NodeDetails {
-    let sort_method = opt_str(n, "Sort Method")
-    let sort_space_type = opt_str(n, "Sort Space Type")
-    let sort_space_kb = opt_u64(n, "Sort Space Used")
-    if sort_space_type is .None {
-        if n.get("Full-sort Groups") is .Some(fg) {
-            parse_inc_sort_group(fg, mut sort_method, mut sort_space_type, mut sort_space_kb)
+priv struct SortState {
+    method: Option<str>,
+    space_type: Option<str>,
+    space_kb: Option<u64>,
+}
+
+priv fn node_sort_state(nf: NodeFields) -> SortState {
+    let sort = SortState {
+        method: field_str(nf.sort_method),
+        space_type: field_str(nf.sort_space_type),
+        space_kb: field_u64(nf.sort_space_used),
+    }
+    if sort.space_type is .None {
+        if nf.full_sort_groups is .Some(fg) {
+            parse_inc_sort_group(fg, mut sort.method, mut sort.space_type, mut sort.space_kb)
         }
-        if n.get("Pre-sorted Groups") is .Some(pg) {
-            parse_inc_sort_group(pg, mut sort_method, mut sort_space_type, mut sort_space_kb)
+        if nf.pre_sorted_groups is .Some(pg) {
+            parse_inc_sort_group(pg, mut sort.method, mut sort.space_type, mut sort.space_kb)
         }
     }
-    if n.get("Workers") is .Some(workers) && !workers.is_null() && workers.is_array() {
-        let wit = workers.elems()
-        while wit.next(workers) is .Some(wn) {
-            if wn.is_object() {
-                if wn.get("Full-sort Groups") is .Some(fg) {
-                    parse_inc_sort_group(fg, mut sort_method, mut sort_space_type, mut sort_space_kb)
-                }
-                if wn.get("Pre-sorted Groups") is .Some(pg) {
-                    parse_inc_sort_group(pg, mut sort_method, mut sort_space_type, mut sort_space_kb)
-                }
-                if opt_str(wn, "Sort Space Type") == .Some("Disk") {
-                    let kb = opt_u64(wn, "Sort Space Used") ?? 0u64
-                    if sort_space_type == .Some("Disk") {
-                        let prev = sort_space_kb ?? 0u64
-                        if kb > prev {
-                            sort_space_kb = .Some(kb)
-                        }
-                    } else {
-                        sort_space_type = .Some("Disk")
-                        sort_space_kb = .Some(kb)
-                    }
-                    if opt_str(wn, "Sort Method") is .Some(wm) {
-                        if wm.starts_with("external") || sort_method is .None {
-                            sort_method = .Some(wm)
-                        }
-                    }
-                } else if sort_method is .None && sort_space_type is .None {
-                    if opt_str(wn, "Sort Method") is .Some(wm) {
-                        sort_method = .Some(wm)
-                        sort_space_type = opt_str(wn, "Sort Space Type")
-                        sort_space_kb = opt_u64(wn, "Sort Space Used")
-                    }
-                }
+    sort
+}
+
+priv fn apply_worker_sort(wnf: NodeFields, mut sort: SortState) {
+    if wnf.full_sort_groups is .Some(fg) {
+        parse_inc_sort_group(fg, mut sort.method, mut sort.space_type, mut sort.space_kb)
+    }
+    if wnf.pre_sorted_groups is .Some(pg) {
+        parse_inc_sort_group(pg, mut sort.method, mut sort.space_type, mut sort.space_kb)
+    }
+    if field_str(wnf.sort_space_type) == .Some("Disk") {
+        let kb = field_u64(wnf.sort_space_used) ?? 0u64
+        if sort.space_type == .Some("Disk") {
+            let prev = sort.space_kb ?? 0u64
+            if kb > prev {
+                sort.space_kb = .Some(kb)
+            }
+        } else {
+            sort.space_type = .Some("Disk")
+            sort.space_kb = .Some(kb)
+        }
+        if field_str(wnf.sort_method) is .Some(wm) {
+            if wm.starts_with("external") || sort.method is .None {
+                sort.method = .Some(wm)
             }
         }
-    }
-    pgclot_core.model.NodeDetails {
-        filter: opt_str(n, "Filter"),
-        index_cond: opt_str(n, "Index Cond"),
-        hash_cond: opt_str(n, "Hash Cond"),
-        merge_cond: opt_str(n, "Merge Cond"),
-        join_filter: opt_str(n, "Join Filter"),
-        recheck_cond: opt_str(n, "Recheck Cond"),
-        one_time_filter: opt_str(n, "One-Time Filter"),
-        sort_key: opt_str_array(n, "Sort Key"),
-        group_key: opt_str_array(n, "Group Key"),
-        cache_key: opt_str(n, "Cache Key"),
-        function_call: opt_str(n, "Function Call"),
-        output: opt_str_array(n, "Output"),
-        rows_removed_by_filter: opt_f64(n, "Rows Removed by Filter"),
-        rows_removed_by_join_filter: opt_f64(n, "Rows Removed by Join Filter"),
-        rows_removed_by_index_recheck: opt_f64(n, "Rows Removed by Index Recheck"),
-        sort_method,
-        sort_space_type,
-        sort_space_kb,
-        hash_batches: opt_u64(n, "Hash Batches"),
-        lossy_heap_blocks: opt_u64(n, "Lossy Heap Blocks"),
-        heap_fetches: opt_u64(n, "Heap Fetches"),
-        subplans_removed: opt_u64(n, "Subplans Removed"),
-        join_type: opt_str(n, "Join Type"),
-        strategy: opt_str(n, "Strategy"),
-        scan_direction: opt_str(n, "Scan Direction"),
-        partial_mode: opt_str(n, "Partial Mode"),
+    } else if sort.method is .None && sort.space_type is .None {
+        if field_str(wnf.sort_method) is .Some(wm) {
+            sort.method = .Some(wm)
+            sort.space_type = field_str(wnf.sort_space_type)
+            sort.space_kb = field_u64(wnf.sort_space_used)
+        }
     }
 }
 
-priv fn parse_worker(wn: std.json.DocNode, mut st: ParseState) -> pgclot_core.model.WorkerStats {
-    let buffers = parse_buffers(wn, mut st)
-    let io_timing = parse_io_timing(wn, mut st)
+priv fn details_from(nf: NodeFields, move sort: SortState) -> pgclot_core.model.NodeDetails {
+    pgclot_core.model.NodeDetails {
+        filter: field_str(nf.filter),
+        index_cond: field_str(nf.index_cond),
+        hash_cond: field_str(nf.hash_cond),
+        merge_cond: field_str(nf.merge_cond),
+        join_filter: field_str(nf.join_filter),
+        recheck_cond: field_str(nf.recheck_cond),
+        one_time_filter: field_str(nf.one_time_filter),
+        sort_key: field_str_array(nf.sort_key),
+        group_key: field_str_array(nf.group_key),
+        cache_key: field_str(nf.cache_key),
+        function_call: field_str(nf.function_call),
+        output: field_str_array(nf.output),
+        rows_removed_by_filter: field_f64(nf.rows_removed_by_filter),
+        rows_removed_by_join_filter: field_f64(nf.rows_removed_by_join_filter),
+        rows_removed_by_index_recheck: field_f64(nf.rows_removed_by_index_recheck),
+        sort_method: sort.method,
+        sort_space_type: sort.space_type,
+        sort_space_kb: sort.space_kb,
+        hash_batches: field_u64(nf.hash_batches),
+        lossy_heap_blocks: field_u64(nf.lossy_heap_blocks),
+        heap_fetches: field_u64(nf.heap_fetches),
+        subplans_removed: field_u64(nf.subplans_removed),
+        join_type: field_str(nf.join_type),
+        strategy: field_str(nf.strategy),
+        scan_direction: field_str(nf.scan_direction),
+        partial_mode: field_str(nf.partial_mode),
+    }
+}
+
+priv fn parse_worker(wnf: NodeFields, mut st: ParseState) -> pgclot_core.model.WorkerStats {
+    let buffers = parse_buffers_fields(wnf, mut st)
+    let io_timing = parse_io_timing_fields(wnf, mut st)
     pgclot_core.model.WorkerStats {
-        worker_number: opt_u32(wn, "Worker Number") ?? 0,
-        actual_startup_time: opt_f64(wn, "Actual Startup Time"),
-        actual_total_time: opt_f64(wn, "Actual Total Time"),
-        actual_rows: opt_f64(wn, "Actual Rows"),
-        actual_loops: opt_u64(wn, "Actual Loops"),
+        worker_number: field_u32(wnf.worker_number) ?? 0,
+        actual_startup_time: field_f64(wnf.actual_startup_time),
+        actual_total_time: field_f64(wnf.actual_total_time),
+        actual_rows: field_f64(wnf.actual_rows),
+        actual_loops: field_u64(wnf.actual_loops),
         buffers,
         io_timing,
     }
 }
 
 priv fn parse_workers(
-    n: std.json.DocNode,
+    workers_node: Option<std.json.DocNode>,
     mut st: ParseState,
+    mut sort: SortState,
 ) -> Vec<pgclot_core.model.WorkerStats> fails { pgclot_core.model.CoreError } {
     let out: Vec<pgclot_core.model.WorkerStats> = []
-    let .Some(v) = n.get("Workers") else { return out }
+    let .Some(v) = workers_node else { return out }
     if v.is_null() || !v.is_array() {
         return out
     }
@@ -967,32 +1254,27 @@ priv fn parse_workers(
         if !wn.is_object() {
             fail invalid_msg("worker entry is not an object")
         }
-        out.push(parse_worker(wn, mut st))
+        let wnf = collect_node_fields(wn)
+        apply_worker_sort(wnf, mut sort)
+        out.push(parse_worker(wnf, mut st))
     }
     out
 }
 
-priv fn parse_node(
+priv fn parse_node_self(
     node: std.json.DocNode,
-    depth: u32,
     mut st: ParseState,
-) -> pgclot_core.model.RawNode fails { pgclot_core.model.CoreError } {
-    if depth >= pgclot_core.model.MAX_PLAN_DEPTH {
-        fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_PLAN_DEPTH }
-    }
-    if st.node_count >= pgclot_core.model.MAX_PLAN_NODES {
-        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
-    }
-    st.node_count += 1
-    let raw_node_type = req_str(node, "Node Type")?
-    let parent_relationship = opt_str(node, "Parent Relationship")
-    let subplan_name = opt_str(node, "Subplan Name")
-    let cte_name = opt_str(node, "CTE Name")
-    let relation_name = opt_str(node, "Relation Name")
-    let schema = opt_str(node, "Schema")
-    let alias = opt_str(node, "Alias")
-    let index_name = opt_str(node, "Index Name")
-    let parallel_aware = opt_bool(node, "Parallel Aware") ?? false
+) -> (pgclot_core.model.RawNode, Option<std.json.DocNode>) fails { pgclot_core.model.CoreError } {
+    let nf = collect_node_fields(node)
+    let raw_node_type = req_field_str(nf.node_type)?
+    let parent_relationship = field_str(nf.parent_relationship)
+    let subplan_name = field_str(nf.subplan_name)
+    let cte_name = field_str(nf.cte_name)
+    let relation_name = field_str(nf.relation_name)
+    let schema = field_str(nf.schema)
+    let alias = field_str(nf.alias)
+    let index_name = field_str(nf.index_name)
+    let parallel_aware = field_bool(nf.parallel_aware) ?? false
     let node_type = if raw_node_type.starts_with("Parallel ") {
         parallel_aware = true
         let stripped: str = raw_node_type[9u64..raw_node_type.len()].clone()
@@ -1000,39 +1282,26 @@ priv fn parse_node(
     } else {
         raw_node_type
     }
-    let single_copy = opt_bool(node, "Single Copy") ?? false
-    let startup_cost = opt_f64(node, "Startup Cost") ?? 0.0
-    let total_cost = opt_f64(node, "Total Cost") ?? 0.0
-    let plan_rows = opt_f64(node, "Plan Rows") ?? 0.0
-    let plan_width = opt_u64(node, "Plan Width") ?? 0
-    let actual_startup_time = opt_f64(node, "Actual Startup Time")
-    let actual_total_time = opt_f64(node, "Actual Total Time")
-    let actual_rows = opt_f64(node, "Actual Rows")
-    let actual_loops = opt_u64(node, "Actual Loops")
-    let buffers = parse_buffers(node, mut st)
-    let io_timing = parse_io_timing(node, mut st)
-    let wal = parse_wal(node)
-    let details = parse_details(node)
-    let workers_planned = opt_u32(node, "Workers Planned") ?? 0
-    let workers_launched = opt_u32(node, "Workers Launched") ?? 0
-    let workers = parse_workers(node, mut st)?
+    let single_copy = field_bool(nf.single_copy) ?? false
+    let startup_cost = field_f64(nf.startup_cost) ?? 0.0
+    let total_cost = field_f64(nf.total_cost) ?? 0.0
+    let plan_rows = field_f64(nf.plan_rows) ?? 0.0
+    let plan_width = field_u64(nf.plan_width) ?? 0
+    let actual_startup_time = field_f64(nf.actual_startup_time)
+    let actual_total_time = field_f64(nf.actual_total_time)
+    let actual_rows = field_f64(nf.actual_rows)
+    let actual_loops = field_u64(nf.actual_loops)
+    let buffers = parse_buffers_fields(nf, mut st)
+    let io_timing = parse_io_timing_fields(nf, mut st)
+    let wal = parse_wal_fields(nf)
+    let sort_state = node_sort_state(nf)
+    let workers_planned = field_u32(nf.workers_planned) ?? 0
+    let workers_launched = field_u32(nf.workers_launched) ?? 0
+    let workers = parse_workers(nf.workers, mut st, mut sort_state)?
+    let plans_opt = nf.plans
+    let details = details_from(nf, move sort_state)
     let children: Vec<pgclot_core.model.RawNode> = []
-    let plans_opt = node.get("Plans")
-    if plans_opt is .Some(plans_node) {
-        if plans_node.is_array() {
-            let pit = plans_node.elems()
-            while pit.next(plans_node) is .Some(child) {
-                if !child.is_object() {
-                    fail invalid_msg("Plan element is not an object")
-                }
-                let parsed = parse_node(child, depth + 1, mut st)?
-                children.push(parsed)
-            }
-        } else if !plans_node.is_null() {
-            fail invalid_msg("Plans is not an array")
-        }
-    }
-    pgclot_core.model.RawNode {
+    let raw = pgclot_core.model.RawNode {
         node_type,
         parent_relationship,
         subplan_name,
@@ -1060,6 +1329,57 @@ priv fn parse_node(
         workers,
         plans: children,
     }
+    (raw, plans_opt)
+}
+
+priv fn parse_node_seed(
+    node: std.json.DocNode,
+    depth: u32,
+    mut st: ParseState,
+) -> (std.Box<pgclot_core.model.RawNode>, Option<std.json.DocNode>) fails { pgclot_core.model.CoreError } {
+    if depth >= pgclot_core.model.MAX_PLAN_DEPTH {
+        fail pgclot_core.model.CoreError.DepthLimitExceeded { max_depth: pgclot_core.model.MAX_PLAN_DEPTH }
+    }
+    if st.node_count >= pgclot_core.model.MAX_PLAN_NODES {
+        fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
+    }
+    st.node_count += 1
+    let pair = parse_node_self(node, mut st)?
+    (std.Box.new(pair.0), pair.1)
+}
+
+priv fn append_child_box(
+    mut parent: std.Box<pgclot_core.model.RawNode>,
+    mut child: std.Box<pgclot_core.model.RawNode>,
+) {
+    let child_val = std.Box.take(mut child)
+    let parent_view = std.Box.view_of_mut(mut parent)
+    parent_view[0u64].plans.push(child_val)
+}
+
+priv fn parse_node(
+    node: std.json.DocNode,
+    depth: u32,
+    mut st: ParseState,
+) -> std.Box<pgclot_core.model.RawNode> fails { pgclot_core.model.CoreError } {
+    let seed = parse_node_seed(node, depth, mut st)?
+    let raw_box = seed.0
+    let plans_opt = seed.1
+    if plans_opt is .Some(plans_node) {
+        if plans_node.is_array() {
+            let pit = plans_node.elems()
+            while pit.next(plans_node) is .Some(child) {
+                if !child.is_object() {
+                    fail invalid_msg("Plan element is not an object")
+                }
+                let child_box = parse_node(child, depth + 1u32, mut st)?
+                append_child_box(mut raw_box, mut child_box)
+            }
+        } else if !plans_node.is_null() {
+            fail invalid_msg("Plans is not an array")
+        }
+    }
+    raw_box
 }
 
 priv fn parse_triggers(
@@ -1231,8 +1551,7 @@ pub fn parse_explain_json(
         std.json.Doc.parse_with(json, std.json.ParseOptions { max_depth: 300u64 })?
     } catch {
         e => {
-            let bytes = std.bytes.of_str(json)
-            let loc = e.location(bytes)
+            let loc = e.location(json)
             fail pgclot_core.model.CoreError.InvalidJson {
                 line: loc.line.to_u32(),
                 byte: loc.offset,
@@ -1263,7 +1582,8 @@ pub fn parse_explain_json(
         fail invalid_msg("Plan is not an object")
     }
     let st = ParseState { node_count: 0, has_buffers: false, has_io_timing: false }
-    let root_plan = parse_node(plan_node, 0u32, mut st)?
+    let root_box = parse_node(plan_node, 0u32, mut st)?
+    let root_plan = std.Box.take(mut root_box)
     if !has_wal_keys(plan_node) && has_wal_keys(root_obj) {
         root_plan.wal = parse_wal(root_obj)
     }

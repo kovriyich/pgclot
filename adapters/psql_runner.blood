@@ -1083,7 +1083,6 @@ pub fn run_explain(
     cmd.env = .Some(build_child_env(eff_opts.connect_timeout_sec, password))
 
     let stdin_text = build_explain_stdin(eff_opts, clean_sql)
-    let stdin_vec = std.bytes.of_str(stdin_text)
 
     let sigs = try {
         std.sys.Signals.open([.Int, .Term, .Hup])?
@@ -1112,7 +1111,7 @@ pub fn run_explain(
         stderr: std.bytes.Bytes.new(),
         stderr_truncated: false,
     }
-    let outcome = exchange(mut child, mut st, sigs, stdin_vec.view_of(), eff_opts.max_output_bytes)
+    let outcome = exchange(mut child, mut st, sigs, stdin_text, eff_opts.max_output_bytes)
     match outcome {
         .Eof => {
             let exit: std.Result<std.sys.Exit, std.sys.IoError> = try {

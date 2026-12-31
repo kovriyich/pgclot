@@ -3,26 +3,53 @@ namespace pgclot.adapters.tui.text
 // Shared text-grid helpers for the TUI screens. Every screen builds a `Vec<Line>` (pure data, trivially
 // testable) and `render_lines` paints it into a `tui.View`.
 
-pub const C_DEF: u8    = 0u8   // explicit #f3f1ec/255 dark, #141415/233 light on TC/C256; default() ONLY on C16/Mono
-pub const C_RED: u8    = 1u8   // FG_CRIT (#ff5253 dark [#ff7373/210 on BG_SELECTED] / #c71924 light; C256: 203/124)
-pub const C_GREEN: u8  = 2u8   // FG_OK (#59d8ab dark / #006d52 light; C256: 115/22)
-pub const C_YELLOW: u8 = 3u8   // FG_WARN (#f7d15f dark / #805900 light; C256: 221/58)
-pub const C_BLUE: u8   = 4u8   // FG_INFO (#71bcfe dark / #2358b0 light; C256: 75/25)
-pub const C_CYAN: u8   = 6u8   // FG_TEAL (#5fd4c4 dark / #0a6b61 light; C256: 80/23)
-pub const C_GRAY: u8   = 8u8   // FG_MUTED (#aaacb6 dark / #58585c light; C256: 145/240; C16: Default+DIM)
-pub const C_FAINT: u8  = 9u8   // FG_FAINT (#5a5a62 dark / #9e9b93 light; C256: 240/247; promoted to C_GRAY on tint)
-pub const C_BLOOD: u8  = 10u8  // FG_BLOOD (#ff625f dark / #b71824 light; C256: 203/124; brand/cursor/keys)
-pub const C_SEVERE: u8 = 11u8  // FG_SEVERE (#fda16b dark / #9f440f light; C256: 215/88; high skew/MIXED)
-pub const C_BONE: u8   = 12u8  // FG_BONE (#f3f1ec dark / #141415 light; C256: 255/233; ink on tint)
+@derive(Eq, Copy)
+pub enum Fg {
+    Def,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Cyan,
+    Gray,
+    Faint,
+    Blood,
+    Severe,
+    Bone,
+}
 
-pub const BG_NONE: u8        = 0u8
-pub const BG_SELECTED: u8    = 1u8  // #521d21 dark / #fbdfdc light (C256: 52/224; C16/Mono -> reverse)
-pub const BG_TAB_ACTIVE: u8  = 2u8  // #521d21 dark / #fbdfdc light (C256: 52/224; C16/Mono -> reverse)
-pub const BG_RAISED: u8      = 3u8  // #232326 dark / #efede7 light (C256: 235/255; C16/Mono -> none)
-pub const BG_CRIT_TINT: u8   = 4u8  // #4a0410 dark / #fbdfdc light (C256: 52/224)
-pub const BG_OK_TINT: u8     = 5u8  // #1a3625 dark / #dcf1e2 light (C256: 22/194)
-pub const BG_WARN_TINT: u8   = 6u8  // #3f3009 dark / #fbefc6 light (C256: 58/230)
-pub const BG_SEVERE_TINT: u8 = 7u8  // #41240f dark / #fbe7d7 light (C256: 236/223)
+@derive(Eq, Copy)
+pub enum Bg {
+    None,
+    Selected,
+    TabActive,
+    Raised,
+    CritTint,
+    OkTint,
+    WarnTint,
+    SevereTint,
+}
+
+pub const C_DEF: Fg    = Fg.Def   // explicit #f3f1ec/255 dark, #141415/233 light on TC/C256; default() ONLY on C16/Mono
+pub const C_RED: Fg    = Fg.Red   // FG_CRIT (#ff5253 dark [#ff7373/210 on BG_SELECTED] / #c71924 light; C256: 203/124)
+pub const C_GREEN: Fg  = Fg.Green // FG_OK (#59d8ab dark / #006d52 light; C256: 115/22)
+pub const C_YELLOW: Fg = Fg.Yellow // FG_WARN (#f7d15f dark / #805900 light; C256: 221/58)
+pub const C_BLUE: Fg   = Fg.Blue  // FG_INFO (#71bcfe dark / #2358b0 light; C256: 75/25)
+pub const C_CYAN: Fg   = Fg.Cyan  // FG_TEAL (#5fd4c4 dark / #0a6b61 light; C256: 80/23)
+pub const C_GRAY: Fg   = Fg.Gray  // FG_MUTED (#aaacb6 dark / #58585c light; C256: 145/240; C16: Default+DIM)
+pub const C_FAINT: Fg  = Fg.Faint // FG_FAINT (#5a5a62 dark / #9e9b93 light; C256: 240/247; promoted to C_GRAY on tint)
+pub const C_BLOOD: Fg  = Fg.Blood // FG_BLOOD (#ff625f dark / #b71824 light; C256: 203/124; brand/cursor/keys)
+pub const C_SEVERE: Fg = Fg.Severe // FG_SEVERE (#fda16b dark / #9f440f light; C256: 215/88; high skew/MIXED)
+pub const C_BONE: Fg   = Fg.Bone  // FG_BONE (#f3f1ec dark / #141415 light; C256: 255/233; ink on tint)
+
+pub const BG_NONE: Bg        = Bg.None
+pub const BG_SELECTED: Bg    = Bg.Selected    // #521d21 dark / #fbdfdc light (C256: 52/224; C16/Mono -> reverse)
+pub const BG_TAB_ACTIVE: Bg  = Bg.TabActive   // #521d21 dark / #fbdfdc light (C256: 52/224; C16/Mono -> reverse)
+pub const BG_RAISED: Bg      = Bg.Raised      // #232326 dark / #efede7 light (C256: 235/255; C16/Mono -> none)
+pub const BG_CRIT_TINT: Bg   = Bg.CritTint    // #4a0410 dark / #fbdfdc light (C256: 52/224)
+pub const BG_OK_TINT: Bg     = Bg.OkTint      // #1a3625 dark / #dcf1e2 light (C256: 22/194)
+pub const BG_WARN_TINT: Bg   = Bg.WarnTint    // #3f3009 dark / #fbefc6 light (C256: 58/230)
+pub const BG_SEVERE_TINT: Bg = Bg.SevereTint  // #41240f dark / #fbe7d7 light (C256: 236/223)
 
 @derive(Copy)
 pub enum UiMsg {
@@ -31,8 +58,8 @@ pub enum UiMsg {
 
 @derive(Copy)
 pub struct TextStyle {
-    pub fg: u8,
-    pub bg: u8,
+    pub fg: Fg,
+    pub bg: Bg,
     pub bold: bool,
     pub dim: bool,
     pub underline: bool,
@@ -40,11 +67,10 @@ pub struct TextStyle {
 
 pub struct Seg {
     pub text: str,
-    pub fg: u8,
-    pub bg: u8,
+    pub fg: Fg,
+    pub bg: Bg,
     pub bold: bool,
     pub dim: bool,
-    pub rev: bool,
     pub underline: bool,
 }
 
@@ -63,24 +89,24 @@ pub fn Line.plain(text: str) -> Line {
     l
 }
 
-pub fn Line.add(mut l: Line, text: str, fg: u8) {
-    l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: false, dim: false, rev: false, underline: false })
+pub fn Line.add(mut l: Line, text: str, fg: Fg) {
+    l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: false, dim: false, underline: false })
 }
 
-pub fn Line.add_bold(mut l: Line, text: str, fg: u8) {
-    l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: true, dim: false, rev: false, underline: false })
+pub fn Line.add_bold(mut l: Line, text: str, fg: Fg) {
+    l.segs.push(Seg { text: sanitize(text), fg, bg: BG_NONE, bold: true, dim: false, underline: false })
 }
 
 pub fn Line.add_styled(mut l: Line, text: str, style: TextStyle) {
-    l.segs.push(Seg { text: sanitize(text), fg: style.fg, bg: style.bg, bold: style.bold, dim: style.dim, rev: false, underline: style.underline })
+    l.segs.push(Seg { text: sanitize(text), fg: style.fg, bg: style.bg, bold: style.bold, dim: style.dim, underline: style.underline })
 }
 
-pub fn Line.add_pill(mut l: Line, text: str, fg: u8, bg: u8) {
-    l.segs.push(Seg { text: sanitize(text), fg, bg, bold: true, dim: false, rev: false, underline: false })
+pub fn Line.add_pill(mut l: Line, text: str, fg: Fg, bg: Bg) {
+    l.segs.push(Seg { text: sanitize(text), fg, bg, bold: true, dim: false, underline: false })
 }
 
 pub fn Line.add_dim(mut l: Line, text: str) {
-    l.segs.push(Seg { text: sanitize(text), fg: C_GRAY, bold: false, dim: true, rev: false, bg: BG_NONE, underline: false })
+    l.segs.push(Seg { text: sanitize(text), fg: C_GRAY, bold: false, dim: true, bg: BG_NONE, underline: false })
 }
 
 pub fn Line.width(l: Line) -> u64 {
@@ -107,6 +133,9 @@ pub fn Line.set_selected(mut l: Line) {
 /// Sanitizes untrusted text for single-row terminal display via `terminal.push_sanitized`,
 /// stripping CSI/OSC escape sequences, C0/C1 controls, and BiDi overrides.
 pub fn sanitize(s: str) -> str {
+    if !terminal.has_term_hazard(s) {
+        return s.clone()
+    }
     let buf = std.bytes.Bytes.new()
     terminal.push_sanitized(mut buf, s, false)
     std.text.from_utf8_lossy(buf.view_of())
@@ -128,7 +157,7 @@ pub fn clip(s: str, n: u64) -> str {
     let slen = s.len()
     while pos < slen {
         let next = std.text.next_grapheme(s, pos)
-        let g: str = s[pos..next]
+        let g: view str = s[pos..next]
         let gw = std.text.grapheme_width(g)
         if taken + gw > n {
             break
@@ -189,18 +218,18 @@ pub fn Line.fit(l: Line, width: u64) -> Line {
             let pw = std.text.str_width(piece)
             if pw > 0u64 || piece.len() > 0u64 {
                 used += pw
-                out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, rev: s.rev, underline: s.underline })
+                out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
             }
             break
         }
         let piece = s.text.clone()
         if len > 0u64 || piece.len() > 0u64 {
             used += len
-            out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, rev: s.rev, underline: s.underline })
+            out.segs.push(Seg { text: piece, fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
         }
     }
     if used < width {
-        out.segs.push(Seg { text: repeat(" ", width - used), fg: C_DEF, bg: BG_NONE, bold: false, dim: false, rev: false, underline: false })
+        out.segs.push(Seg { text: repeat(" ", width - used), fg: C_DEF, bg: BG_NONE, bold: false, dim: false, underline: false })
     }
     out
 }
@@ -208,7 +237,7 @@ pub fn Line.fit(l: Line, width: u64) -> Line {
 /// Appends all segments of `b` after `a`.
 pub fn Line.append(mut a: Line, b: Line) {
     for s in b.segs {
-        a.segs.push(Seg { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, rev: s.rev, underline: s.underline })
+        a.segs.push(Seg { text: s.text.clone(), fg: s.fg, bg: s.bg, bold: s.bold, dim: s.dim, underline: s.underline })
     }
 }
 
@@ -259,7 +288,6 @@ pub fn Line.to_ascii(l: Line) -> Line {
             bg: s.bg,
             bold: s.bold,
             dim: s.dim,
-            rev: s.rev,
             underline: s.underline,
         })
     }
@@ -378,7 +406,7 @@ pub fn fmt_skew(f: f64) -> str {
 }
 
 /// Unified skew color tiers across Tree row, Inspector, and Advice table.
-pub fn skew_color(f: f64) -> u8 {
+pub fn skew_color(f: f64) -> Fg {
     if !std.f64.is_finite(f) {
         return C_FAINT
     }
@@ -431,7 +459,7 @@ pub fn wrap_text(s: str, width: u64) -> Vec<str> {
     let slen = clean.len()
     while pos < slen {
         let next = std.text.next_grapheme(clean, pos)
-        let g: str = clean[pos..next]
+        let g: view str = clean[pos..next]
         let is_space = next - pos == 1u64 && clean.byte(pos) == ' '
         if is_space {
             if word_end > word_start {
@@ -598,114 +626,114 @@ priv fn is_light(mode: ui.tokens.Theme) -> bool {
     }
 }
 
-priv fn fg_truecolor(fg: u8, bg: u8, light: bool) -> ui.tokens.PackedColor {
+priv fn fg_truecolor(fg: Fg, bg: Bg, light: bool) -> ui.tokens.PackedColor {
     if light {
         match fg {
-            1u8  => ui.tokens.PackedColor.hex(0xc71924u32), // CRIT
-            2u8  => ui.tokens.PackedColor.hex(0x006d52u32), // OK
-            3u8  => ui.tokens.PackedColor.hex(0x805900u32), // WARN
-            4u8  => ui.tokens.PackedColor.hex(0x2358b0u32), // INFO
-            6u8  => ui.tokens.PackedColor.hex(0x0a6b61u32), // TEAL
-            8u8  => ui.tokens.PackedColor.hex(0x58585cu32), // MUTED
-            9u8  => ui.tokens.PackedColor.hex(0x9e9b93u32), // FAINT
-            10u8 => ui.tokens.PackedColor.hex(0xb71824u32), // BLOOD
-            11u8 => ui.tokens.PackedColor.hex(0x9f440fu32), // SEVERE
-            _    => ui.tokens.PackedColor.hex(0x141415u32), // DEF / BONE
+            .Red => ui.tokens.PackedColor.hex(0xc71924u32), // CRIT
+            .Green => ui.tokens.PackedColor.hex(0x006d52u32), // OK
+            .Yellow => ui.tokens.PackedColor.hex(0x805900u32), // WARN
+            .Blue => ui.tokens.PackedColor.hex(0x2358b0u32), // INFO
+            .Cyan => ui.tokens.PackedColor.hex(0x0a6b61u32), // TEAL
+            .Gray => ui.tokens.PackedColor.hex(0x58585cu32), // MUTED
+            .Faint => ui.tokens.PackedColor.hex(0x9e9b93u32), // FAINT
+            .Blood => ui.tokens.PackedColor.hex(0xb71824u32), // BLOOD
+            .Severe => ui.tokens.PackedColor.hex(0x9f440fu32), // SEVERE
+            .Def | .Bone => ui.tokens.PackedColor.hex(0x141415u32),
         }
     } else {
         match fg {
-            1u8  => if bg == BG_SELECTED { ui.tokens.PackedColor.hex(0xff7373u32) } else { ui.tokens.PackedColor.hex(0xff5253u32) },
-            2u8  => ui.tokens.PackedColor.hex(0x59d8abu32), // OK
-            3u8  => ui.tokens.PackedColor.hex(0xf7d15fu32), // WARN
-            4u8  => ui.tokens.PackedColor.hex(0x71bcfeu32), // INFO
-            6u8  => ui.tokens.PackedColor.hex(0x5fd4c4u32), // TEAL
-            8u8  => ui.tokens.PackedColor.hex(0xaaacb6u32), // MUTED
-            9u8  => ui.tokens.PackedColor.hex(0x5a5a62u32), // FAINT
-            10u8 => ui.tokens.PackedColor.hex(0xff625fu32), // BLOOD
-            11u8 => ui.tokens.PackedColor.hex(0xfda16bu32), // SEVERE
-            _    => ui.tokens.PackedColor.hex(0xf3f1ecu32), // DEF / BONE
+            .Red => if bg == BG_SELECTED { ui.tokens.PackedColor.hex(0xff7373u32) } else { ui.tokens.PackedColor.hex(0xff5253u32) },
+            .Green => ui.tokens.PackedColor.hex(0x59d8abu32), // OK
+            .Yellow => ui.tokens.PackedColor.hex(0xf7d15fu32), // WARN
+            .Blue => ui.tokens.PackedColor.hex(0x71bcfeu32), // INFO
+            .Cyan => ui.tokens.PackedColor.hex(0x5fd4c4u32), // TEAL
+            .Gray => ui.tokens.PackedColor.hex(0xaaacb6u32), // MUTED
+            .Faint => ui.tokens.PackedColor.hex(0x5a5a62u32), // FAINT
+            .Blood => ui.tokens.PackedColor.hex(0xff625fu32), // BLOOD
+            .Severe => ui.tokens.PackedColor.hex(0xfda16bu32), // SEVERE
+            .Def | .Bone => ui.tokens.PackedColor.hex(0xf3f1ecu32),
         }
     }
 }
 
-priv fn bg_truecolor(bg: u8, light: bool) -> ui.tokens.PackedColor {
+priv fn bg_truecolor(bg: Bg, light: bool) -> ui.tokens.PackedColor {
     if light {
         match bg {
-            1u8 => ui.tokens.PackedColor.hex(0xfbdfdcu32), // SELECTED
-            2u8 => ui.tokens.PackedColor.hex(0xfbdfdcu32), // TAB_ACTIVE
-            3u8 => ui.tokens.PackedColor.hex(0xefede7u32), // RAISED
-            4u8 => ui.tokens.PackedColor.hex(0xfbdfdcu32), // CRIT_TINT
-            5u8 => ui.tokens.PackedColor.hex(0xdcf1e2u32), // OK_TINT
-            6u8 => ui.tokens.PackedColor.hex(0xfbefc6u32), // WARN_TINT
-            7u8 => ui.tokens.PackedColor.hex(0xfbe7d7u32), // SEVERE_TINT
-            _   => ui.tokens.PackedColor.default(),
+            .Selected => ui.tokens.PackedColor.hex(0xfbdfdcu32),
+            .TabActive => ui.tokens.PackedColor.hex(0xfbdfdcu32),
+            .Raised => ui.tokens.PackedColor.hex(0xefede7u32),
+            .CritTint => ui.tokens.PackedColor.hex(0xfbdfdcu32),
+            .OkTint => ui.tokens.PackedColor.hex(0xdcf1e2u32),
+            .WarnTint => ui.tokens.PackedColor.hex(0xfbefc6u32),
+            .SevereTint => ui.tokens.PackedColor.hex(0xfbe7d7u32),
+            .None => ui.tokens.PackedColor.default(),
         }
     } else {
         match bg {
-            1u8 => ui.tokens.PackedColor.hex(0x521d21u32), // SELECTED
-            2u8 => ui.tokens.PackedColor.hex(0x521d21u32), // TAB_ACTIVE
-            3u8 => ui.tokens.PackedColor.hex(0x232326u32), // RAISED
-            4u8 => ui.tokens.PackedColor.hex(0x4a0410u32), // CRIT_TINT
-            5u8 => ui.tokens.PackedColor.hex(0x1a3625u32), // OK_TINT
-            6u8 => ui.tokens.PackedColor.hex(0x3f3009u32), // WARN_TINT
-            7u8 => ui.tokens.PackedColor.hex(0x41240fu32), // SEVERE_TINT
-            _   => ui.tokens.PackedColor.default(),
+            .Selected => ui.tokens.PackedColor.hex(0x521d21u32),
+            .TabActive => ui.tokens.PackedColor.hex(0x521d21u32),
+            .Raised => ui.tokens.PackedColor.hex(0x232326u32),
+            .CritTint => ui.tokens.PackedColor.hex(0x4a0410u32),
+            .OkTint => ui.tokens.PackedColor.hex(0x1a3625u32),
+            .WarnTint => ui.tokens.PackedColor.hex(0x3f3009u32),
+            .SevereTint => ui.tokens.PackedColor.hex(0x41240fu32),
+            .None => ui.tokens.PackedColor.default(),
         }
     }
 }
 
-priv fn fg_c256(fg: u8, bg: u8, light: bool) -> ui.tokens.PackedColor {
+priv fn fg_c256(fg: Fg, bg: Bg, light: bool) -> ui.tokens.PackedColor {
     if light {
         match fg {
-            1u8  => ui.tokens.PackedColor.palette(124u8),
-            2u8  => ui.tokens.PackedColor.palette(22u8),
-            3u8  => ui.tokens.PackedColor.palette(58u8),
-            4u8  => ui.tokens.PackedColor.palette(25u8),
-            6u8  => ui.tokens.PackedColor.palette(23u8),
-            8u8  => ui.tokens.PackedColor.palette(240u8),
-            9u8  => ui.tokens.PackedColor.palette(247u8),
-            10u8 => ui.tokens.PackedColor.palette(124u8),
-            11u8 => ui.tokens.PackedColor.palette(88u8),
-            _    => ui.tokens.PackedColor.palette(233u8),
+            .Red => ui.tokens.PackedColor.palette(124u8),
+            .Green => ui.tokens.PackedColor.palette(22u8),
+            .Yellow => ui.tokens.PackedColor.palette(58u8),
+            .Blue => ui.tokens.PackedColor.palette(25u8),
+            .Cyan => ui.tokens.PackedColor.palette(23u8),
+            .Gray => ui.tokens.PackedColor.palette(240u8),
+            .Faint => ui.tokens.PackedColor.palette(247u8),
+            .Blood => ui.tokens.PackedColor.palette(124u8),
+            .Severe => ui.tokens.PackedColor.palette(88u8),
+            .Def | .Bone => ui.tokens.PackedColor.palette(233u8),
         }
     } else {
         match fg {
-            1u8  => if bg == BG_SELECTED { ui.tokens.PackedColor.palette(210u8) } else { ui.tokens.PackedColor.palette(203u8) },
-            2u8  => ui.tokens.PackedColor.palette(115u8),
-            3u8  => ui.tokens.PackedColor.palette(221u8),
-            4u8  => ui.tokens.PackedColor.palette(75u8),
-            6u8  => ui.tokens.PackedColor.palette(80u8),
-            8u8  => ui.tokens.PackedColor.palette(145u8),
-            9u8  => ui.tokens.PackedColor.palette(240u8),
-            10u8 => ui.tokens.PackedColor.palette(203u8),
-            11u8 => ui.tokens.PackedColor.palette(215u8),
-            _    => ui.tokens.PackedColor.palette(255u8),
+            .Red => if bg == BG_SELECTED { ui.tokens.PackedColor.palette(210u8) } else { ui.tokens.PackedColor.palette(203u8) },
+            .Green => ui.tokens.PackedColor.palette(115u8),
+            .Yellow => ui.tokens.PackedColor.palette(221u8),
+            .Blue => ui.tokens.PackedColor.palette(75u8),
+            .Cyan => ui.tokens.PackedColor.palette(80u8),
+            .Gray => ui.tokens.PackedColor.palette(145u8),
+            .Faint => ui.tokens.PackedColor.palette(240u8),
+            .Blood => ui.tokens.PackedColor.palette(203u8),
+            .Severe => ui.tokens.PackedColor.palette(215u8),
+            .Def | .Bone => ui.tokens.PackedColor.palette(255u8),
         }
     }
 }
 
-priv fn bg_c256(bg: u8, light: bool) -> ui.tokens.PackedColor {
+priv fn bg_c256(bg: Bg, light: bool) -> ui.tokens.PackedColor {
     if light {
         match bg {
-            1u8 => ui.tokens.PackedColor.palette(224u8),
-            2u8 => ui.tokens.PackedColor.palette(224u8),
-            3u8 => ui.tokens.PackedColor.palette(255u8),
-            4u8 => ui.tokens.PackedColor.palette(224u8),
-            5u8 => ui.tokens.PackedColor.palette(194u8),
-            6u8 => ui.tokens.PackedColor.palette(230u8),
-            7u8 => ui.tokens.PackedColor.palette(223u8),
-            _   => ui.tokens.PackedColor.default(),
+            .Selected => ui.tokens.PackedColor.palette(224u8),
+            .TabActive => ui.tokens.PackedColor.palette(224u8),
+            .Raised => ui.tokens.PackedColor.palette(255u8),
+            .CritTint => ui.tokens.PackedColor.palette(224u8),
+            .OkTint => ui.tokens.PackedColor.palette(194u8),
+            .WarnTint => ui.tokens.PackedColor.palette(230u8),
+            .SevereTint => ui.tokens.PackedColor.palette(223u8),
+            .None => ui.tokens.PackedColor.default(),
         }
     } else {
         match bg {
-            1u8 => ui.tokens.PackedColor.palette(52u8),
-            2u8 => ui.tokens.PackedColor.palette(52u8),
-            3u8 => ui.tokens.PackedColor.palette(235u8),
-            4u8 => ui.tokens.PackedColor.palette(52u8),
-            5u8 => ui.tokens.PackedColor.palette(22u8),
-            6u8 => ui.tokens.PackedColor.palette(58u8),
-            7u8 => ui.tokens.PackedColor.palette(236u8),
-            _   => ui.tokens.PackedColor.default(),
+            .Selected => ui.tokens.PackedColor.palette(52u8),
+            .TabActive => ui.tokens.PackedColor.palette(52u8),
+            .Raised => ui.tokens.PackedColor.palette(235u8),
+            .CritTint => ui.tokens.PackedColor.palette(52u8),
+            .OkTint => ui.tokens.PackedColor.palette(22u8),
+            .WarnTint => ui.tokens.PackedColor.palette(58u8),
+            .SevereTint => ui.tokens.PackedColor.palette(236u8),
+            .None => ui.tokens.PackedColor.default(),
         }
     }
 }
@@ -723,7 +751,7 @@ priv fn resolve_seg(mode: ui.tokens.Theme, depth: std.sys.ColorDepth, sg: Seg) -
             background: bg_truecolor(sg.bg, light),
             bold: sg.bold,
             dim: sg.dim && sg.bg == BG_NONE,
-            reverse: sg.rev,
+            reverse: false,
             underline: sg.underline,
         },
         .C256 => tui.TextOptions {
@@ -731,22 +759,22 @@ priv fn resolve_seg(mode: ui.tokens.Theme, depth: std.sys.ColorDepth, sg: Seg) -
             background: bg_c256(sg.bg, light),
             bold: sg.bold,
             dim: sg.dim && sg.bg == BG_NONE,
-            reverse: sg.rev,
+            reverse: false,
             underline: sg.underline,
         },
         .C16 => {
             let fg_c16 = match eff_fg {
-                1u8  => ui.tokens.PackedColor.ansi(1u8),
-                2u8  => ui.tokens.PackedColor.ansi(2u8),
-                3u8  => ui.tokens.PackedColor.ansi(3u8),
-                4u8  => ui.tokens.PackedColor.ansi(4u8),
-                6u8  => ui.tokens.PackedColor.ansi(6u8),
-                10u8 => ui.tokens.PackedColor.ansi(1u8),
-                11u8 => ui.tokens.PackedColor.ansi(3u8),
-                _    => ui.tokens.PackedColor.default(),
+                .Red => ui.tokens.PackedColor.ansi(1u8),
+                .Green => ui.tokens.PackedColor.ansi(2u8),
+                .Yellow => ui.tokens.PackedColor.ansi(3u8),
+                .Blue => ui.tokens.PackedColor.ansi(4u8),
+                .Cyan => ui.tokens.PackedColor.ansi(6u8),
+                .Blood => ui.tokens.PackedColor.ansi(1u8),
+                .Severe => ui.tokens.PackedColor.ansi(3u8),
+                .Def | .Gray | .Faint | .Bone => ui.tokens.PackedColor.default(),
             }
             let dim_c16 = sg.dim || eff_fg == C_GRAY || eff_fg == C_FAINT
-            let rev_c16 = sg.rev || sg.bg == BG_SELECTED || sg.bg == BG_TAB_ACTIVE
+            let rev_c16 = sg.bg == BG_SELECTED || sg.bg == BG_TAB_ACTIVE
             tui.TextOptions {
                 foreground: fg_c16,
                 background: ui.tokens.PackedColor.default(),
@@ -758,7 +786,7 @@ priv fn resolve_seg(mode: ui.tokens.Theme, depth: std.sys.ColorDepth, sg: Seg) -
         },
         _ => {
             // Mono / NO_COLOR: strictly attribute-only (zero color escapes)
-            let rev_mono = sg.rev || sg.bg == BG_SELECTED || sg.bg == BG_TAB_ACTIVE
+            let rev_mono = sg.bg == BG_SELECTED || sg.bg == BG_TAB_ACTIVE
             let dim_mono = sg.dim || eff_fg == C_FAINT
             tui.TextOptions {
                 foreground: ui.tokens.PackedColor.default(),

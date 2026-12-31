@@ -771,10 +771,6 @@ pub fn delete_ids_batched(mut db: bsqlite.Database, table: str, col: str, ids: V
     total
 }
 
-pub fn live_bytes(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { StoreError } {
-    let rs = query_sql(mut db, "SELECT COALESCE(SUM(OCTET_LENGTH(raw_input)), 0) FROM runs")?
-    cell_i64(rs, 0u64, 0u64)
-}
 
 pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     // 1. Fail-fast validation before any write.

@@ -466,14 +466,29 @@ priv fn fetch_tags_for_runs(
         }
         sql.push(") ORDER BY run_id ASC, tag ASC")
         let rs = pgclot.adapters.store_bsqlite.query_p(mut db, sql, params)?
+        // Rows arrive ordered by run_id, so accumulate one run's tags and insert once.
+        let cur_id = 0i64
+        let cur_tags: Vec<str> = []
+        let have_cur = false
         let r = 0u64
         while r < rs.len() {
             let rid = pgclot.adapters.store_bsqlite.cell_i64(rs, r, 0u64)
             let tag = pgclot.adapters.store_bsqlite.cell_str(rs, r, 1u64)
-            let list = map.get_cloned(rid) ?? []
-            list.push(tag)
-            map.insert(move rid, move list)
+            if have_cur && rid == cur_id {
+                cur_tags.push(tag)
+            } else {
+                if have_cur {
+                    map.insert(cur_id, move cur_tags)
+                }
+                cur_id = rid
+                cur_tags = []
+                cur_tags.push(tag)
+                have_cur = true
+            }
             r += 1u64
+        }
+        if have_cur {
+            map.insert(cur_id, move cur_tags)
         }
         offset = end
     }
@@ -559,16 +574,8 @@ pub fn list_runs_at_path(
         let empty: Vec<RunSummaryRow> = []
         return empty
     }
-    let res: std.Result<Vec<RunSummaryRow>, pgclot.adapters.store_bsqlite.StoreError> = try {
-        std.Result.Ok(list_runs(mut store, filter)?)
-    } catch {
-        e => std.Result.Err(e),
-    }
-    pgclot.adapters.store_bsqlite.Store.close(move store)
-    match res {
-        .Ok(rows) => rows,
-        .Err(e) => fail e,
-    }
+    defer pgclot.adapters.store_bsqlite.Store.close(move store)
+    list_runs(mut store, filter)?
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -718,24 +725,28 @@ pub fn prune_history(
             }
             let victim_ids: Vec<i64> = []
             let deleted_bytes = 0i64
+            let total_live = 0i64
             i = 0u64
             while i < n {
+                let raw_len = pgclot.adapters.store_bsqlite.cell_i64(cand, i, 2u64)
+                total_live += raw_len
                 if marked[i] {
                     victim_ids.push(pgclot.adapters.store_bsqlite.cell_i64(cand, i, 0u64))
-                    deleted_bytes += pgclot.adapters.store_bsqlite.cell_i64(cand, i, 2u64)
+                    deleted_bytes += raw_len
                 }
                 i += 1u64
             }
             let deleted_runs = victim_ids.len().to_i64()
             let deleted_tags = 0i64
+            let deleted_queries = 0i64
             if victim_ids.len() > 0u64 {
                 let _ = pgclot.adapters.store_bsqlite.delete_ids_batched(mut db, "runs", "id", victim_ids)?
                 if include_tagged {
                     deleted_tags = pgclot.adapters.store_bsqlite.delete_ids_batched(mut db, "tags", "run_id", victim_ids)?
                 }
+                deleted_queries = pgclot.adapters.store_bsqlite.exec_sql(mut db, "DELETE FROM queries WHERE fingerprint NOT IN (SELECT DISTINCT query_fingerprint FROM runs)")?
             }
-            let deleted_queries = pgclot.adapters.store_bsqlite.exec_sql(mut db, "DELETE FROM queries WHERE fingerprint NOT IN (SELECT DISTINCT query_fingerprint FROM runs)")?
-            let remaining = pgclot.adapters.store_bsqlite.live_bytes(mut db)?
+            let remaining = total_live - deleted_bytes
             let warnings: Vec<str> = []
             if max_mb is .Some(m) {
                 if !include_tagged && remaining > m * pgclot.adapters.store_bsqlite.BYTES_PER_MIB {

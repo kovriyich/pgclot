@@ -1880,7 +1880,7 @@ priv fn fill_and_close(
         if (st.mode & 0o077u16) != 0u16 || (st.mode & 0o400u16) == 0u16 {
             Option<HtmlExportError>.Some(HtmlExportError.PermissionMismatch { path: path.clone(), mode: st.mode })
         } else {
-            std.sys.Fs.write_all(fd, std.bytes.of_str(html).view_of())?
+            std.sys.Fs.write_all(fd, html)?
             Option<HtmlExportError>.None
         }
     } catch {
