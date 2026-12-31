@@ -27,7 +27,16 @@ priv fn finish(move outcome: pgclot.adapters.cli_commands.CommandOutcome) -> u8 
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-        let outcome = pgclot.adapters.cli.run(std.os.args())
-        finish(move outcome)
+        try {
+            let sigpipe = std.sys.ignore_sigpipe_scoped()?
+            defer std.sys.SigpipeGuard.restore(move sigpipe)
+            let outcome = pgclot.adapters.cli.run(std.os.args())
+            finish(move outcome)
+        } catch {
+            std.os.Errno { .. } => {
+                let outcome = pgclot.adapters.cli.run(std.os.args())
+                finish(move outcome)
+            },
+        }
     }
 }

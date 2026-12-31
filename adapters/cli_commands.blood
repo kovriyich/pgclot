@@ -1446,7 +1446,19 @@ pub fn render_runs_table(
             clean_tags.push(sanitize_cell(t, opts.ascii))
         }
         let tags_full = std.text.join(clean_tags, ",")
-        let tags = if tags_full.len() > 19u64 { "${tags_full[0u64..16u64]}..." } else { tags_full }
+        let tags = if std.text.char_count(tags_full) > 19u64 {
+            let short = ""
+            let taken = 0u64
+            for ch in tags_full.chars() {
+                if taken >= 16u64 { break }
+                short.push_char(ch)
+                taken += 1u64
+            }
+            short.push("...")
+            short
+        } else {
+            tags_full
+        }
         let label = sanitize_cell(r.label, opts.ascii)
         let crit_raw = pad("${r.critical_advice_count}", 6u64)
         let crit_cell = if r.critical_advice_count > 0i64 {

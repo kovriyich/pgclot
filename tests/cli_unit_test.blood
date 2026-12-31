@@ -122,6 +122,23 @@ test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP,
     assert colored.contains("\x1b[31m")
 }
 
+test "render_runs_table truncates long multi-byte tags by characters, not bytes (Package A)" {
+    let long_tag = "aтег-из-кириллицы-длинный"
+    let rows: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = [
+        mk_row(1i64, "946a90069b34a80b", "label", [long_tag], 0i64),
+    ]
+    let out = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+    assert out.contains("aтег-из-кириллиц...")
+    assert !out.contains("длинный")
+
+    let exact = "тег-из-кириллицы-xx"
+    let rows2: Vec<pgclot.adapters.store_bsqlite_ops.RunSummaryRow> = [
+        mk_row(2i64, "946a90069b34a80b", "label", [exact.clone()], 0i64),
+    ]
+    let out2 = pgclot.adapters.cli_commands.render_runs_table(rows2, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
+    assert out2.contains(exact)
+}
+
 test "detect_git_rev_from handles loose refs, detached HEAD, worktree .git files, and packed-refs (Medium #11)" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("pgclot-gitrev-")?

@@ -1391,3 +1391,36 @@ Execution Time: 1.234 ms
         assert mode_of("${reject_out}/args").is_none()
     }
 }
+
+test "int: main ignores SIGPIPE for stdout and stderr (Package A)" {
+    provide { std.sys.Host } {
+        let bin = resolve_bin()
+        let py = r##"
+import os, subprocess, sys
+bin_path, fixture, open_fixture = sys.argv[1], sys.argv[2], sys.argv[3]
+
+r1, w1 = os.pipe()
+os.close(r1)
+p = subprocess.Popen([bin_path, "analyze", fixture, "--format", "json"], stdin=subprocess.DEVNULL, stdout=w1, stderr=subprocess.PIPE)
+os.close(w1)
+err = p.stderr.read()
+rc = p.wait(timeout=30)
+assert rc == 0, f"analyze with closed stdout: rc={rc}, stderr={err!r}"
+
+r2, w2 = os.pipe()
+os.close(r2)
+p2 = subprocess.Popen([bin_path, "open", open_fixture], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=w2)
+os.close(w2)
+out = p2.stdout.read()
+rc2 = p2.wait(timeout=30)
+assert rc2 == 2, f"open with closed stderr: rc={rc2}, stdout={out!r}"
+print("OK")
+"##
+        let r = run_py(py, [bin, "tests/fixtures/07_partitions_250_nodes.json", "tests/fixtures/01_simple_seq_vs_idx.json"])?
+        if r.code != 0i32 {
+            std.sys.Stdio.eprintln("sigpipe stderr: ${r.stderr}")
+        }
+        assert r.code == 0i32
+        assert std.text.contains(r.stdout, "OK")
+    }
+}
