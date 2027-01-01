@@ -1,6 +1,6 @@
 Package {
     name: "pgclot"
-    version: "2.0.1"
+    version: "2.0.2"
     entry: "pgclot.main"
     caps: [.Stdio, .Fs, .Env, .Clock, .Process]
     ffi: Ffi {}

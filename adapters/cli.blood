@@ -8,7 +8,7 @@ namespace pgclot.adapters.cli
 // "explicitly passed" state matters (`--max-*-regression`) are `Option<f64>`: `None` means the
 // user did not pass the flag, so no default can masquerade as an explicit value.
 
-pub const VERSION_TEXT: str = "pgclot 2.0.1"
+pub const VERSION_TEXT: str = "pgclot 2.0.2"
 
 pub const ROOT_HELP: str = "pgclot - PostgreSQL EXPLAIN plan analyzer\n\nUsage:\n  pgclot [FILE]\n  pgclot <command> [options]\n\nCommands:\n  analyze   Analyze an EXPLAIN plan (FORMAT JSON or plain text)\n  run       Run EXPLAIN through psql and analyze it\n  diff      Compare two plans (supports --ci gating)\n  open      Open a plan or a diff in the TUI\n  history   Manage saved runs (save/list/show/diff/tag/prune)\n  export    Export a plan or a diff as html, md or json\n\nOptions:\n  -h, --help     Print help\n  -V, --version  Print version\n\nExit codes: 0 ok, 1 CI gate failed, 2 invalid input or flags."
 
@@ -173,7 +173,7 @@ pub enum HistoryCmd {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "pgclot", about: "Analyze, diff, and CI-gate PostgreSQL EXPLAIN plans", version: "pgclot 2.0.1")
+@cli.Command(name: "pgclot", about: "Analyze, diff, and CI-gate PostgreSQL EXPLAIN plans", version: "pgclot 2.0.2")
 pub enum PgclotCmd {
     @cli.Command(help: "Analyze an EXPLAIN plan (FORMAT JSON or plain text)")
     Analyze {
