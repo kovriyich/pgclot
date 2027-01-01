@@ -319,30 +319,19 @@ pub fn chmod_nofollow(p: str, mode: u32) needs { std.sys.Fs } fails { StoreError
     } catch {
         e => fail io_err(e),
     }
-    let res: std.Result<std.sys.Stat, StoreError> = try {
-        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
     } catch {
-        e => std.Result.Err(io_err(e)),
+        e => fail io_err(e),
     }
-    let chres: std.Result<(), StoreError> = match res {
-        .Err(e) => std.Result.Err(e),
-        .Ok(st) => {
-            if !(st.kind is .File) {
-                std.Result.Err(StoreError.Io { message: "'${p}' is not a regular file" })
-            } else {
-                try {
-                    std.sys.set_file_mode(fd, mode)?
-                    std.Result.Ok(())
-                } catch {
-                    e => std.Result.Err(io_err(e)),
-                }
-            }
-        },
+    if !(st.kind is .File) {
+        fail StoreError.Io { message: "'${p}' is not a regular file" }
     }
-    std.sys.Fs.close_quiet(move fd)
-    match chres {
-        .Ok(_) => (),
-        .Err(e) => fail e.clone(),
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        e => fail io_err(e),
     }
 }
 
@@ -352,30 +341,19 @@ priv fn chmod_dir_nofollow(p: str, mode: u32) needs { std.sys.Fs } fails { Store
     } catch {
         e => fail io_err(e),
     }
-    let res: std.Result<std.sys.Stat, StoreError> = try {
-        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
     } catch {
-        e => std.Result.Err(io_err(e)),
+        e => fail io_err(e),
     }
-    let chres: std.Result<(), StoreError> = match res {
-        .Err(e) => std.Result.Err(e),
-        .Ok(st) => {
-            if !(st.kind is .Dir) {
-                std.Result.Err(StoreError.Io { message: "'${p}' is not a directory" })
-            } else {
-                try {
-                    std.sys.set_file_mode(fd, mode)?
-                    std.Result.Ok(())
-                } catch {
-                    e => std.Result.Err(io_err(e)),
-                }
-            }
-        },
+    if !(st.kind is .Dir) {
+        fail StoreError.Io { message: "'${p}' is not a directory" }
     }
-    std.sys.Fs.close_quiet(move fd)
-    match chres {
-        .Ok(_) => (),
-        .Err(e) => fail e.clone(),
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        e => fail io_err(e),
     }
 }
 
@@ -560,48 +538,26 @@ pub fn lock_exclusive(dir: str) -> LockGuard needs { std.sys.Fs, std.sys.Clock }
     } catch {
         e => fail io_err(e),
     }
-    let st_res: std.Result<std.sys.Stat, StoreError> = try {
-        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
     } catch {
-        e => std.Result.Err(io_err(e)),
+        e => fail io_err(e),
     }
-    let prep: std.Result<(), StoreError> = match st_res {
-        .Err(e) => std.Result.Err(e),
-        .Ok(st) => {
-            if !(st.kind is .File) {
-                std.Result.Err(StoreError.Io { message: "'${lp}' is not a regular file" })
-            } else if (st.mode & 0o777u16) != 0o600u16 {
-                try {
-                    std.sys.set_file_mode(fd, 0o600u32)?
-                    std.Result.Ok(())
-                } catch {
-                    e => std.Result.Err(io_err(e)),
-                }
-            } else {
-                std.Result.Ok(())
-            }
-        },
+    if !(st.kind is .File) {
+        fail StoreError.Io { message: "'${lp}' is not a regular file" }
     }
-    if prep is .Err(e) {
-        std.sys.Fs.close_quiet(move fd)
-        fail e
+    if (st.mode & 0o777u16) != 0o600u16 {
+        try {
+            std.sys.set_file_mode(fd, 0o600u32)?
+        } catch {
+            e => fail io_err(e),
+        }
     }
-    let locked: std.Result<bool, StoreError> = try {
-        std.Result.Ok(acquire_flock_with_backoff(fd, std.os.FlockMode.ExclusiveNonBlocking, lp)?)
-    } catch {
-        e => std.Result.Err(e),
+    if !acquire_flock_with_backoff(fd, std.os.FlockMode.ExclusiveNonBlocking, lp)? {
+        fail StoreError.BusyTimeout { message: "history store '${dir}' is busy (lock timeout)" }
     }
-    match locked {
-        .Ok(true) => LockGuard { fd: fd },
-        .Ok(false) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail StoreError.BusyTimeout { message: "history store '${dir}' is busy (lock timeout)" }
-        },
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail e.clone()
-        },
-    }
+    LockGuard { fd: fd }
 }
 
 // Acquires a shared lock without creating `.lock`. Returns `.None` if `.lock` does not exist
@@ -626,41 +582,19 @@ pub fn lock_shared_opt(dir: str) -> Option<LockGuard> needs { std.sys.Fs, std.sy
             fail io_err(e)
         },
     }
-    let st_res: std.Result<std.sys.Stat, StoreError> = try {
-        std.Result.Ok(std.sys.Fs.stat_fd(fd)?)
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
     } catch {
-        e => std.Result.Err(io_err(e)),
+        e => fail io_err(e),
     }
-    let check: std.Result<(), StoreError> = match st_res {
-        .Err(e) => std.Result.Err(e),
-        .Ok(st) => {
-            if !(st.kind is .File) {
-                std.Result.Err(StoreError.Io { message: "'${lp}' is not a regular file" })
-            } else {
-                std.Result.Ok(())
-            }
-        },
+    if !(st.kind is .File) {
+        fail StoreError.Io { message: "'${lp}' is not a regular file" }
     }
-    if check is .Err(e) {
-        std.sys.Fs.close_quiet(move fd)
-        fail e
+    if !acquire_flock_with_backoff(fd, std.os.FlockMode.SharedNonBlocking, lp)? {
+        fail StoreError.BusyTimeout { message: "history store '${dir}' is busy (shared lock timeout)" }
     }
-    let locked: std.Result<bool, StoreError> = try {
-        std.Result.Ok(acquire_flock_with_backoff(fd, std.os.FlockMode.SharedNonBlocking, lp)?)
-    } catch {
-        e => std.Result.Err(e),
-    }
-    match locked {
-        .Ok(true) => .Some(LockGuard { fd: fd }),
-        .Ok(false) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail StoreError.BusyTimeout { message: "history store '${dir}' is busy (shared lock timeout)" }
-        },
-        .Err(e) => {
-            std.sys.Fs.close_quiet(move fd)
-            fail e.clone()
-        },
-    }
+    .Some(LockGuard { fd: fd })
 }
 
 pub fn unlock_opt(move g: Option<LockGuard>) needs { std.sys.Fs } {
@@ -1377,6 +1311,12 @@ pub fn write_index(dir: str, idx: Index) needs { std.sys.Fs } fails { StoreError
 // Store lifecycle
 // ---------------------------------------------------------------------------------------------
 
+priv fn store_from_cache(dir: str, st_key: IndexStatKey, move idx: Index) -> Store {
+    let cs: Option<IndexStatKey> = if st_key.inode != 0u64 { .Some(st_key) } else { .None }
+    let ci: Option<Index> = if st_key.inode != 0u64 { .Some(idx) } else { .None }
+    Store { dir: dir.clone(), cached_stat: cs, cached_index: ci }
+}
+
 pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     let dir = strip_trailing_slashes(path)
     ensure_strict_dir_0700(dir)?
@@ -1397,63 +1337,38 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Clock } fails 
     }
     if fast_ok {
         let g = lock_shared_opt(dir)?
-        let res: std.Result<(IndexStatKey, Index), StoreError> = try {
-            std.Result.Ok(read_index_with_stat(dir, INDEX_MAX_BYTES)?)
-        } catch {
-            e => std.Result.Err(e),
-        }
-        unlock_opt(move g)
-        match res {
-            .Ok((st_key, idx)) => {
-                let cs: Option<IndexStatKey> = if st_key.inode != 0u64 { .Some(st_key) } else { .None }
-                let ci: Option<Index> = if st_key.inode != 0u64 { .Some(idx) } else { .None }
-                return Store { dir: dir, cached_stat: cs, cached_index: ci }
-            },
-            .Err(e) => fail e,
-        }
+        defer unlock_opt(move g)
+        let (st_key, idx) = read_index_with_stat(dir, INDEX_MAX_BYTES)?
+        return store_from_cache(dir, st_key, move idx)
     }
 
     let guard = lock_exclusive(dir)?
-    let init_res: std.Result<(Option<IndexStatKey>, Option<Index>), StoreError> = try {
-        let st = lstat_opt(ip)?
-        if st is .Some(s) {
-            if s.kind is .Symlink {
-                fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
-            }
-            if !(s.kind is .File) {
-                fail StoreError.Io { message: "'${ip}' is not a regular file" }
-            }
-            if (s.mode & 0o777u16) != 0o600u16 {
-                chmod_nofollow(ip, 0o600u32)?
-            }
-            let (st_key, idx) = read_index_with_stat(dir, INDEX_MAX_BYTES)?
-            if st_key.inode != 0u64 {
-                std.Result.Ok((.Some(st_key), .Some(idx)))
-            } else {
-                std.Result.Ok((.None, .None))
-            }
-        } else {
-            let empty = empty_index()
-            write_index(dir, empty)?
-            let st_after = lstat_opt(ip)?
-            if st_after is .Some(sa) {
-                if sa.kind is .File && sa.inode != 0u64 {
-                    std.Result.Ok((.Some(stat_key_of(sa)), .Some(empty)))
-                } else {
-                    std.Result.Ok((.None, .None))
-                }
-            } else {
-                std.Result.Ok((.None, .None))
-            }
+    defer LockGuard.unlock(move guard)
+    let st = lstat_opt(ip)?
+    if st is .Some(s) {
+        if s.kind is .Symlink {
+            fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
         }
-    } catch {
-        e => std.Result.Err(e),
+        if !(s.kind is .File) {
+            fail StoreError.Io { message: "'${ip}' is not a regular file" }
+        }
+        if (s.mode & 0o777u16) != 0o600u16 {
+            chmod_nofollow(ip, 0o600u32)?
+        }
+        let (st_key, idx) = read_index_with_stat(dir, INDEX_MAX_BYTES)?
+        return store_from_cache(dir, st_key, move idx)
     }
-    LockGuard.unlock(move guard)
-    match init_res {
-        .Ok((cs, ci)) => Store { dir: dir, cached_stat: cs, cached_index: ci },
-        .Err(e) => fail e.clone(),
+    let empty = empty_index()
+    write_index(dir, empty)?
+    let st_after = lstat_opt(ip)?
+    if st_after is .Some(sa) {
+        if sa.kind is .File && sa.inode != 0u64 {
+            let cs: Option<IndexStatKey> = .Some(stat_key_of(sa))
+            let ci: Option<Index> = .Some(empty)
+            return Store { dir: dir, cached_stat: cs, cached_index: ci }
+        }
     }
+    Store { dir: dir, cached_stat: .None, cached_index: .None }
 }
 
 // Opens an existing history directory without creating files or changing permissions,
@@ -1470,50 +1385,37 @@ pub fn Store.open_existing_with_limit(path: str, max_index_bytes: u64) -> Option
     }
 
     let g = lock_shared_opt(dir)?
-    let res: std.Result<Option<(IndexStatKey, Index)>, StoreError> = try {
-        // Check `index.json` BEFORE `blobs/`: cold `Store.open` always creates `blobs/` before
-        // publishing `index.json`, so observing `index.json` guarantees `blobs/` already exists
-        // even when `.lock` did not exist yet (`g` is `.None`).
-        let ip = index_path_of(dir)
-        let ist = lstat_opt(ip)?
-        let blobs = blobs_dir_of(dir)
-        let blobs_st = lstat_opt(blobs)?
-        if blobs_st is .Some(bs) {
-            if bs.kind is .Symlink {
-                fail StoreError.Io { message: "refusing to use symlink '${blobs}' as blobs directory" }
-            }
-            if !(bs.kind is .Dir) {
-                fail StoreError.Io { message: "'${blobs}' exists and is not a directory" }
-            }
+    defer unlock_opt(move g)
+    // Check `index.json` BEFORE `blobs/`: cold `Store.open` always creates `blobs/` before
+    // publishing `index.json`, so observing `index.json` guarantees `blobs/` already exists
+    // even when `.lock` did not exist yet (`g` is `.None`).
+    let ip = index_path_of(dir)
+    let ist = lstat_opt(ip)?
+    let blobs = blobs_dir_of(dir)
+    let blobs_st = lstat_opt(blobs)?
+    if blobs_st is .Some(bs) {
+        if bs.kind is .Symlink {
+            fail StoreError.Io { message: "refusing to use symlink '${blobs}' as blobs directory" }
         }
-        match ist {
-            .None => std.Result.Ok(.None),
-            .Some(is) => {
-                if is.kind is .Symlink {
-                    fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
-                }
-                if !(is.kind is .File) {
-                    fail StoreError.Io { message: "'${ip}' is not a regular file" }
-                }
-                if blobs_st.is_none() {
-                    fail corrupt("blobs directory '${blobs}' is missing")
-                }
-                let pair = read_index_with_stat(dir, max_index_bytes)?
-                std.Result.Ok(.Some(pair))
-            },
+        if !(bs.kind is .Dir) {
+            fail StoreError.Io { message: "'${blobs}' exists and is not a directory" }
         }
-    } catch {
-        e => std.Result.Err(e),
     }
-    unlock_opt(move g)
-    match res {
-        .Ok(.Some((st_key, idx))) => {
-            let cs: Option<IndexStatKey> = if st_key.inode != 0u64 { .Some(st_key) } else { .None }
-            let ci: Option<Index> = if st_key.inode != 0u64 { .Some(idx) } else { .None }
-            .Some(Store { dir: dir, cached_stat: cs, cached_index: ci })
+    match ist {
+        .None => .None,
+        .Some(is) => {
+            if is.kind is .Symlink {
+                fail StoreError.Io { message: "refusing to use symlink '${ip}' as index.json" }
+            }
+            if !(is.kind is .File) {
+                fail StoreError.Io { message: "'${ip}' is not a regular file" }
+            }
+            if blobs_st.is_none() {
+                fail corrupt("blobs directory '${blobs}' is missing")
+            }
+            let (st_key, idx) = read_index_with_stat(dir, max_index_bytes)?
+            .Some(store_from_cache(dir, st_key, move idx))
         },
-        .Ok(.None) => .None,
-        .Err(e) => fail e.clone(),
     }
 }
 
@@ -1678,211 +1580,199 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
     let dir = store.dir.clone()
 
     let guard = lock_exclusive(dir)?
-    let out: std.Result<(SaveResult, Vec<i64>), StoreError> = try {
-        check_blobs_dir(dir)?
-        let (_stat_key, idx) = take_index_locked(mut store, INDEX_MAX_BYTES)?
+    defer LockGuard.unlock(move guard)
+    check_blobs_dir(dir)?
+    let (_stat_key, idx) = take_index_locked(mut store, INDEX_MAX_BYTES)?
 
-        if tag_opt is .Some(tag_name) {
-            if !force_tag {
-                for t in idx.tags {
-                    if t.tag == tag_name && t.query_fingerprint == fp {
-                        fail StoreError.TagAlreadyExists {
-                            tag: tag_name.clone(),
-                            query_fingerprint: fp.clone(),
-                            existing_run_id: t.run_id,
-                        }
+    if tag_opt is .Some(tag_name) {
+        if !force_tag {
+            for t in idx.tags {
+                if t.tag == tag_name && t.query_fingerprint == fp {
+                    fail StoreError.TagAlreadyExists {
+                        tag: tag_name.clone(),
+                        query_fingerprint: fp.clone(),
+                        existing_run_id: t.run_id,
                     }
                 }
             }
         }
-        if idx.next_run_id >= std.i64.MAX {
-            fail StoreError.InvalidArgs { message: "run id space exhausted" }
-        }
-        let run_id = idx.next_run_id
-        idx.next_run_id = run_id + 1i64
+    }
+    if idx.next_run_id >= std.i64.MAX {
+        fail StoreError.InvalidArgs { message: "run id space exhausted" }
+    }
+    let run_id = idx.next_run_id
+    idx.next_run_id = run_id + 1i64
 
-        // Upsert query.
-        let found_q = false
-        for q in mut idx.queries {
-            if q.fingerprint == fp {
-                q.last_seen_at_ns = now_ns
-                if req.label != "" {
-                    q.label = req.label.clone()
-                }
-                if stored_sql != "" {
-                    q.sample_sql = stored_sql.clone()
-                }
-                found_q = true
+    // Upsert query.
+    let found_q = false
+    for q in mut idx.queries {
+        if q.fingerprint == fp {
+            q.last_seen_at_ns = now_ns
+            if req.label != "" {
+                q.label = req.label.clone()
+            }
+            if stored_sql != "" {
+                q.sample_sql = stored_sql.clone()
+            }
+            found_q = true
+        }
+    }
+    if !found_q {
+        idx.queries.push(QueryRecord {
+            fingerprint: fp.clone(),
+            fp_source: fp_source,
+            label: req.label.clone(),
+            sample_sql: stored_sql.clone(),
+            created_at_ns: now_ns,
+            last_seen_at_ns: now_ns,
+        })
+    }
+
+    // Insert run.
+    idx.runs.push(RunRecord {
+        id: run_id,
+        query_fingerprint: fp.clone(),
+        created_at_ns: now_ns,
+        source: req.source.clone(),
+        input_format: input_format,
+        is_analyzed: is_analyzed,
+        pg_version: pg_version,
+        label: req.label.clone(),
+        git_rev: req.git_rev.clone(),
+        execution_ms: exec_ms,
+        planning_ms: plan_ms,
+        total_buffers: total_buffers,
+        shared_read_blocks: shared_read,
+        temp_written_blocks: temp_written,
+        max_row_skew: max_skew,
+        node_count: node_count,
+        critical_advice_count: critical,
+        raw_bytes: new_bytes,
+    })
+
+    // Upsert tag before auto-prune so --force frees the previously tagged run.
+    if tag_opt is .Some(tag_name) {
+        let found_t = false
+        for t in mut idx.tags {
+            if t.tag == tag_name && t.query_fingerprint == fp {
+                t.run_id = run_id
+                t.updated_at_ns = now_ns
+                found_t = true
             }
         }
-        if !found_q {
-            idx.queries.push(QueryRecord {
-                fingerprint: fp.clone(),
-                fp_source: fp_source,
-                label: req.label.clone(),
-                sample_sql: stored_sql.clone(),
-                created_at_ns: now_ns,
-                last_seen_at_ns: now_ns,
+        if !found_t {
+            idx.tags.push(TagRecord {
+                tag: tag_name.clone(),
+                query_fingerprint: fp.clone(),
+                run_id: run_id,
+                updated_at_ns: now_ns,
             })
         }
+    }
 
-        // Insert run.
-        idx.runs.push(RunRecord {
-            id: run_id,
-            query_fingerprint: fp.clone(),
-            created_at_ns: now_ns,
-            source: req.source.clone(),
-            input_format: input_format,
-            is_analyzed: is_analyzed,
-            pg_version: pg_version,
-            label: req.label.clone(),
-            git_rev: req.git_rev.clone(),
-            execution_ms: exec_ms,
-            planning_ms: plan_ms,
-            total_buffers: total_buffers,
-            shared_read_blocks: shared_read,
-            temp_written_blocks: temp_written,
-            max_row_skew: max_skew,
-            node_count: node_count,
-            critical_advice_count: critical,
-            raw_bytes: new_bytes,
-        })
+    // Double auto-prune in memory.
+    let total_runs = sat_i64(idx.runs.len())
+    let live: i64 = 0i64
+    for r in idx.runs {
+        live = sat_add(live, r.raw_bytes)
+    }
+    let victim_ids: Vec<i64> = []
+    let pruned: i64 = 0i64
+    let deleted: i64 = 0i64
+    let warnings: Vec<str> = []
 
-        // Upsert tag before auto-prune so --force frees the previously tagged run.
-        if tag_opt is .Some(tag_name) {
-            let found_t = false
-            for t in mut idx.tags {
-                if t.tag == tag_name && t.query_fingerprint == fp {
-                    t.run_id = run_id
-                    t.updated_at_ns = now_ns
-                    found_t = true
-                }
-            }
-            if !found_t {
-                idx.tags.push(TagRecord {
-                    tag: tag_name.clone(),
-                    query_fingerprint: fp.clone(),
-                    run_id: run_id,
-                    updated_at_ns: now_ns,
+    if total_runs > max_runs || live > max_live_bytes {
+        let tagged_ids: Set<i64> = Set.new()
+        for t in idx.tags {
+            tagged_ids.insert(t.run_id)
+        }
+        let cands: Vec<PruneCandidate> = []
+        let ri = 0u64
+        while ri < idx.runs.len() {
+            let r = idx.runs[ri]
+            if r.id != run_id && !tagged_ids.contains(r.id) {
+                cands.push(PruneCandidate {
+                    idx: ri,
+                    id: r.id,
+                    created_at_ns: r.created_at_ns,
+                    raw_bytes: r.raw_bytes,
                 })
             }
+            ri += 1u64
         }
-
-        // Double auto-prune in memory.
-        let total_runs = sat_i64(idx.runs.len())
-        let live: i64 = 0i64
-        for r in idx.runs {
-            live = sat_add(live, r.raw_bytes)
+        cands.sort_by(cmp_candidate_asc)
+        let victim_set: Set<i64> = Set.new()
+        let ci = 0u64
+        while ci < cands.len() && (total_runs > max_runs || live > max_live_bytes) {
+            let c = cands[ci]
+            victim_set.insert(c.id)
+            victim_ids.push(c.id)
+            total_runs -= 1i64
+            live -= c.raw_bytes
+            pruned += 1i64
+            deleted = sat_add(deleted, c.raw_bytes)
+            ci += 1u64
         }
-        let victim_ids: Vec<i64> = []
-        let pruned: i64 = 0i64
-        let deleted: i64 = 0i64
-        let warnings: Vec<str> = []
-
-        if total_runs > max_runs || live > max_live_bytes {
-            let tagged_ids: Set<i64> = Set.new()
-            for t in idx.tags {
-                tagged_ids.insert(t.run_id)
+        if live > max_live_bytes {
+            if tag_opt.is_none() && (total_runs == 1i64 || new_bytes > max_live_bytes) {
+                warnings.push("saved run #${run_id} alone exceeds --max-db-mb (${max_db_mb} MiB)")
+            } else if tag_opt.is_none() && live - new_bytes <= max_live_bytes {
+                warnings.push("saved run #${run_id} together with tagged runs exceeds --max-db-mb (${max_db_mb} MiB) and cannot be pruned; run 'pgclot history prune --include-tagged' to reclaim space")
+            } else {
+                warnings.push("history store live_bytes exceeds --max-db-mb (${max_db_mb} MiB), but all remaining runs are tagged; run 'pgclot history prune --include-tagged' to reclaim space")
             }
-            let cands: Vec<PruneCandidate> = []
-            let ri = 0u64
-            while ri < idx.runs.len() {
-                let r = idx.runs[ri]
-                if r.id != run_id && !tagged_ids.contains(r.id) {
-                    cands.push(PruneCandidate {
-                        idx: ri,
-                        id: r.id,
-                        created_at_ns: r.created_at_ns,
-                        raw_bytes: r.raw_bytes,
-                    })
-                }
-                ri += 1u64
-            }
-            cands.sort_by(cmp_candidate_asc)
-            let victim_set: Set<i64> = Set.new()
-            let ci = 0u64
-            while ci < cands.len() && (total_runs > max_runs || live > max_live_bytes) {
-                let c = cands[ci]
-                victim_set.insert(c.id)
-                victim_ids.push(c.id)
-                total_runs -= 1i64
-                live -= c.raw_bytes
-                pruned += 1i64
-                deleted = sat_add(deleted, c.raw_bytes)
-                ci += 1u64
-            }
-            if live > max_live_bytes {
-                if tag_opt.is_none() && (total_runs == 1i64 || new_bytes > max_live_bytes) {
-                    warnings.push("saved run #${run_id} alone exceeds --max-db-mb (${max_db_mb} MiB)")
-                } else if tag_opt.is_none() && live - new_bytes <= max_live_bytes {
-                    warnings.push("saved run #${run_id} together with tagged runs exceeds --max-db-mb (${max_db_mb} MiB) and cannot be pruned; run 'pgclot history prune --include-tagged' to reclaim space")
-                } else {
-                    warnings.push("history store live_bytes exceeds --max-db-mb (${max_db_mb} MiB), but all remaining runs are tagged; run 'pgclot history prune --include-tagged' to reclaim space")
+        }
+        if victim_ids.len() > 0u64 {
+            let old_runs = std.mem.take(mut idx.runs)
+            let kept_runs = Vec.with_capacity<RunRecord>(old_runs.len() - victim_ids.len())
+            let live_fps: Set<str> = Set.new()
+            for r in move old_runs {
+                if !victim_set.contains(r.id) {
+                    live_fps.insert(r.query_fingerprint.clone())
+                    kept_runs.push(move r)
                 }
             }
-            if victim_ids.len() > 0u64 {
-                let old_runs = std.mem.take(mut idx.runs)
-                let kept_runs = Vec.with_capacity<RunRecord>(old_runs.len() - victim_ids.len())
-                let live_fps: Set<str> = Set.new()
-                for r in move old_runs {
-                    if !victim_set.contains(r.id) {
-                        live_fps.insert(r.query_fingerprint.clone())
-                        kept_runs.push(move r)
-                    }
+            idx.runs = kept_runs
+            let old_queries = std.mem.take(mut idx.queries)
+            let kept_queries = Vec.with_capacity<QueryRecord>(old_queries.len())
+            for q in move old_queries {
+                if live_fps.contains(q.fingerprint) {
+                    kept_queries.push(move q)
                 }
-                idx.runs = kept_runs
-                let old_queries = std.mem.take(mut idx.queries)
-                let kept_queries = Vec.with_capacity<QueryRecord>(old_queries.len())
-                for q in move old_queries {
-                    if live_fps.contains(q.fingerprint) {
-                        kept_queries.push(move q)
-                    }
-                }
-                idx.queries = kept_queries
             }
+            idx.queries = kept_queries
         }
-
-        // Check serialized index size BEFORE writing blob or index.json.
-        let serialized = serialize_index(idx)
-        if serialized.len() > INDEX_MAX_BYTES {
-            fail StoreError.InvalidArgs { message: "index.json would exceed ${INDEX_MAX_BYTES} bytes limit (${serialized.len()} bytes); prune history to continue" }
-        }
-
-        // Write blob first, then atomically swap index.json.
-        match redacted_raw {
-            .Some(s) => write_atomic_0600(blob_path_of(dir, run_id), s)?,
-            .None => write_atomic_0600(blob_path_of(dir, run_id), req.raw_input)?,
-        }
-        write_atomic_0600(index_path_of(dir), serialized.view_of())?
-        cache_written_index(mut store, move idx)
-
-        let sr = SaveResult {
-            run_id: run_id,
-            query_fingerprint: fp,
-            fp_source: fp_source,
-            pruned_runs: pruned,
-            deleted_live_bytes: deleted,
-            warnings: warnings,
-        }
-        std.Result.Ok((sr, victim_ids))
-    } catch {
-        e => std.Result.Err(e),
     }
+
+    // Check serialized index size BEFORE writing blob or index.json.
+    let serialized = serialize_index(idx)
+    if serialized.len() > INDEX_MAX_BYTES {
+        fail StoreError.InvalidArgs { message: "index.json would exceed ${INDEX_MAX_BYTES} bytes limit (${serialized.len()} bytes); prune history to continue" }
+    }
+
+    // Write blob first, then atomically swap index.json.
+    match redacted_raw {
+        .Some(s) => write_atomic_0600(blob_path_of(dir, run_id), s)?,
+        .None => write_atomic_0600(blob_path_of(dir, run_id), req.raw_input)?,
+    }
+    write_atomic_0600(index_path_of(dir), serialized.view_of())?
+    cache_written_index(mut store, move idx)
 
     // Best-effort removal of pruned blobs after index.json commit (while still holding .Exclusive).
-    if out is .Ok((_sr, victims)) {
-        for vid in victims {
-            let _ = try {
-                std.sys.Fs.remove(blob_path_of(dir, vid))?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-            }
+    for vid in victim_ids {
+        let _ = try {
+            std.sys.Fs.remove(blob_path_of(dir, vid))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
         }
     }
-    LockGuard.unlock(move guard)
-    match out {
-        .Ok((sr, _victims)) => sr,
-        .Err(e) => fail e.clone(),
+    SaveResult {
+        run_id: run_id,
+        query_fingerprint: fp,
+        fp_source: fp_source,
+        pruned_runs: pruned,
+        deleted_live_bytes: deleted,
+        warnings: warnings,
     }
 }

@@ -67,7 +67,7 @@ pub fn TuiAppState.from_plan(move plan: pgclot_core.model.AnalysisResult) -> Tui
     }
 }
 
-pub fn TuiAppState.from_diff(move diff: pgclot_core.model.DiffResult, plan_a: pgclot_core.model.AnalysisResult, move plan_b: pgclot_core.model.AnalysisResult) -> TuiAppState {
+pub fn TuiAppState.from_diff(move diff: pgclot_core.model.DiffResult, move plan_a: pgclot_core.model.AnalysisResult, move plan_b: pgclot_core.model.AnalysisResult) -> TuiAppState {
     let adv = pgclot.adapters.tui.view_advice.AdviceViewState.from_plan(plan_b)
     let kept_b = plan_b.clone()
     TuiAppState {
@@ -76,7 +76,7 @@ pub fn TuiAppState.from_diff(move diff: pgclot_core.model.DiffResult, plan_a: pg
         advice: adv,
         diff: pgclot.adapters.tui.view_diff.DiffViewState.from_diff(move diff),
         history: pgclot.adapters.tui.view_history.HistoryViewState.empty(),
-        plan_a: Option.Some(plan_a.clone()),
+        plan_a: Option.Some(plan_a),
         plan_b: Option.Some(kept_b),
         saved_tree_b: Option.None,
         diff_tree_side: 0u8,

@@ -294,7 +294,7 @@ test "strip_dsn_password handles URIs, query passwords, leading ws, plain connin
 
 test "preflight validates options, DSN sslpassword, and SQL purely without spawning" {
     let ok = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1;")
-    assert (pgclot.adapters.psql_runner.preflight(ok)?) == "SELECT 1"
+    assert ((pgclot.adapters.psql_runner.preflight(ok)?).0) == "SELECT 1"
     let bad_dsn = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
     bad_dsn.dsn = .Some("postgres://u@h/db?sslpassword=nope")
     assert (try pgclot.adapters.psql_runner.preflight(bad_dsn)) is .Err(.InvalidArgs { .. })

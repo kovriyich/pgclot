@@ -144,7 +144,7 @@ test "buffers: explicit flag without BUFFERS is exit 2" {
     let b = sp(100.0, 0u64, false)?
     let d = dp(a, b)
     let c = cfg()
-    c.max_buffer_regression_explicit = true
+    c.max_buffer_regression = .Some(25.0)
     assert run(d, a, b, c) == 2u8
 }
 
@@ -162,16 +162,16 @@ test "non-finite thresholds are exit 2" {
     let nan = std.f64.NAN
     let inf = std.f64.INFINITY
     let c1 = cfg()
-    c1.max_time_regression = nan
+    c1.max_time_regression = .Some(nan)
     assert run(d, a, b, c1) == 2u8
     let c2 = cfg()
-    c2.max_time_regression = inf
+    c2.max_time_regression = .Some(inf)
     assert run(d, a, b, c2) == 2u8
     let c3 = cfg()
-    c3.max_buffer_regression = nan
+    c3.max_buffer_regression = .Some(nan)
     assert run(d, a, b, c3) == 2u8
     let c4 = cfg()
-    c4.max_cost_regression = inf
+    c4.max_cost_regression = .Some(inf)
     assert run(d, a, b, c4) == 2u8
     let c5 = cfg()
     c5.min_ms = nan
@@ -188,7 +188,7 @@ test "cost: inactive in analyzed unless explicit" {
     d.diff_summary.root_total_cost = md(100.0, 150.0, .Some(50.0))
     assert run(d, a, b, cfg()) == 0u8
     let c = cfg()
-    c.max_cost_regression_explicit = true
+    c.max_cost_regression = .Some(15.0)
     assert run(d, a, b, c) == 1u8
 }
 
@@ -232,14 +232,14 @@ test "fail-on-critical: warn to critical escalation fixture" {
         let c = cfg()
         c.fail_on_critical = true
         // Isolate the rule: the pair also regresses buffers, which must not mask this check.
-        c.max_buffer_regression = 100000.0
-        c.max_time_regression = 100000.0
+        c.max_buffer_regression = .Some(100000.0)
+        c.max_time_regression = .Some(100000.0)
         let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, c)
         assert ev.exit_code == 1u8
         assert ev.failures.any { f => f.starts_with("fail-on-critical") }
         let c2 = cfg()
-        c2.max_buffer_regression = 100000.0
-        c2.max_time_regression = 100000.0
+        c2.max_buffer_regression = .Some(100000.0)
+        c2.max_time_regression = .Some(100000.0)
         assert run(dp(a, b), a, b, c2) == 0u8
     }
 }
@@ -291,10 +291,10 @@ test "estimate: each ANALYZE-only flag is exit 2" {
     let b = cost_plan(100.0)?
     let d = dp(a, b)
     let c1 = cfg()
-    c1.max_time_regression_explicit = true
+    c1.max_time_regression = .Some(15.0)
     assert run(d, a, b, c1) == 2u8
     let c2 = cfg()
-    c2.max_buffer_regression_explicit = true
+    c2.max_buffer_regression = .Some(25.0)
     assert run(d, a, b, c2) == 2u8
     let c3 = cfg()
     c3.fail_on_spill = true
@@ -447,7 +447,7 @@ test "diff: invalid flag combinations are exit 2" {
         o3.gate.fail_on_spill = true
         assert code_of(pgclot.adapters.cli_commands.exec_diff(o3)) == 2u8
         let o4 = dopts(a, b)
-        o4.gate.max_time_regression_explicit = true
+        o4.gate.max_time_regression = .Some(15.0)
         assert code_of(pgclot.adapters.cli_commands.exec_diff(o4)) == 2u8
         let o5 = dopts(a, b)
         o5.gate.min_ms = -1.0

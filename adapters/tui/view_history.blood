@@ -111,12 +111,12 @@ pub fn HistoryViewState.refilter(mut s: HistoryViewState) {
     let n = s.all_runs.len()
     let out = Vec.with_capacity<u64>(n)
     if s.filter_query.len() == 0u64 {
-        let newest = Map.new<str, i64>()
+        let newest = std.BTreeMap.new<str, i64>()
         let i = 0u64
         while i < n {
             let fp = s.all_runs[i].query_fingerprint
             let ts = s.all_runs[i].created_at_ns
-            match newest.lookup(fp) {
+            match newest.get_cloned(fp) {
                 .Some(prev) => {
                     if ts > prev { newest.insert(fp.clone(), ts) }
                 },
@@ -129,7 +129,7 @@ pub fn HistoryViewState.refilter(mut s: HistoryViewState) {
         let group_newest = Vec.with_capacity<i64>(n)
         i = 0u64
         while i < n {
-            group_newest.push(newest.lookup(s.all_runs[i].query_fingerprint) ?? 0i64)
+            group_newest.push(newest.get_cloned(s.all_runs[i].query_fingerprint) ?? 0i64)
             i += 1u64
         }
         out.sort_by { a, b =>

@@ -86,9 +86,10 @@ priv struct ByteKeyTable {
     key_len: Vec<u32>,
     key_hash: Vec<u64>,
     slots: Vec<u32>,
+    seed: u64,
 }
 
-priv fn ByteKeyTable.new(cap_keys: u64, cap_bytes: u64) -> ByteKeyTable {
+priv fn ByteKeyTable.new(cap_keys: u64, cap_bytes: u64, seed: u64) -> ByteKeyTable {
     let min_slots = if cap_keys < 8u64 { 16u64 } else { (cap_keys * 10u64) / 7u64 + 1u64 }
     let slot_cap = next_pow2(min_slots)
     ByteKeyTable {
@@ -97,6 +98,7 @@ priv fn ByteKeyTable.new(cap_keys: u64, cap_bytes: u64) -> ByteKeyTable {
         key_len: std.Vec.with_capacity(cap_keys),
         key_hash: std.Vec.with_capacity(cap_keys),
         slots: std.Vec.filled(slot_cap, NO_IDX),
+        seed,
     }
 }
 
@@ -135,7 +137,7 @@ priv fn slice_eq_arena(arena_view: [u8], off: u64, len: u64, probe: [u8]) -> boo
 }
 
 priv fn ByteKeyTable.get_or_insert(mut t: ByteKeyTable, probe: [u8]) -> (u32, bool) {
-    let h = std.hash.xxh64(probe, 0u64)
+    let h = std.hash.xxh64(probe, t.seed)
     let slots = t.slots.view_of()
     let mask = slots.len() - 1u64
     let av = t.arena.view_of()
@@ -209,15 +211,17 @@ priv struct BucketIndex {
     rep: Vec<u32>,
     hash: Vec<u64>,
     slots: Vec<u32>,
+    seed: u64,
 }
 
-priv fn BucketIndex.new(cap_buckets: u64) -> BucketIndex {
+priv fn BucketIndex.new(cap_buckets: u64, seed: u64) -> BucketIndex {
     let min_slots = if cap_buckets < 8u64 { 16u64 } else { (cap_buckets * 10u64) / 7u64 + 1u64 }
     let slot_cap = next_pow2(min_slots)
     BucketIndex {
         rep: std.Vec.with_capacity(cap_buckets),
         hash: std.Vec.with_capacity(cap_buckets),
         slots: std.Vec.filled(slot_cap, NO_IDX),
+        seed,
     }
 }
 
@@ -269,9 +273,10 @@ priv struct TokKeyTable {
     k_tok: Vec<u32>,
     hash: Vec<u64>,
     slots: Vec<u32>,
+    seed: u64,
 }
 
-priv fn TokKeyTable.new(cap_keys: u64) -> TokKeyTable {
+priv fn TokKeyTable.new(cap_keys: u64, seed: u64) -> TokKeyTable {
     let min_slots = if cap_keys < 8u64 { 16u64 } else { (cap_keys * 10u64) / 7u64 + 1u64 }
     let slot_cap = next_pow2(min_slots)
     TokKeyTable {
@@ -280,6 +285,7 @@ priv fn TokKeyTable.new(cap_keys: u64) -> TokKeyTable {
         k_tok: std.Vec.with_capacity(cap_keys),
         hash: std.Vec.with_capacity(cap_keys),
         slots: std.Vec.filled(slot_cap, NO_IDX),
+        seed,
     }
 }
 
@@ -301,15 +307,15 @@ priv fn TokKeyTable.grow_slots(mut t: TokKeyTable) {
 
 @overflow(wrap)
 @inline
-priv fn tok_key_hash(rk: u32, al: u32, tok: u32) -> u64 {
-    mix_u64(mix_u32_pair(0x9e3779b97f4a7c15u64, rk, al), tok.to_u64())
+priv fn tok_key_hash(rk: u32, al: u32, tok: u32, seed: u64) -> u64 {
+    mix_u64(mix_u32_pair(0x9e3779b97f4a7c15u64, rk, al), tok.to_u64() ^ seed)
 }
 
 priv fn TokKeyTable.lookup(t: TokKeyTable, rk: u32, al: u32, tok: u32) -> Option<u32> {
     if t.k_rk.len() == 0u64 {
         return .None
     }
-    let h = tok_key_hash(rk, al, tok)
+    let h = tok_key_hash(rk, al, tok, t.seed)
     let slots = t.slots.view_of()
     let mask = slots.len() - 1u64
     let hs = t.hash.view_of()
@@ -332,7 +338,7 @@ priv fn TokKeyTable.lookup(t: TokKeyTable, rk: u32, al: u32, tok: u32) -> Option
 }
 
 priv fn TokKeyTable.get_or_insert(mut t: TokKeyTable, rk: u32, al: u32, tok: u32) -> (u32, bool) {
-    let h = tok_key_hash(rk, al, tok)
+    let h = tok_key_hash(rk, al, tok, t.seed)
     let slots = t.slots.view_of()
     let mask = slots.len() - 1u64
     let hs = t.hash.view_of()
@@ -702,9 +708,9 @@ priv struct LeafArena {
     tmp: Vec<u32>,
 }
 
-priv fn LeafArena.new(est_nodes: u64) -> LeafArena {
+priv fn LeafArena.new(est_nodes: u64, seed: u64) -> LeafArena {
     LeafArena {
-        leaf_intern: ByteKeyTable.new(est_nodes + 16u64, est_nodes * 36u64 + 256u64),
+        leaf_intern: ByteKeyTable.new(est_nodes + 16u64, est_nodes * 36u64 + 256u64, seed),
         pool: std.Vec.with_capacity(est_nodes * 2u64 + 16u64),
         tmp: std.Vec.with_capacity(64u64),
     }
@@ -720,12 +726,12 @@ priv struct PredCache {
     last_eid: u32,
 }
 
-priv fn PredCache.new() -> PredCache {
+priv fn PredCache.new(seed: u64) -> PredCache {
     PredCache {
-        expr_tbl: ByteKeyTable.new(64u64, 2048u64),
+        expr_tbl: ByteKeyTable.new(64u64, 2048u64, seed),
         expr_off: std.Vec.with_capacity(64u64),
         expr_len: std.Vec.with_capacity(64u64),
-        tok_intern: ByteKeyTable.new(64u64, 1024u64),
+        tok_intern: ByteKeyTable.new(64u64, 1024u64, seed),
         pool: std.Vec.with_capacity(256u64),
         tmp: std.Vec.with_capacity(32u64),
         last_eid: NO_IDX,
@@ -973,10 +979,10 @@ priv struct Interners {
     nested_loop_id: u32,
 }
 
-priv fn Interners.new(max_n: u64) -> Interners {
-    let enum_tbl = ByteKeyTable.new(64u64, 1024u64)
-    let rel_tbl = ByteKeyTable.new(max_n * 2u64 + 32u64, max_n * 44u64 + 256u64)
-    let path_tbl = ByteKeyTable.new(max_n + 32u64, max_n * 16u64 + 256u64)
+priv fn Interners.new(max_n: u64, seed: u64) -> Interners {
+    let enum_tbl = ByteKeyTable.new(64u64, 1024u64, seed)
+    let rel_tbl = ByteKeyTable.new(max_n * 2u64 + 32u64, max_n * 44u64 + 256u64, seed)
+    let path_tbl = ByteKeyTable.new(max_n + 32u64, max_n * 16u64 + 256u64, seed)
     let empty_enum_id = intern_str(mut enum_tbl, "")
     let empty_rel_id = intern_str(mut rel_tbl, "")
     let plain_id = intern_str(mut enum_tbl, "Plain")
@@ -1230,8 +1236,8 @@ priv fn build_sigs_and_context(
 
 @overflow(wrap)
 @inline
-priv fn stage1_hash(s: Sig, leaf_pool: [u32], join_sides: [JoinSides]) -> u64 {
-    let h = 0x9e3779b97f4a7c15u64
+priv fn stage1_hash(s: Sig, leaf_pool: [u32], join_sides: [JoinSides], seed: u64) -> u64 {
+    let h = mix_u64(0x9e3779b97f4a7c15u64, seed)
     h = mix_u32_pair(h, s.node_type_id, s.relation_key_id)
     h = mix_u32_pair(h, s.alias_id, s.index_name_id)
     h = mix_u32_pair(h, s.logical_path_id, s.strategy_id)
@@ -1285,14 +1291,14 @@ priv fn stage1_eq(a: Sig, b: Sig, leaf_pool: [u32], join_sides: [JoinSides]) -> 
 
 @overflow(wrap)
 @inline
-priv fn pred_hash(s: Sig, pred_pool: [u32]) -> u64 {
-    hash_pool_u32s(0x9e3779b97f4a7c15u64, pred_pool, s.pred_off, s.pred_len)
+priv fn pred_hash(s: Sig, pred_pool: [u32], seed: u64) -> u64 {
+    hash_pool_u32s(mix_u64(0x9e3779b97f4a7c15u64, seed), pred_pool, s.pred_off, s.pred_len)
 }
 
 @overflow(wrap)
 @inline
-priv fn rel_alias_pred_hash(s: Sig, pred_pool: [u32]) -> u64 {
-    let h = mix_u32_pair(0x9e3779b97f4a7c15u64, s.relation_key_id, s.alias_id)
+priv fn rel_alias_pred_hash(s: Sig, pred_pool: [u32], seed: u64) -> u64 {
+    let h = mix_u32_pair(mix_u64(0x9e3779b97f4a7c15u64, seed), s.relation_key_id, s.alias_id)
     hash_pool_u32s(h, pred_pool, s.pred_off, s.pred_len)
 }
 
@@ -1305,8 +1311,8 @@ priv fn rel_alias_pred_eq(a: Sig, b: Sig, pred_pool: [u32]) -> bool {
 
 @overflow(wrap)
 @inline
-priv fn stage4_hash(s: Sig, leaf_pool: [u32]) -> u64 {
-    let h = mix_u64(0x9e3779b97f4a7c15u64, s.join_type_id.to_u64())
+priv fn stage4_hash(s: Sig, leaf_pool: [u32], seed: u64) -> u64 {
+    let h = mix_u64(mix_u64(0x9e3779b97f4a7c15u64, seed), s.join_type_id.to_u64())
     hash_pool_u32s(h, leaf_pool, s.leaf_off, s.leaf_len)
 }
 
@@ -1318,8 +1324,8 @@ priv fn stage4_eq(a: Sig, b: Sig, leaf_pool: [u32]) -> bool {
 
 @overflow(wrap)
 @inline
-priv fn stage5_hash(s: Sig, leaf_pool: [u32]) -> u64 {
-    let h = mix_u64(0x9e3779b97f4a7c15u64, s.agg_kind.to_u64())
+priv fn stage5_hash(s: Sig, leaf_pool: [u32], seed: u64) -> u64 {
+    let h = mix_u64(mix_u64(0x9e3779b97f4a7c15u64, seed), s.agg_kind.to_u64())
     if s.leaf_len > 0u32 {
         hash_pool_u32s(mix_u64(h, 1u64), leaf_pool, s.leaf_off, s.leaf_len)
     } else {
@@ -1346,8 +1352,8 @@ priv fn stage5_eq(a: Sig, b: Sig, leaf_pool: [u32]) -> bool {
 
 @overflow(wrap)
 @inline
-priv fn stage6b_hash(s: Sig) -> u64 {
-    let h = mix_u32_pair(0x9e3779b97f4a7c15u64, s.node_type_id, s.logical_path_id)
+priv fn stage6b_hash(s: Sig, seed: u64) -> u64 {
+    let h = mix_u32_pair(mix_u64(0x9e3779b97f4a7c15u64, seed), s.node_type_id, s.logical_path_id)
     h = mix_u32_pair(h, s.relation_key_id, s.index_name_id)
     if s.join {
         mix_u32_pair(h, 1u32, s.join_type_id)
@@ -1368,8 +1374,8 @@ priv fn stage6b_eq(a: Sig, b: Sig) -> bool {
 
 @overflow(wrap)
 @inline
-priv fn stage6a_hash(s: Sig, leaf_pool: [u32], pred_pool: [u32]) -> u64 {
-    let h = hash_pool_u32s(stage6b_hash(s), leaf_pool, s.leaf_off, s.leaf_len)
+priv fn stage6a_hash(s: Sig, leaf_pool: [u32], pred_pool: [u32], seed: u64) -> u64 {
+    let h = hash_pool_u32s(stage6b_hash(s, seed), leaf_pool, s.leaf_off, s.leaf_len)
     hash_pool_u32s(h, pred_pool, s.pred_off, s.pred_len)
 }
 
@@ -1558,7 +1564,7 @@ priv fn stage1_b_insert(
     join_sides: [JoinSides],
 ) -> (u32, bool) {
     let sj = sb_v[j]
-    let h = stage1_hash(sj, leaf_pool, join_sides)
+    let h = stage1_hash(sj, leaf_pool, join_sides, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -1585,7 +1591,7 @@ priv fn stage1_b_lookup(
     leaf_pool: [u32],
     join_sides: [JoinSides],
 ) -> Option<u32> {
-    let h = stage1_hash(sa_sig, leaf_pool, join_sides)
+    let h = stage1_hash(sa_sig, leaf_pool, join_sides, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -1607,7 +1613,7 @@ priv fn stage1_b_lookup(
 
 priv fn stage1_pred_insert(mut idx: BucketIndex, sb_v: [Sig], j32: u32, pred_pool: [u32]) -> (u32, bool) {
     let sj = sb_v[j32.to_u64()]
-    let h = pred_hash(sj, pred_pool)
+    let h = pred_hash(sj, pred_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -1629,7 +1635,7 @@ priv fn stage1_pred_insert(mut idx: BucketIndex, sb_v: [Sig], j32: u32, pred_poo
 }
 
 priv fn stage1_pred_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, pred_pool: [u32]) -> Option<u32> {
-    let h = pred_hash(sa_sig, pred_pool)
+    let h = pred_hash(sa_sig, pred_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -1753,7 +1759,7 @@ priv fn run_stage1(
         } else {
             // Multiple A and multiple B share the same stage1_key:
             // First pair exact-pred matches (jaccard == 1.0) in O(len), then handle residual.
-            let sub_idx = BucketIndex.new(8u64)
+            let sub_idx = BucketIndex.new(8u64, idx.seed)
             let sub_b: Vec<Vec<u32>> = []
             let cur_b = hb
             while cur_b != NO_IDX {
@@ -1823,7 +1829,7 @@ priv fn run_stage1(
 
 priv fn rel_alias_pred_insert(mut idx: BucketIndex, sigs: [Sig], item_i: u64, pred_pool: [u32]) -> (u32, bool) {
     let s = sigs[item_i]
-    let h = rel_alias_pred_hash(s, pred_pool)
+    let h = rel_alias_pred_hash(s, pred_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -1844,7 +1850,7 @@ priv fn rel_alias_pred_insert(mut idx: BucketIndex, sigs: [Sig], item_i: u64, pr
 }
 
 priv fn rel_alias_pred_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, pred_pool: [u32]) -> Option<u32> {
-    let h = rel_alias_pred_hash(sa_sig, pred_pool)
+    let h = rel_alias_pred_hash(sa_sig, pred_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -1953,6 +1959,75 @@ priv fn stage2b_collect_group_cands(
     gcands
 }
 
+@derive(Copy)
+priv struct PairHeapEntry {
+    key: u64,
+    k: u32,
+}
+
+priv fn pair_heap_less(a: PairHeapEntry, b: PairHeapEntry) -> bool {
+    if a.key != b.key {
+        a.key < b.key
+    } else {
+        a.k < b.k
+    }
+}
+
+priv fn pair_heap_push(mut h: Vec<PairHeapEntry>, x: PairHeapEntry) {
+    h.push(x)
+    let i = h.len() - 1u64
+    while i > 0u64 {
+        let p = (i - 1u64) / 2u64
+        if pair_heap_less(h[i], h[p]) {
+            let tmp = h[p]
+            h[p] = h[i]
+            h[i] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn pair_heap_pop(mut h: Vec<PairHeapEntry>) -> Option<PairHeapEntry> {
+    let n = h.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top = h[0u64]
+    let last = h[n - 1u64]
+    h.truncate(n - 1u64)
+    if n > 1u64 {
+        h[0u64] = last
+        let i = 0u64
+        let m = h.len()
+        let moving = true
+        while moving {
+            let l = i * 2u64 + 1u64
+            if l >= m {
+                moving = false
+            } else {
+                let r = l + 1u64
+                let best = if r < m && pair_heap_less(h[r], h[l]) { r } else { l }
+                if pair_heap_less(h[best], h[i]) {
+                    let tmp = h[i]
+                    h[i] = h[best]
+                    h[best] = tmp
+                    i = best
+                } else {
+                    moving = false
+                }
+            }
+        }
+    }
+    .Some(top)
+}
+
+@inline
+priv fn pack_heads(a: u32, b: u32) -> u64 {
+    (a.to_u64() << 32u64) | b.to_u64()
+}
+
 priv fn stage2b_apply_group_cands(
     move gcands: Vec<GroupCand>,
     sa_v: [Sig],
@@ -1965,9 +2040,9 @@ priv fn stage2b_apply_group_cands(
     let gc_v = gcands.view_of()
     let na_v = bk_a.next.view_of()
     let nb_v = bk_b.next.view_of()
+    let heap: Vec<PairHeapEntry> = []
     let run_start = 0u64
     let g_len = gc_v.len()
-    let active: Vec<u64> = []
     while run_start < g_len {
         let run_s1 = gc_v[run_start].s1
         let run_end = run_start + 1u64
@@ -1999,46 +2074,50 @@ priv fn stage2b_apply_group_cands(
             bk_a.head[ga] = cur_a
             bk_b.head[gb] = cur_b
         } else {
-            active.clear()
-            active.reserve(run_end - run_start)
+            heap.clear()
             for k in run_start..run_end {
-                active.push(k)
+                let ga = gc_v[k].ga.to_u64()
+                let gb = gc_v[k].gb.to_u64()
+                let cur_a = advance_group_head(mut bk_a.head, na_v, st.ma.view_of(), ga)
+                let cur_b = advance_group_head(mut bk_b.head, nb_v, st.mb.view_of(), gb)
+                if cur_a != NO_IDX && cur_b != NO_IDX {
+                    pair_heap_push(mut heap, PairHeapEntry { key: pack_heads(cur_a, cur_b), k: k.to_u32() })
+                }
             }
-            while active.len() > 0u64 {
-                let best_k = 0u64
-                let has_best = false
-                let best_a = 0u32
-                let best_b = 0u32
-                let write_i = 0u64
-                let alen = active.len()
-                for r in 0..alen {
-                    let k = active[r]
-                    let ga = gc_v[k].ga.to_u64()
-                    let gb = gc_v[k].gb.to_u64()
-                    let cur_a = advance_group_head(mut bk_a.head, na_v, st.ma.view_of(), ga)
-                    let cur_b = advance_group_head(mut bk_b.head, nb_v, st.mb.view_of(), gb)
-                    if cur_a != NO_IDX && cur_b != NO_IDX {
-                        if !has_best || cur_a < best_a || (cur_a == best_a && cur_b < best_b) {
-                            has_best = true
-                            best_a = cur_a
-                            best_b = cur_b
-                            best_k = k
+            let stop = false
+            while !stop {
+                match pair_heap_pop(mut heap) {
+                    .Some(e) => {
+                        let k = e.k.to_u64()
+                        let ga = gc_v[k].ga.to_u64()
+                        let gb = gc_v[k].gb.to_u64()
+                        let cur_a = advance_group_head(mut bk_a.head, na_v, st.ma.view_of(), ga)
+                        let cur_b = advance_group_head(mut bk_b.head, nb_v, st.mb.view_of(), gb)
+                        if cur_a != NO_IDX && cur_b != NO_IDX {
+                            let key = pack_heads(cur_a, cur_b)
+                            if key != e.key {
+                                pair_heap_push(mut heap, PairHeapEntry { key, k: e.k })
+                            } else {
+                                let ai = cur_a.to_u64()
+                                let bi = cur_b.to_u64()
+                                record_match(mut st, ai, bi, cur_b, scan_match_kind(sa_v[ai], sb_v[bi]))
+                                bk_a.head[ga] = na_v[ai]
+                                bk_b.head[gb] = nb_v[bi]
+                                let next_a = advance_group_head(mut bk_a.head, na_v, st.ma.view_of(), ga)
+                                let next_b = advance_group_head(mut bk_b.head, nb_v, st.mb.view_of(), gb)
+                                if next_a != NO_IDX && next_b != NO_IDX {
+                                    pair_heap_push(mut heap, PairHeapEntry {
+                                        key: pack_heads(next_a, next_b),
+                                        k: e.k,
+                                    })
+                                }
+                            }
                         }
-                        active[write_i] = k
-                        write_i += 1u64
-                    }
+                    },
+                    .None => {
+                        stop = true
+                    },
                 }
-                active.truncate(write_i)
-                if !has_best {
-                    break
-                }
-                let ga = gc_v[best_k].ga.to_u64()
-                let gb = gc_v[best_k].gb.to_u64()
-                let ai = best_a.to_u64()
-                let bi = best_b.to_u64()
-                bk_a.head[ga] = na_v[ai]
-                bk_b.head[gb] = nb_v[bi]
-                record_match(mut st, ai, bi, best_b, scan_match_kind(sa_v[ai], sb_v[bi]))
             }
         }
         run_start = run_end
@@ -2098,7 +2177,7 @@ priv fn run_stage2(
     // Pass 2b: remaining unmatched non-empty-predicate scans grouped by unique (rel, alias, pred)
     idx.clear()
     bk_b.reset()
-    let tok_tbl = TokKeyTable.new(64u64)
+    let tok_tbl = TokKeyTable.new(64u64, idx.seed)
     let tok_head: Vec<u32> = std.Vec.with_capacity(64u64)
     let tok_gb: Vec<u32> = std.Vec.with_capacity(128u64)
     let tok_next: Vec<u32> = std.Vec.with_capacity(128u64)
@@ -2177,69 +2256,88 @@ priv fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
     (hi.to_u64() << 32u64) | lo.to_u64()
 }
 
-priv fn run_stage3(sa: Vec<Sig>, sb: Vec<Sig>, mut st: MatchState) {
-    // Only unique (relation_key, alias) pairs on both sides match: store node id or NO_IDX (duplicate).
-    let sa_v = sa.view_of()
-    let sb_v = sb.view_of()
-    let map_a: std.Map<u64, u32> = std.Map.new()
+priv fn stage3_collect_unique(sa_v: [Sig], st_marked: [bool]) -> Vec<(u64, u32)> {
+    let items: Vec<(u64, u32)> = []
     for i in 0..sa_v.len() {
-        if st.ma[i] {
+        if st_marked[i] {
             continue
         }
         let a = sa_v[i]
         if !a.scan || !a.has_rel_key {
             continue
         }
-        let k = pack_u32_pair(a.relation_key_id, a.alias_id)
-        match map_a.index_of_opt(k) {
-            .Some(slot) => map_a.with_value_mut(slot) { v => v = NO_IDX },
-            .None => map_a.insert(k, i.to_u32()),
+        items.push((pack_u32_pair(a.relation_key_id, a.alias_id), i.to_u32()))
+    }
+    if items.len() == 0u64 {
+        return items
+    }
+    items.sort_unstable_by { x, y =>
+        if x.0 < y.0 {
+            .Less
+        } else if x.0 > y.0 {
+            .Greater
+        } else {
+            .Equal
         }
     }
-    if map_a.len() == 0u64 {
+    let out: Vec<(u64, u32)> = std.Vec.with_capacity(items.len())
+    let i = 0u64
+    while i < items.len() {
+        let key = items[i].0
+        let val = items[i].1
+        let j = i + 1u64
+        while j < items.len() && items[j].0 == key {
+            j += 1u64
+        }
+        if j == i + 1u64 {
+            out.push((key, val))
+        } else {
+            out.push((key, NO_IDX))
+        }
+        i = j
+    }
+    out
+}
+
+priv fn run_stage3(sa: Vec<Sig>, sb: Vec<Sig>, mut st: MatchState) {
+    // Only unique (relation_key, alias) pairs on both sides match: sorted merge keeps it
+    // deterministic and O(N log N) without hash-table probing on untrusted keys.
+    let sa_v = sa.view_of()
+    let sb_v = sb.view_of()
+    let items_a = stage3_collect_unique(sa_v, st.ma.view_of())
+    if items_a.len() == 0u64 {
         return
     }
-
-    let map_b: std.Map<u64, u32> = std.Map.new()
-    for j in 0..sb_v.len() {
-        if st.mb[j] {
-            continue
-        }
-        let b = sb_v[j]
-        if !b.scan || !b.has_rel_key {
-            continue
-        }
-        let k = pack_u32_pair(b.relation_key_id, b.alias_id)
-        match map_b.index_of_opt(k) {
-            .Some(slot) => map_b.with_value_mut(slot) { v => v = NO_IDX },
-            .None => map_b.insert(k, j.to_u32()),
-        }
-    }
-    if map_b.len() == 0u64 {
+    let items_b = stage3_collect_unique(sb_v, st.mb.view_of())
+    if items_b.len() == 0u64 {
         return
     }
-
-    let keys_a = map_a.keys_view()
-    let vals_a = map_a.values_view()
-    for slot_a in 0..keys_a.len() {
-        let a32 = vals_a[slot_a]
-        if a32 == NO_IDX {
-            continue
-        }
-        if map_b.index_of_opt(keys_a[slot_a]) is .Some(slot_b) {
-            let b32 = map_b.values_view()[slot_b]
-            if b32 != NO_IDX {
+    let ia = 0u64
+    let ib = 0u64
+    while ia < items_a.len() && ib < items_b.len() {
+        let ka = items_a[ia].0
+        let kb = items_b[ib].0
+        if ka == kb {
+            let a32 = items_a[ia].1
+            let b32 = items_b[ib].1
+            if a32 != NO_IDX && b32 != NO_IDX {
                 let ai = a32.to_u64()
                 let ji = b32.to_u64()
                 record_match(mut st, ai, ji, b32, scan_match_kind(sa_v[ai], sb_v[ji]))
             }
+            ia += 1u64
+            ib += 1u64
+        } else if ka < kb {
+            ia += 1u64
+        } else {
+            ib += 1u64
         }
     }
 }
 
 priv fn stage4_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32]) -> (u32, bool) {
     let sj = sb_v[j]
-    let h = stage4_hash(sj, leaf_pool)
+    let h = stage4_hash(sj, leaf_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2260,7 +2358,7 @@ priv fn stage4_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32
 }
 
 priv fn stage4_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32]) -> Option<u32> {
-    let h = stage4_hash(sa_sig, leaf_pool)
+    let h = stage4_hash(sa_sig, leaf_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2280,6 +2378,100 @@ priv fn stage4_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u3
     .None
 }
 
+@overflow(wrap)
+@inline
+priv fn stage4_exact_hash(
+    s: Sig,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    join_sides: [JoinSides],
+    seed: u64,
+) -> u64 {
+    let h = stage4_hash(s, leaf_pool, seed)
+    let js = join_sides[s.join_idx.to_u64()]
+    h = hash_pool_u32s(h, leaf_pool, js.outer_off, js.outer_len)
+    h = hash_pool_u32s(h, leaf_pool, js.inner_off, js.inner_len)
+    h = hash_pool_u32s(h, pred_pool, s.pred_off, s.pred_len)
+    mix_u64(h, s.logical_path_id.to_u64())
+}
+
+@inline
+priv fn stage4_exact_eq(
+    a: Sig,
+    b: Sig,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    join_sides: [JoinSides],
+) -> bool {
+    if !stage4_eq(a, b, leaf_pool) || a.logical_path_id != b.logical_path_id {
+        return false
+    }
+    if !slice_eq_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len) {
+        return false
+    }
+    let a_js = join_sides[a.join_idx.to_u64()]
+    let b_js = join_sides[b.join_idx.to_u64()]
+    slice_eq_u32_pool(leaf_pool, a_js.outer_off, a_js.outer_len, b_js.outer_off, b_js.outer_len)
+        && slice_eq_u32_pool(leaf_pool, a_js.inner_off, a_js.inner_len, b_js.inner_off, b_js.inner_len)
+}
+
+priv fn stage4_exact_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    join_sides: [JoinSides],
+) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage4_exact_hash(sj, leaf_pool, pred_pool, join_sides, idx.seed)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage4_exact_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, pred_pool, join_sides) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
+}
+
+priv fn stage4_exact_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+    join_sides: [JoinSides],
+) -> Option<u32> {
+    let h = stage4_exact_hash(sa_sig, leaf_pool, pred_pool, join_sides, idx.seed)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage4_exact_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, pred_pool, join_sides) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
 priv fn run_stage4(
     sa: Vec<Sig>,
     sb: Vec<Sig>,
@@ -2290,10 +2482,54 @@ priv fn run_stage4(
     mut idx: BucketIndex,
     mut bk_b: LinkedBuckets,
 ) {
-    idx.clear()
-    bk_b.reset()
     let sa_v = sa.view_of()
     let sb_v = sb.view_of()
+    // Pass 4a (O(N)): exact (1,1,1) matches (same join key, sides, predicate and path).
+    idx.clear()
+    bk_b.reset()
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
+            continue
+        }
+        let b = sb_v[j]
+        if !b.join || b.leaf_len == 0u32 {
+            continue
+        }
+        let (bid, is_new) = stage4_exact_insert(mut idx, sb_v, j, leaf_pool, pred_pool, join_sides)
+        bk_b.push_item(bid, is_new, j.to_u32())
+    }
+    if bk_b.head.len() > 0u64 {
+        for i in 0..sa_v.len() {
+            if st.ma[i] {
+                continue
+            }
+            let a = sa_v[i]
+            if !a.join || a.leaf_len == 0u32 {
+                continue
+            }
+            if stage4_exact_lookup(idx, sb_v, a, leaf_pool, pred_pool, join_sides) is .Some(bid) {
+                let bi = bid.to_u64()
+                let b_head = bk_b.head[bi]
+                if b_head != NO_IDX {
+                    let ji = b_head.to_u64()
+                    bk_b.head[bi] = bk_b.next[ji]
+                    let b = sb_v[ji]
+                    let k: pgclot_core.model.MatchKind = if a.node_type_id != b.node_type_id {
+                        .OperatorChanged
+                    } else {
+                        .Structural
+                    }
+                    record_match(mut st, i, ji, b_head, k)
+                }
+            }
+        }
+    }
+    if st.unmatched_a == 0u64 || st.unmatched_b == 0u64 {
+        return
+    }
+    // Pass 4b: score remaining pairs within the stage4 bucket.
+    idx.clear()
+    bk_b.reset()
     for j in 0..sb_v.len() {
         if st.mb[j] {
             continue
@@ -2352,7 +2588,7 @@ priv fn run_stage4(
 
 priv fn stage5_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32]) -> (u32, bool) {
     let sj = sb_v[j]
-    let h = stage5_hash(sj, leaf_pool)
+    let h = stage5_hash(sj, leaf_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2373,7 +2609,7 @@ priv fn stage5_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32
 }
 
 priv fn stage5_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32]) -> Option<u32> {
-    let h = stage5_hash(sa_sig, leaf_pool)
+    let h = stage5_hash(sa_sig, leaf_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2393,6 +2629,78 @@ priv fn stage5_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u3
     .None
 }
 
+@overflow(wrap)
+@inline
+priv fn stage5_exact_hash(s: Sig, leaf_pool: [u32], pred_pool: [u32], seed: u64) -> u64 {
+    let h = stage5_hash(s, leaf_pool, seed)
+    h = mix_u64(h, s.partial_mode_id.to_u64())
+    h = mix_u64(h, s.logical_path_id.to_u64())
+    hash_pool_u32s(h, pred_pool, s.pred_off, s.pred_len)
+}
+
+@inline
+priv fn stage5_exact_eq(a: Sig, b: Sig, leaf_pool: [u32], pred_pool: [u32]) -> bool {
+    stage5_eq(a, b, leaf_pool)
+        && a.partial_mode_id == b.partial_mode_id
+        && a.logical_path_id == b.logical_path_id
+        && slice_eq_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len)
+}
+
+priv fn stage5_exact_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+) -> (u32, bool) {
+    let sj = sb_v[j]
+    let h = stage5_exact_hash(sj, leaf_pool, pred_pool, idx.seed)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            break
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage5_exact_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, pred_pool) {
+            return (bid, false)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (idx.insert_new_at(pos, j.to_u32(), h), true)
+}
+
+priv fn stage5_exact_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+) -> Option<u32> {
+    let h = stage5_exact_hash(sa_sig, leaf_pool, pred_pool, idx.seed)
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return .None
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && stage5_exact_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, pred_pool) {
+            return .Some(bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    .None
+}
+
 priv fn run_stage5(
     sa: Vec<Sig>,
     sb: Vec<Sig>,
@@ -2402,10 +2710,56 @@ priv fn run_stage5(
     mut idx: BucketIndex,
     mut bk_b: LinkedBuckets,
 ) {
-    idx.clear()
-    bk_b.reset()
     let sa_v = sa.view_of()
     let sb_v = sb.view_of()
+    // Pass 5a (O(N)): exact (1,1,1) matches (same stage5 key, partial mode, path and predicate).
+    idx.clear()
+    bk_b.reset()
+    for j in 0..sb_v.len() {
+        if st.mb[j] {
+            continue
+        }
+        let b = sb_v[j]
+        if b.agg_kind == 0u8 {
+            continue
+        }
+        let (bid, is_new) = stage5_exact_insert(mut idx, sb_v, j, leaf_pool, pred_pool)
+        bk_b.push_item(bid, is_new, j.to_u32())
+    }
+    if bk_b.head.len() > 0u64 {
+        for i in 0..sa_v.len() {
+            if st.ma[i] {
+                continue
+            }
+            let a = sa_v[i]
+            if a.agg_kind == 0u8 {
+                continue
+            }
+            if stage5_exact_lookup(idx, sb_v, a, leaf_pool, pred_pool) is .Some(bid) {
+                let bi = bid.to_u64()
+                let b_head = bk_b.head[bi]
+                if b_head != NO_IDX {
+                    let ji = b_head.to_u64()
+                    bk_b.head[bi] = bk_b.next[ji]
+                    let b = sb_v[ji]
+                    let k: pgclot_core.model.MatchKind = if a.node_type_id != b.node_type_id
+                        || a.strategy_id != b.strategy_id
+                    {
+                        .OperatorChanged
+                    } else {
+                        .Structural
+                    }
+                    record_match(mut st, i, ji, b_head, k)
+                }
+            }
+        }
+    }
+    if st.unmatched_a == 0u64 || st.unmatched_b == 0u64 {
+        return
+    }
+    // Pass 5b: score remaining pairs within the stage5 bucket.
+    idx.clear()
+    bk_b.reset()
     for j in 0..sb_v.len() {
         if st.mb[j] {
             continue
@@ -2461,7 +2815,7 @@ priv fn run_stage5(
 
 priv fn stage6a_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32], pred_pool: [u32]) -> (u32, bool) {
     let sj = sb_v[j]
-    let h = stage6a_hash(sj, leaf_pool, pred_pool)
+    let h = stage6a_hash(sj, leaf_pool, pred_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2482,7 +2836,7 @@ priv fn stage6a_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u3
 }
 
 priv fn stage6a_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32], pred_pool: [u32]) -> Option<u32> {
-    let h = stage6a_hash(sa_sig, leaf_pool, pred_pool)
+    let h = stage6a_hash(sa_sig, leaf_pool, pred_pool, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2504,7 +2858,7 @@ priv fn stage6a_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u
 
 priv fn stage6b_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64) -> (u32, bool) {
     let sj = sb_v[j]
-    let h = stage6b_hash(sj)
+    let h = stage6b_hash(sj, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -2525,7 +2879,7 @@ priv fn stage6b_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64) -> (u32, bool)
 }
 
 priv fn stage6b_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig) -> Option<u32> {
-    let h = stage6b_hash(sa_sig)
+    let h = stage6b_hash(sa_sig, idx.seed)
     let slots = idx.slots.view_of()
     let mask = slots.len() - 1u64
     let hashes = idx.hash.view_of()
@@ -3091,6 +3445,61 @@ priv fn join_rels_for(
     ""
 }
 
+priv fn feed_seed_nodes(mut h: pgclot_core.fingerprint.Sha256Seed, nodes: Vec<pgclot_core.model.PlanNode>) {
+    for nd in nodes {
+        h.add_str(nd.node_type)
+        h.add_opt(nd.relation)
+        h.add_opt(nd.schema)
+        h.add_opt(nd.alias)
+        h.add_str(nd.logical_path)
+        h.add_opt(nd.filter)
+        if nd.details is .Some(db) {
+            let d = db.view()
+            h.add_opt(d.index_name)
+            h.add_opt(d.cte_name)
+            h.add_opt(d.subplan_name)
+            h.add_opt(d.index_cond)
+            h.add_opt(d.hash_cond)
+            h.add_opt(d.merge_cond)
+            h.add_opt(d.join_filter)
+            h.add_opt(d.recheck_cond)
+            h.add_opt(d.one_time_filter)
+            h.add_opt(d.function_call)
+            h.add_opt(d.join_type)
+            h.add_opt(d.strategy)
+            h.add_opt(d.partial_mode)
+            h.add_opt(d.scan_direction)
+            if d.sort_key is .Some(list) {
+                h.add_byte(1u8)
+                for s in list {
+                    h.add_str(s)
+                }
+            } else {
+                h.add_byte(0u8)
+            }
+            if d.group_key is .Some(list) {
+                h.add_byte(1u8)
+                for s in list {
+                    h.add_str(s)
+                }
+            } else {
+                h.add_byte(0u8)
+            }
+        } else {
+            h.add_byte(0u8)
+        }
+    }
+}
+
+priv fn diff_hash_seed(plan_a_nodes: Vec<pgclot_core.model.PlanNode>, plan_b_nodes: Vec<pgclot_core.model.PlanNode>) -> u64 {
+    let h = pgclot_core.fingerprint.Sha256Seed.new()
+    h.add_byte(1u8)
+    feed_seed_nodes(mut h, plan_a_nodes)
+    h.add_byte(2u8)
+    feed_seed_nodes(mut h, plan_b_nodes)
+    h.finish()
+}
+
 pub fn match_plans(
     plan_a: pgclot_core.model.AnalysisResult,
     plan_b: pgclot_core.model.AnalysisResult,
@@ -3100,9 +3509,10 @@ pub fn match_plans(
     let na = plan_a.nodes.len()
     let nb = plan_b.nodes.len()
     let max_n = if na > nb { na } else { nb }
-    let ins = Interners.new(max_n)
-    let la = LeafArena.new(max_n)
-    let pc = PredCache.new()
+    let seed = diff_hash_seed(plan_a.nodes, plan_b.nodes)
+    let ins = Interners.new(max_n, seed)
+    let la = LeafArena.new(max_n, seed)
+    let pc = PredCache.new(seed)
     let join_sides: Vec<JoinSides> = []
     let (_, sa) = build_sigs_and_context(plan_a.nodes, mut ins, mut la, mut pc, mut join_sides)
     let (cb, sb) = build_sigs_and_context(plan_b.nodes, mut ins, mut la, mut pc, mut join_sides)
@@ -3117,7 +3527,7 @@ pub fn match_plans(
         unmatched_a: na,
         unmatched_b: nb,
     }
-    let idx = BucketIndex.new(nb)
+    let idx = BucketIndex.new(nb, seed)
     let bk_b = LinkedBuckets.new(nb, nb)
     if st.unmatched_a > 0u64 && st.unmatched_b > 0u64 {
         run_stage1(sa, sb, leaf_pool, pred_pool, js_view, mut st, mut idx, mut bk_b)

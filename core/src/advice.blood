@@ -1,9 +1,5 @@
 namespace pgclot_core.advice
 
-priv fn fmax(a: f64, b: f64) -> f64 {
-    if a > b { a } else { b }
-}
-
 priv fn mk(
     code: str,
     severity: pgclot_core.model.Severity,
@@ -221,7 +217,7 @@ priv fn eval_node(
     // #3 ROW_ESTIMATE_SKEW
     if n.rows.loops > 0u64 {
         if n.rows.skew_factor is .Some(f) {
-            let scale = fmax(n.rows.planned, n.rows.actual_per_loop) * n.rows.loops.to_f64()
+            let scale = std.f64.max(n.rows.planned, n.rows.actual_per_loop) * n.rows.loops.to_f64()
             if f >= 100.0 && scale >= 1000.0 {
                 res.push(mk(
                     "ROW_ESTIMATE_SKEW",
@@ -311,7 +307,7 @@ priv fn eval_node(
     // #7 INDEX_ONLY_HEAP_FETCHES
     if n.node_type == "Index Only Scan" || n.node_type == "Parallel Index Only Scan" {
         let hf = if n.details is .Some(db) { db.view().heap_fetches ?? 0u64 } else { 0u64 }
-        let frac = hf.to_f64() / fmax(n.rows.actual_total, 1.0)
+        let frac = hf.to_f64() / std.f64.max(n.rows.actual_total, 1.0)
         if hf >= 1000u64 && frac >= 0.25 {
             res.push(mk(
                 "INDEX_ONLY_HEAP_FETCHES",

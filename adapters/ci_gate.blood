@@ -10,12 +10,9 @@ pub const ESTIMATE_WARNING: str = "estimate-only diff; gating on root_total_cost
 @derive(Copy)
 pub struct CiGateConfig {
     pub enabled: bool,
-    pub max_time_regression: f64,
-    pub max_time_regression_explicit: bool,
-    pub max_buffer_regression: f64,
-    pub max_buffer_regression_explicit: bool,
-    pub max_cost_regression: f64,
-    pub max_cost_regression_explicit: bool,
+    pub max_time_regression: Option<f64> = .None,
+    pub max_buffer_regression: Option<f64> = .None,
+    pub max_cost_regression: Option<f64> = .None,
     pub min_ms: f64,
     pub min_buffer_blocks: i64,
     pub fail_on_spill: bool,
@@ -27,12 +24,7 @@ pub struct CiGateConfig {
 pub fn CiGateConfig.default() -> CiGateConfig {
     CiGateConfig {
         enabled: false,
-        max_time_regression: 15.0,
-        max_time_regression_explicit: false,
-        max_buffer_regression: 25.0,
-        max_buffer_regression_explicit: false,
-        max_cost_regression: 15.0,
-        max_cost_regression_explicit: false,
+
         min_ms: 1.0,
         min_buffer_blocks: 128i64,
         fail_on_spill: false,
@@ -57,13 +49,13 @@ priv fn invalid(msg: str) -> CiGateEvaluation {
 
 /// Validates thresholds only (shared with `cli_commands` for the unconditional `diff` checks).
 pub fn validate_thresholds(cfg: CiGateConfig) -> Option<str> {
-    if !std.f64.is_finite(cfg.max_time_regression) || cfg.max_time_regression < 0.0 {
+    if cfg.max_time_regression is .Some(v) && (!std.f64.is_finite(v) || v < 0.0) {
         return .Some("--max-time-regression must be a finite number >= 0")
     }
-    if !std.f64.is_finite(cfg.max_buffer_regression) || cfg.max_buffer_regression < 0.0 {
+    if cfg.max_buffer_regression is .Some(v) && (!std.f64.is_finite(v) || v < 0.0) {
         return .Some("--max-buffer-regression must be a finite number >= 0")
     }
-    if !std.f64.is_finite(cfg.max_cost_regression) || cfg.max_cost_regression < 0.0 {
+    if cfg.max_cost_regression is .Some(v) && (!std.f64.is_finite(v) || v < 0.0) {
         return .Some("--max-cost-regression must be a finite number >= 0")
     }
     if !std.f64.is_finite(cfg.min_ms) || cfg.min_ms < 0.0 {
@@ -131,10 +123,10 @@ pub fn evaluate(
     }
     let estimate = diff.diff_mode is .Estimate
     if estimate {
-        if cfg.max_time_regression_explicit {
+        if cfg.max_time_regression.is_some() {
             return invalid(estimate_msg("--max-time-regression"))
         }
-        if cfg.max_buffer_regression_explicit {
+        if cfg.max_buffer_regression.is_some() {
             return invalid(estimate_msg("--max-buffer-regression"))
         }
         if cfg.fail_on_spill {
@@ -147,7 +139,7 @@ pub fn evaluate(
             return invalid(estimate_msg("--fail-on-critical"))
         }
     }
-    if !estimate && cfg.max_buffer_regression_explicit && !both_buffers {
+    if !estimate && cfg.max_buffer_regression.is_some() && !both_buffers {
         return invalid("--max-buffer-regression requires EXPLAIN (BUFFERS)")
     }
 
@@ -158,28 +150,31 @@ pub fn evaluate(
     if estimate {
         // ---- Step C: estimate-only --------------------------------------------------------------
         warnings.push(ESTIMATE_WARNING.clone())
-        if cost_regressed(ds.root_total_cost, cfg.max_cost_regression) {
-            failures.push("max-cost-regression ${cfg.max_cost_regression}% exceeded on root_total_cost")
+        let cost_thr = cfg.max_cost_regression ?? 15.0
+        if cost_regressed(ds.root_total_cost, cost_thr) {
+            failures.push("max-cost-regression ${cost_thr}% exceeded on root_total_cost")
         }
     } else {
         // ---- Step B: analyzed -------------------------------------------------------------------
-        if time_regressed(ds.execution_ms, cfg.max_time_regression, cfg.min_ms) {
-            failures.push("max-time-regression ${cfg.max_time_regression}% exceeded on execution time")
+        let time_thr = cfg.max_time_regression ?? 15.0
+        if time_regressed(ds.execution_ms, time_thr, cfg.min_ms) {
+            failures.push("max-time-regression ${time_thr}% exceeded on execution time")
         }
         if both_buffers {
             let t = ds.total_buffers
             let min_buf = cfg.min_buffer_blocks.to_f64()
+            let buffer_thr = cfg.max_buffer_regression ?? 25.0
             let hit = if t.a > 0.0 {
-                t.delta >= min_buf && (t.delta_pct ?? 0.0) > cfg.max_buffer_regression
+                t.delta >= min_buf && (t.delta_pct ?? 0.0) > buffer_thr
             } else {
                 t.a == 0.0 && t.b > 0.0 && t.b >= min_buf
             }
             if hit {
-                failures.push("max-buffer-regression ${cfg.max_buffer_regression}% exceeded on total buffers")
+                failures.push("max-buffer-regression ${buffer_thr}% exceeded on total buffers")
             }
         }
-        if cfg.max_cost_regression_explicit && cost_regressed(ds.root_total_cost, cfg.max_cost_regression) {
-            failures.push("max-cost-regression ${cfg.max_cost_regression}% exceeded on root_total_cost")
+        if cfg.max_cost_regression is .Some(cost_thr) && cost_regressed(ds.root_total_cost, cost_thr) {
+            failures.push("max-cost-regression ${cost_thr}% exceeded on root_total_cost")
         }
         if cfg.fail_on_spill && has_added(diff, "TEMP_DISK_SPILL") {
             failures.push("fail-on-spill: new advice TEMP_DISK_SPILL")

@@ -13,10 +13,10 @@ pub struct DiffViewState {
     cached_rows: Vec<u64>,
     cost_a_dense: Vec<f64>,
     cost_a_has: Vec<bool>,
-    cost_a_extra: Map<u32, f64>,
+    cost_a_extra: std.BTreeMap<u32, f64>,
     cost_b_dense: Vec<f64>,
     cost_b_has: Vec<bool>,
-    cost_b_extra: Map<u32, f64>,
+    cost_b_extra: std.BTreeMap<u32, f64>,
 }
 
 pub fn DiffViewState.empty() -> DiffViewState {
@@ -29,14 +29,14 @@ pub fn DiffViewState.empty() -> DiffViewState {
         cached_rows: [],
         cost_a_dense: [],
         cost_a_has: [],
-        cost_a_extra: Map.new<u32, f64>(),
+        cost_a_extra: std.BTreeMap.new<u32, f64>(),
         cost_b_dense: [],
         cost_b_has: [],
-        cost_b_extra: Map.new<u32, f64>(),
+        cost_b_extra: std.BTreeMap.new<u32, f64>(),
     }
 }
 
-priv fn build_cost_table(nodes: Vec<pgclot_core.model.PlanNode>) -> (Vec<f64>, Vec<bool>, Map<u32, f64>) {
+priv fn build_cost_table(nodes: Vec<pgclot_core.model.PlanNode>) -> (Vec<f64>, Vec<bool>, std.BTreeMap<u32, f64>) {
     let n = nodes.len()
     let max_dense = if n * 4u64 + 16u64 < 65536u64 { n * 4u64 + 16u64 } else { 65536u64 }
     let max_id = 0u64
@@ -48,7 +48,7 @@ priv fn build_cost_table(nodes: Vec<pgclot_core.model.PlanNode>) -> (Vec<f64>, V
     }
     let dense = Vec.filled<f64>(max_id, 0.0)
     let has = Vec.filled<bool>(max_id, false)
-    let extra = Map.new<u32, f64>()
+    let extra = std.BTreeMap.new<u32, f64>()
     for nd in nodes {
         let id_u = nd.id.to_u64()
         if id_u < max_id {
@@ -61,12 +61,12 @@ priv fn build_cost_table(nodes: Vec<pgclot_core.model.PlanNode>) -> (Vec<f64>, V
     (dense, has, extra)
 }
 
-priv fn lookup_cost(dense: Vec<f64>, has: Vec<bool>, extra: Map<u32, f64>, id: u32) -> Option<f64> {
+priv fn lookup_cost(dense: Vec<f64>, has: Vec<bool>, extra: std.BTreeMap<u32, f64>, id: u32) -> Option<f64> {
     let id_u = id.to_u64()
     if id_u < has.len() {
         if has[id_u] { Option.Some(dense[id_u]) } else { Option.None }
     } else {
-        extra.lookup(id)
+        extra.get_cloned(id)
     }
 }
 
@@ -91,15 +91,15 @@ priv fn compute_rows(d: pgclot_core.model.DiffResult, changed_only: bool) -> Vec
 
 pub fn DiffViewState.from_diff(move diff: pgclot_core.model.DiffResult) -> DiffViewState {
     let is_est = diff.diff_mode == pgclot_core.model.DiffMode.Estimate
-    let (ca_d, ca_h, ca_e): (Vec<f64>, Vec<bool>, Map<u32, f64>) = if is_est {
+    let (ca_d, ca_h, ca_e): (Vec<f64>, Vec<bool>, std.BTreeMap<u32, f64>) = if is_est {
         build_cost_table(diff.plan_a_nodes)
     } else {
-        (Vec.new<f64>(), Vec.new<bool>(), Map.new<u32, f64>())
+        (Vec.new<f64>(), Vec.new<bool>(), std.BTreeMap.new<u32, f64>())
     }
-    let (cb_d, cb_h, cb_e): (Vec<f64>, Vec<bool>, Map<u32, f64>) = if is_est {
+    let (cb_d, cb_h, cb_e): (Vec<f64>, Vec<bool>, std.BTreeMap<u32, f64>) = if is_est {
         build_cost_table(diff.plan_b_nodes)
     } else {
-        (Vec.new<f64>(), Vec.new<bool>(), Map.new<u32, f64>())
+        (Vec.new<f64>(), Vec.new<bool>(), std.BTreeMap.new<u32, f64>())
     }
     let ridx = compute_rows(diff, false)
     DiffViewState {

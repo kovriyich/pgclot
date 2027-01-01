@@ -1707,7 +1707,7 @@ priv fn write_analysis_bottlenecks_all(
     count: u64,
     target_cap: u64,
 ) {
-    let lim = min_u64(count, plan.top_bottlenecks.len())
+    let lim = std.num.min(count, plan.top_bottlenecks.len())
     if lim == 0u64 {
         return
     }
@@ -1730,7 +1730,7 @@ priv fn write_analysis_advices_all(
     include_title: bool,
     detail_cap: u64,
 ) {
-    let lim = min_u64(count, plan.advices.len())
+    let lim = std.num.min(count, plan.advices.len())
     if lim == 0u64 {
         return
     }
@@ -1757,7 +1757,7 @@ priv fn write_analysis_nodes_k_within(
     limit: u64,
 ) -> bool {
     let n_nodes = plan.nodes.len()
-    let lim = min_u64(k, sorted_ids.len())
+    let lim = std.num.min(k, sorted_ids.len())
     if lim == 0u64 {
         return base_len + 1u64 <= limit
     }
@@ -1856,10 +1856,6 @@ priv fn analysis_header_len(
     len
 }
 
-priv fn min_u64(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
-}
-
 priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u64, script_safe: bool) -> std.bytes.Bytes {
     let limit = budget_byte_limit(budget)
     let total_n = plan.nodes.len()
@@ -1871,7 +1867,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
 
     let bn_cap = if budget <= 400u64 { 2u64 } else if budget <= 700u64 { 3u64 } else { 5u64 }
     let bn_target_cap = if budget <= 400u64 { 32u64 } else { 0u64 }
-    let bn_count = min_u64(plan.top_bottlenecks.len(), bn_cap)
+    let bn_count = std.num.min(plan.top_bottlenecks.len(), bn_cap)
     let bn_loss = plan.top_bottlenecks.len() > bn_count
     if bn_target_cap > 0u64 {
         let i = 0u64
@@ -1886,7 +1882,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
     let adv_cap = if budget <= 400u64 { 2u64 } else if budget <= 700u64 { 4u64 } else { plan.advices.len() }
     let adv_include_title = budget > 400u64
     let adv_detail_cap = if budget <= 400u64 { 80u64 } else if budget <= 700u64 { 120u64 } else { 0u64 }
-    let adv_count = min_u64(plan.advices.len(), adv_cap)
+    let adv_count = std.num.min(plan.advices.len(), adv_cap)
     let adv_loss = plan.advices.len() > adv_count
     let ai = 0u64
     while ai < adv_count {
@@ -1900,7 +1896,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
     }
 
     let base_truncated = meta_dropped || bn_loss || adv_loss
-    let render_cap = min_u64(
+    let render_cap = std.num.min(
         std.u64.saturating_add(limit, 256u64),
         std.u64.saturating_add(std.u64.saturating_mul(total_n, 256u64), 1024u64),
     )
@@ -1916,7 +1912,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
     }
 
     // Pre-render the fixed middle section (meta + summary + top_bottlenecks + advices) ONCE.
-    let mid_jb = Jb.with_capacity(min_u64(render_cap, 4096u64), script_safe)
+    let mid_jb = Jb.with_capacity(std.num.min(render_cap, 4096u64), script_safe)
     write_analysis_meta_budget(mut mid_jb, plan.meta, st.meta_tier)
     write_analysis_summary_budget(mut mid_jb, plan.summary, st.summary_tier)
     write_analysis_bottlenecks_all(mut mid_jb, plan, st.bn_count, st.bn_target_cap)
@@ -1939,7 +1935,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
         // Each compact node is >= 23 bytes (+1 comma) and omitted_nodes shrinks by at most 16 bytes.
         let max_hi = std.u64.saturating_add(rem, 16u64) / 23u64 + 1u64
         let can_fit_all = std.u64.saturating_mul(total_n, 23u64) <= limit
-        let top_k_need = if can_fit_all { total_n } else { min_u64(total_n, max_hi) }
+        let top_k_need = if can_fit_all { total_n } else { std.num.min(total_n, max_hi) }
         let sorted_ids = sorted_node_indices_top_k(plan, top_k_need)
         let total_children: Vec<u32> = std.Vec.filled(total_n, 0u32)
         for i in 0..total_n {
@@ -1982,7 +1978,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
 
         // Binary search in clamped range [0, hi) with O(mid) probes and early-abort.
         let lo = 0u64
-        let hi = min_u64(total_n, max_hi)
+        let hi = std.num.min(total_n, max_hi)
         let best_nodes_bytes = std.bytes.Bytes.new()
         while lo + 1u64 < hi {
             let mid = lo + (hi - lo) / 2u64
@@ -2021,7 +2017,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
 
     // Step 4 fallback chain (§C.6): node_count == 0, truncated == true.
     let omitted_all = total_n.to_u32()
-    let j = Jb.with_capacity(min_u64(limit + 256u64, 4096u64), script_safe)
+    let j = Jb.with_capacity(std.num.min(limit + 256u64, 4096u64), script_safe)
 
     // 5. Stream-append advices (single O(K) pass).
     if st.adv_count > 0u64 {
@@ -2034,7 +2030,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
             let arr_start = j.b.len()
             j.b.push_str(",\"advices\":[")
             let kept = 0u64
-            let lim_a = min_u64(st.adv_count, plan.advices.len())
+            let lim_a = std.num.min(st.adv_count, plan.advices.len())
             let i = 0u64
             while i < lim_a {
                 let prev = j.b.len()
@@ -2070,7 +2066,7 @@ priv fn render_analysis_budget(plan: pgclot_core.model.AnalysisResult, budget: u
             let arr_start = j.b.len()
             j.b.push_str(",\"top_bottlenecks\":[")
             let kept = 0u64
-            let lim_b = min_u64(st.bn_count, plan.top_bottlenecks.len())
+            let lim_b = std.num.min(st.bn_count, plan.top_bottlenecks.len())
             let i = 0u64
             while i < lim_b {
                 let prev = j.b.len()
@@ -2555,7 +2551,7 @@ priv fn stream_advice_refs_into(
     max_count: u64,
     max_sec_bytes: u64,
 ) -> bool {
-    let lim = min_u64(max_count, items.len())
+    let lim = std.num.min(max_count, items.len())
     if lim == 0u64 {
         return true
     }
@@ -2592,7 +2588,7 @@ priv fn stream_shapes_into(
     max_count: u64,
     max_sec_bytes: u64,
 ) -> bool {
-    let lim = min_u64(max_count, items.len())
+    let lim = std.num.min(max_count, items.len())
     if lim == 0u64 {
         return true
     }
@@ -2630,7 +2626,7 @@ priv fn stream_regressions_into(
     max_count: u64,
     max_sec_bytes: u64,
 ) -> bool {
-    let lim = min_u64(max_count, diff.regressions.len())
+    let lim = std.num.min(max_count, diff.regressions.len())
     if lim == 0u64 {
         return true
     }
@@ -2669,10 +2665,10 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
     let shape_cap = if budget <= 400u64 { 2u64 } else if budget <= 700u64 { 6u64 } else { diff.shape_changes.len() }
     let reg_cap = if budget <= 400u64 { 1u64 } else if budget <= 700u64 { 4u64 } else { diff.regressions.len() }
 
-    let adv_added_count = min_u64(diff.advice_added.len(), adv_cap)
-    let adv_resolved_count = min_u64(diff.advice_resolved.len(), adv_cap)
-    let shape_count = min_u64(diff.shape_changes.len(), shape_cap)
-    let reg_count = min_u64(diff.regressions.len(), reg_cap)
+    let adv_added_count = std.num.min(diff.advice_added.len(), adv_cap)
+    let adv_resolved_count = std.num.min(diff.advice_resolved.len(), adv_cap)
+    let shape_count = std.num.min(diff.shape_changes.len(), shape_cap)
+    let reg_count = std.num.min(diff.regressions.len(), reg_cap)
     let include_ref_summary = budget > 700u64
 
     let base_loss = adv_added_count < diff.advice_added.len()
@@ -2685,7 +2681,7 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
     let has_nodes = total_plan_nodes > 0u64
     let omitted_all = total_plan_nodes.to_u32()
 
-    let render_cap = min_u64(
+    let render_cap = std.num.min(
         std.u64.saturating_add(limit, 256u64),
         std.u64.saturating_add(
             std.u64.saturating_mul(total_plan_nodes + diff.node_diffs.len(), 256u64),
@@ -2701,7 +2697,7 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
         // Stream the 4 mid sections in keep-priority order (advice_added -> advice_resolved -> shape_changes -> regressions).
         let rem = limit - j.b.len() - 1u64
 
-        let buf_adv_add = Jb.with_capacity(min_u64(rem, 512u64), script_safe)
+        let buf_adv_add = Jb.with_capacity(std.num.min(rem, 512u64), script_safe)
         let all_adv_add = stream_advice_refs_into(
             mut buf_adv_add,
             ",\"advice_added\":[",
@@ -2716,7 +2712,7 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
         }
 
         let rem2 = rem - buf_adv_add.b.len()
-        let buf_adv_res = Jb.with_capacity(min_u64(rem2, 512u64), script_safe)
+        let buf_adv_res = Jb.with_capacity(std.num.min(rem2, 512u64), script_safe)
         let all_adv_res = stream_advice_refs_into(
             mut buf_adv_res,
             ",\"advice_resolved\":[",
@@ -2732,7 +2728,7 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
         }
 
         let rem3 = rem2 - buf_adv_res.b.len()
-        let buf_shape = Jb.with_capacity(min_u64(rem3, 512u64), script_safe)
+        let buf_shape = Jb.with_capacity(std.num.min(rem3, 512u64), script_safe)
         let all_shape = stream_shapes_into(mut buf_shape, diff.shape_changes, shape_count, rem3)
         if !all_shape {
             j.b.push_bytes(buf_shape.b.view_of())
@@ -2743,7 +2739,7 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
         }
 
         let rem4 = rem3 - buf_shape.b.len()
-        let buf_reg = Jb.with_capacity(min_u64(rem4, 1024u64), script_safe)
+        let buf_reg = Jb.with_capacity(std.num.min(rem4, 1024u64), script_safe)
         let all_reg = stream_regressions_into(mut buf_reg, diff, reg_count, rem4)
         // Emit the 4 sections in canonical JSON field order: shape, advice_added, advice_resolved, regressions.
         let mid_start = j.b.len()
@@ -2764,7 +2760,7 @@ priv fn render_diff_budget(diff: pgclot_core.model.DiffResult, budget: u64, scri
         if total_nd > 0u64 && j.b.len() + 17u64 <= limit {
             let rem_nd = limit - j.b.len() - 16u64
             // Each compact NodeDiff is >= 39 bytes (`{"match_kind":"exact","status":"added"}`).
-            let max_nd_k = min_u64(total_nd, rem_nd / 36u64 + 2u64)
+            let max_nd_k = std.num.min(total_nd, rem_nd / 36u64 + 2u64)
             let nd_ids = sorted_nd_indices_top_k(diff, max_nd_k)
             j.b.push_str(",\"node_diffs\":[")
             let i = 0u64

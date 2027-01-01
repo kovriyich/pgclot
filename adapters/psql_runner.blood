@@ -773,14 +773,17 @@ pub fn resolve_effective_dsn(dsn: Option<str>) -> Option<str> needs { std.sys.En
 }
 
 // Pure option, DSN, and SQL preflight (no process spawning, no signal installation).
-pub fn preflight(opts: PsqlRunOptions) -> str fails { PsqlError } {
+// Returns the SQL and the parsed DSN parts so callers never strip the DSN twice.
+pub fn preflight(opts: PsqlRunOptions) -> (str, Option<DsnParts>) fails { PsqlError } {
     validate_options(opts)?
+    let parts: Option<DsnParts> = .None
     if opts.dsn is .Some(d) {
         if !d.is_empty() {
-            let _ = strip_dsn_password(d)?
+            parts = .Some(strip_dsn_password(d)?)
         }
     }
-    validate_sql(opts)?
+    let clean_sql = validate_sql(opts)?
+    (clean_sql, parts)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1147,15 +1150,12 @@ pub fn prepare_run(
     let effective = resolve_effective_dsn(opts.dsn)
     let eff_opts = opts.clone()
     eff_opts.dsn = effective.clone()
-    let clean_sql = preflight(eff_opts)?
+    let (clean_sql, dsn_parts) = preflight(eff_opts)?
     let sanitized: Option<str> = .None
     let password: Option<str> = .None
-    if effective is .Some(d) {
-        if !d.is_empty() {
-            let parts = strip_dsn_password(d)?
-            sanitized = .Some(parts.dsn)
-            password = parts.password
-        }
+    if dsn_parts is .Some(parts) {
+        sanitized = .Some(parts.dsn)
+        password = parts.password
     }
     let program = resolve_program(eff_opts.psql_bin)?
     PreparedPsqlRun {

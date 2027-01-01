@@ -16,40 +16,27 @@ namespace pgclot_core
 // - pgclot_core.budget_json (RFC 8259 JSON and progressive --budget serializer)
 
 pub struct MetaContext {
-    pub run_id: Option<i64>,
-    pub query_fingerprint: Option<str>,
-    pub fp_source: Option<pgclot_core.model.FpSource>,
-    pub tags: Vec<str>,
-    pub label: Option<str>,
-    pub pg_version: Option<str>,
+    pub run_id: Option<i64> = .None,
+    pub query_fingerprint: Option<str> = .None,
+    pub fp_source: Option<pgclot_core.model.FpSource> = .None,
+    pub tags: Vec<str> = [],
+    pub label: Option<str> = .None,
+    pub pg_version: Option<str> = .None,
 }
 
 pub fn MetaContext.default() -> MetaContext {
-    let tags: Vec<str> = []
-    MetaContext {
-        run_id: .None,
-        query_fingerprint: .None,
-        fp_source: .None,
-        tags,
-        label: .None,
-        pg_version: .None,
-    }
+    MetaContext {}
 }
 
 pub struct AnalyzeOptions {
-    pub sql: Option<str>,
-    pub redact: pgclot_core.redact.RedactMode,
-    pub max_input_bytes: u64,
-    pub meta_overrides: MetaContext,
+    pub sql: Option<str> = .None,
+    pub redact: pgclot_core.redact.RedactMode = .None,
+    pub max_input_bytes: u64 = pgclot_core.model.DEFAULT_MAX_INPUT_BYTES,
+    pub meta_overrides: MetaContext = MetaContext {},
 }
 
 pub fn AnalyzeOptions.default() -> AnalyzeOptions {
-    AnalyzeOptions {
-        sql: .None,
-        redact: .None,
-        max_input_bytes: pgclot_core.model.DEFAULT_MAX_INPUT_BYTES,
-        meta_overrides: MetaContext.default(),
-    }
+    AnalyzeOptions {}
 }
 
 pub struct DiffRequest {

@@ -96,7 +96,7 @@ priv fn pair_state(a: str, b: str) -> pgclot.adapters.tui.views.TuiAppState need
     let pa = fixture(a)?
     let pb = fixture(b)?
     let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
-    pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, move pb)
+    pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move pa, move pb)
 }
 
 priv fn run_row(id: i64, fp: str, ts: i64, label: str, tags: Vec<str>) -> pgclot.adapters.store_ops.RunSummaryRow {
@@ -685,7 +685,7 @@ test "estimate diff: banner, n/a percentages, f keeps operator/join changes, zer
         let a = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":0.0}}]")?
         let b = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Index Name\":\"t_idx\",\"Plan Rows\":1,\"Total Cost\":5.0}}]")?
         let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a, move b)
         let f = frame(mut st, 120u16, 30u16)
         assert f.contains("ESTIMATE DIFF")
         assert !f.contains("NaN")
@@ -697,7 +697,8 @@ test "estimate diff: banner, n/a percentages, f keeps operator/join changes, zer
         // identical plans: filtered list is empty
         let p = fixture("01_simple_seq_vs_idx.json")?
         let same = pgclot_core.diff.diff_plans(p, "A", p, "B", pgclot_core.model.DiffOptions.default())
-        let st2 = pgclot.adapters.tui.views.TuiAppState.from_diff(move same, p.clone(), move p)
+        let p_for_a = p.clone()
+        let st2 = pgclot.adapters.tui.views.TuiAppState.from_diff(move same, move p_for_a, move p)
         let _ = press(mut st2, 102u32)
         assert st2.diff.row_count() == 0u64
         let h = frame(mut st2, 100u16, 24u16)
@@ -839,7 +840,7 @@ test "estimate diff shows cost deltas, not 0.00 ms" {
         let a = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":1500.0}}]")?
         let b = analyze("[{\"Plan\":{\"Node Type\":\"Index Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Index Name\":\"t_idx\",\"Plan Rows\":1,\"Total Cost\":8.5}}]")?
         let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a, move b)
         let f = frame(mut st, 140u16, 30u16)
         assert f.contains("Δ cost -1491.50")
         assert !f.contains("0.00 ms")
@@ -941,7 +942,7 @@ test "diff Enter jumps to B node or inspects Removed node from retained plan_a" 
         let a = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":20.0,\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":10.0}]}}]")?
         let b = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":10.0}}]")?
         let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a, move b)
         assert st.plan_a.is_some()
         let saw_b_jump = false
         let saw_removed_inspect = false
@@ -973,7 +974,7 @@ test "diff Enter refuses stale tree after apply_plan" {
         let b = analyze("[{\"Plan\":{\"Node Type\":\"Aggregate\",\"Plan Rows\":1,\"Total Cost\":10.0}}]")?
         let c = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"other\",\"Alias\":\"other\",\"Plan Rows\":1,\"Total Cost\":5.0}}]")?
         let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, move b)
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a, move b)
         assert st.diff_tree_synced
         st.apply_plan(move c)
         assert !st.diff_tree_synced
@@ -1197,7 +1198,8 @@ test "diff: advice_added is C_RED, advice_resolved is C_GREEN, positive delta ro
         assert d.advice_added.len() > 0u64
         let d_rev = pgclot_core.diff.diff_plans(b, "B", a, "A", pgclot_core.model.DiffOptions.default())
         assert d_rev.advice_resolved.len() > 0u64
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, a, b.clone())
+        let a_for_state = a.clone()
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a_for_state, b.clone())
         let lines = st.diff.lines(140u64, 24u64)
         let txt = lines_text(lines)
         assert txt.contains("Δ rows +")
@@ -1211,7 +1213,7 @@ test "diff: advice_added is C_RED, advice_resolved is C_GREEN, positive delta ro
             }
         }
         assert saw_red_added
-        let st_rev = pgclot.adapters.tui.views.TuiAppState.from_diff(move d_rev, b, move a)
+        let st_rev = pgclot.adapters.tui.views.TuiAppState.from_diff(move d_rev, move b, move a)
         let rlines = st_rev.diff.lines(140u64, 24u64)
         let rlast = rlines[rlines.len() - 1u64]
         let saw_green_res = false
@@ -1331,7 +1333,7 @@ test "P2 #7: inspecting Removed diff node restores Plan B on Advice, c/w, and Di
         assert pa.nodes.len() == 2u64
         assert pb.nodes.len() == 3u64
         let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, move pb)
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move pa, move pb)
         st.set_viewport(120u64, 30u64)
 
         // Find the Removed row (t_old only exists in Plan A)
@@ -1590,7 +1592,8 @@ test "P2 #8: TuiAppState.plan_b is retained after from_diff and apply_diff" {
         let pa = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
         let pb = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
         let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, pa, pb.clone())
+        let pa_for_state = pa.clone()
+        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move pa_for_state, pb.clone())
         assert st.plan_a.is_some()
         assert st.plan_b.is_some()
         if st.plan_b is .Some(kept_b) {

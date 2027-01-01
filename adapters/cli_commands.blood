@@ -1067,7 +1067,7 @@ pub fn exec_run(o: RunOptions) -> CommandOutcome
 
 priv fn gate_flags_used(g: pgclot.adapters.ci_gate.CiGateConfig) -> bool {
     g.fail_on_spill || g.fail_on_seq_scan || g.fail_on_critical || g.fail_on_shape_change
-        || g.max_time_regression_explicit || g.max_buffer_regression_explicit || g.max_cost_regression_explicit
+        || g.max_time_regression.is_some() || g.max_buffer_regression.is_some() || g.max_cost_regression.is_some()
 }
 
 priv fn validate_diff(o: DiffCommandOptions) -> str fails { CmdError } {

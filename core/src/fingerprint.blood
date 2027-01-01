@@ -375,6 +375,43 @@ pub fn sha256_hex16(data: [u8]) -> str {
     hex16_from_words(st.finish_words())
 }
 
+pub struct Sha256Seed {
+    st: Sha256State,
+}
+
+pub fn Sha256Seed.new() -> Sha256Seed {
+    Sha256Seed { st: Sha256State.new() }
+}
+
+pub fn Sha256Seed.add_byte(mut h: Sha256Seed, b: u8) {
+    h.st.update_byte(b)
+}
+
+pub fn Sha256Seed.add_str(mut h: Sha256Seed, s: str) {
+    let n = s.len()
+    let i = 0u64
+    while i < 8u64 {
+        h.st.update_byte((n >> (i * 8u64)).to_u8())
+        i += 1u64
+    }
+    let b: [u8] = s
+    h.st.update(b)
+}
+
+pub fn Sha256Seed.add_opt(mut h: Sha256Seed, s: Option<str>) {
+    if s is .Some(v) {
+        h.add_byte(1u8)
+        h.add_str(v)
+    } else {
+        h.add_byte(0u8)
+    }
+}
+
+pub fn Sha256Seed.finish(mut h: Sha256Seed) -> u64 {
+    let w = h.st.finish_words()
+    (w[0].to_u64() << 32u64) | w[1].to_u64()
+}
+
 // ---------------------------------------------------------------------------
 // Zero-allocation virtual entry comparators (exact parity with string concat)
 // ---------------------------------------------------------------------------

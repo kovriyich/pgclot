@@ -631,13 +631,7 @@ pub fn repeat(s: str, n: u64) -> str {
         push_repeated_chunk(mut out, DOTS_16, 16u64, n)
         return out.finish()
     }
-    let out = std.text.Builder.with_capacity(s.len() * n)
-    let i = 0u64
-    while i < n {
-        out.push_str(s)
-        i += 1u64
-    }
-    out.finish()
+    std.text.repeat(s, n)
 }
 
 /// A faint horizontal hairline rule of `cols` box-drawing dashes.

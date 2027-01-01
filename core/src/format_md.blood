@@ -2,12 +2,12 @@ namespace pgclot_core.format_md
 
 @derive(Copy, Eq)
 pub struct FormatOptions {
-    pub ascii: bool,    // --ascii: strictly 7-bit ASCII chrome
-    pub no_color: bool, // --no-color: no ANSI escape sequences
+    pub ascii: bool = false,    // --ascii: strictly 7-bit ASCII chrome
+    pub no_color: bool = false, // --no-color: no ANSI escape sequences
 }
 
 pub fn FormatOptions.default() -> FormatOptions {
-    FormatOptions { ascii: false, no_color: false }
+    FormatOptions {}
 }
 
 priv const SPACES64: str = "                                                                "
@@ -132,10 +132,6 @@ pub fn fmt_bytes(bytes: u64) -> str {
     out.push(fmt_fixed(bytes.to_f64() / (1024.0 * 1024.0 * 1024.0), 2u8))
     out.push(" GiB")
     out
-}
-
-priv fn max_u64(a: u64, b: u64) -> u64 {
-    if a > b { a } else { b }
 }
 
 priv fn fmt_num(x: f64) -> str {
@@ -922,8 +918,8 @@ pub fn render_analysis_table(plan: pgclot_core.model.AnalysisResult, opts: Forma
             let nw = fast_char_count(nl)
             let tgt = sanitize(b.target)
             let tw = fast_char_count(tgt)
-            w_node = max_u64(w_node, nw)
-            w_tgt = max_u64(w_tgt, tw)
+            w_node = std.num.max(w_node, nw)
+            w_tgt = std.num.max(w_tgt, tw)
             let eb: str = ""
             eb.push_u64(b.exclusive_buffers)
             rows.push(BnTableRow {
@@ -966,8 +962,8 @@ pub fn render_analysis_table(plan: pgclot_core.model.AnalysisResult, opts: Forma
             let nw = fast_char_count(nl)
             let tgt = sanitize(b.target)
             let tw = fast_char_count(tgt)
-            w_node = max_u64(w_node, nw)
-            w_tgt = max_u64(w_tgt, tw)
+            w_node = std.num.max(w_node, nw)
+            w_tgt = std.num.max(w_tgt, tw)
             let idx = b.node_id.to_u64()
             let (cost_s, rows_s) = if idx < plan.nodes.len() {
                 (fmt_num(plan.nodes[idx].cost.total), fmt_num(plan.nodes[idx].rows.planned))
@@ -1275,16 +1271,16 @@ priv fn render_diff_rows_table(
         let aw = fast_char_count(na)
         let nb = sanitize(node_id_label(r.node_b_id, r.label_b))
         let bw = fast_char_count(nb)
-        w_match = max_u64(w_match, mw)
-        w_a = max_u64(w_a, aw)
-        w_b = max_u64(w_b, bw)
+        w_match = std.num.max(w_match, mw)
+        w_a = std.num.max(w_a, aw)
+        w_b = std.num.max(w_b, bw)
         if analyzed {
             let s1 = fmt_signed_ms(r.delta_exclusive_ms)
             let s2 = fmt_signed_i64(r.delta_exclusive_buffers)
             let s1w = s1.len()
             let s2w = s2.len()
-            w_d1 = max_u64(w_d1, s1w)
-            w_d2 = max_u64(w_d2, s2w)
+            w_d1 = std.num.max(w_d1, s1w)
+            w_d2 = std.num.max(w_d2, s2w)
             formatted.push(DiffTableRow {
                 match_s: ms,
                 match_w: mw,
@@ -1303,7 +1299,7 @@ priv fn render_diff_rows_table(
                 - lookup_node_cost(diff.plan_a_nodes, r.node_a_id)
             let s1 = fmt_signed_num(dc)
             let s1w = s1.len()
-            w_d1 = max_u64(w_d1, s1w)
+            w_d1 = std.num.max(w_d1, s1w)
             formatted.push(DiffTableRow {
                 match_s: ms,
                 match_w: mw,

@@ -147,7 +147,7 @@ pub fn NodeDiffStatus.as_str(s: NodeDiffStatus) -> str {
     }
 }
 
-@derive(Eq)
+@derive(Copy, Eq)
 pub struct Buffers {
     pub shared_hit: u64,
     pub shared_read: u64,
@@ -224,6 +224,7 @@ pub fn Buffers.total_read_bytes(b: Buffers) -> u64 {
     sat_mul(sat_add(blocks, b.temp_read), BLCKSZ)
 }
 
+@derive(Copy)
 pub struct SummaryBuffers {
     pub shared_hit: u64,
     pub shared_read: u64,
@@ -312,75 +313,75 @@ pub struct TriggerInfo {
 
 @derive(Copy)
 pub struct JitInfo {
-    pub functions: u64,
-    pub inlining: bool,
-    pub optimization: bool,
-    pub expressions: bool,
-    pub deforming: bool,
-    pub timing_generation_ms: f64,
-    pub timing_inlining_ms: f64,
-    pub timing_optimization_ms: f64,
-    pub timing_emission_ms: f64,
-    pub timing_deform_ms: f64,
-    pub timing_total_ms: f64,
+    pub functions: u64 = 0,
+    pub inlining: bool = false,
+    pub optimization: bool = false,
+    pub expressions: bool = false,
+    pub deforming: bool = false,
+    pub timing_generation_ms: f64 = 0.0,
+    pub timing_inlining_ms: f64 = 0.0,
+    pub timing_optimization_ms: f64 = 0.0,
+    pub timing_emission_ms: f64 = 0.0,
+    pub timing_deform_ms: f64 = 0.0,
+    pub timing_total_ms: f64 = 0.0,
 }
 
 pub struct NodeDetails {
-    pub filter: Option<str>,
-    pub index_cond: Option<str>,
-    pub hash_cond: Option<str>,
-    pub merge_cond: Option<str>,
-    pub join_filter: Option<str>,
-    pub recheck_cond: Option<str>,
-    pub one_time_filter: Option<str>,
-    pub sort_key: Option<Vec<str>>,
-    pub group_key: Option<Vec<str>>,
-    pub cache_key: Option<str>,
-    pub function_call: Option<str>,
-    pub output: Option<Vec<str>>,
-    pub rows_removed_by_filter: Option<f64>,
-    pub rows_removed_by_join_filter: Option<f64>,
-    pub rows_removed_by_index_recheck: Option<f64>,
-    pub sort_method: Option<str>,
-    pub sort_space_type: Option<str>,
-    pub sort_space_kb: Option<u64>,
-    pub hash_batches: Option<u64>,
-    pub lossy_heap_blocks: Option<u64>,
-    pub heap_fetches: Option<u64>,
-    pub subplans_removed: Option<u64>,
-    pub join_type: Option<str>,
-    pub strategy: Option<str>,
-    pub scan_direction: Option<str>,
-    pub partial_mode: Option<str>,
+    pub filter: Option<str> = .None,
+    pub index_cond: Option<str> = .None,
+    pub hash_cond: Option<str> = .None,
+    pub merge_cond: Option<str> = .None,
+    pub join_filter: Option<str> = .None,
+    pub recheck_cond: Option<str> = .None,
+    pub one_time_filter: Option<str> = .None,
+    pub sort_key: Option<Vec<str>> = .None,
+    pub group_key: Option<Vec<str>> = .None,
+    pub cache_key: Option<str> = .None,
+    pub function_call: Option<str> = .None,
+    pub output: Option<Vec<str>> = .None,
+    pub rows_removed_by_filter: Option<f64> = .None,
+    pub rows_removed_by_join_filter: Option<f64> = .None,
+    pub rows_removed_by_index_recheck: Option<f64> = .None,
+    pub sort_method: Option<str> = .None,
+    pub sort_space_type: Option<str> = .None,
+    pub sort_space_kb: Option<u64> = .None,
+    pub hash_batches: Option<u64> = .None,
+    pub lossy_heap_blocks: Option<u64> = .None,
+    pub heap_fetches: Option<u64> = .None,
+    pub subplans_removed: Option<u64> = .None,
+    pub join_type: Option<str> = .None,
+    pub strategy: Option<str> = .None,
+    pub scan_direction: Option<str> = .None,
+    pub partial_mode: Option<str> = .None,
 }
 
 pub struct RawNode {
-    pub node_type: str,
-    pub parent_relationship: Option<str>,
-    pub subplan_name: Option<str>,
-    pub cte_name: Option<str>,
-    pub relation_name: Option<str>,
-    pub schema: Option<str>,
-    pub alias: Option<str>,
-    pub index_name: Option<str>,
-    pub parallel_aware: bool,
-    pub single_copy: bool,
-    pub startup_cost: f64,
-    pub total_cost: f64,
-    pub plan_rows: f64,
-    pub plan_width: u64,
-    pub actual_startup_time: Option<f64>,
-    pub actual_total_time: Option<f64>,
-    pub actual_rows: Option<f64>,
-    pub actual_loops: Option<u64>,
-    pub buffers: Buffers,
-    pub io_timing: IoTiming,
-    pub wal: WalStats,
-    pub details: NodeDetails,
-    pub workers_planned: u32,
-    pub workers_launched: u32,
-    pub workers: Vec<WorkerStats>,
-    pub plans: Vec<RawNode>,
+    pub node_type: str = "",
+    pub parent_relationship: Option<str> = .None,
+    pub subplan_name: Option<str> = .None,
+    pub cte_name: Option<str> = .None,
+    pub relation_name: Option<str> = .None,
+    pub schema: Option<str> = .None,
+    pub alias: Option<str> = .None,
+    pub index_name: Option<str> = .None,
+    pub parallel_aware: bool = false,
+    pub single_copy: bool = false,
+    pub startup_cost: f64 = 0.0,
+    pub total_cost: f64 = 0.0,
+    pub plan_rows: f64 = 0.0,
+    pub plan_width: u64 = 0,
+    pub actual_startup_time: Option<f64> = .None,
+    pub actual_total_time: Option<f64> = .None,
+    pub actual_rows: Option<f64> = .None,
+    pub actual_loops: Option<u64> = .None,
+    pub buffers: Buffers = Buffers.zero(),
+    pub io_timing: IoTiming = IoTiming.zero(false),
+    pub wal: WalStats = WalStats.zero(),
+    pub details: NodeDetails = NodeDetails {},
+    pub workers_planned: u32 = 0,
+    pub workers_launched: u32 = 0,
+    pub workers: Vec<WorkerStats> = [],
+    pub plans: Vec<RawNode> = [],
 }
 
 pub struct RawPlanRoot {
@@ -961,8 +962,8 @@ pub fn MetricDelta.compute(a: f64, b: f64) -> MetricDelta {
 
 @derive(Copy)
 pub struct DiffOptions {
-    pub min_ms: f64,
-    pub min_buf_blocks: u64,
+    pub min_ms: f64 = DEFAULT_MIN_MS,
+    pub min_buf_blocks: u64 = DEFAULT_MIN_BUF_BLOCKS,
 }
 
 pub fn DiffOptions.default() -> DiffOptions {
@@ -1109,5 +1110,11 @@ pub fn CoreError.display(e: CoreError) -> str {
             out.push(message)
             out
         },
+    }
+}
+
+impl std.Show for CoreError {
+    fn show(e: CoreError, mut s: str) {
+        s.push(CoreError.display(e))
     }
 }

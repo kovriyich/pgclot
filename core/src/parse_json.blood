@@ -1784,37 +1784,6 @@ priv fn IoAcc.finish(a: IoAcc) -> pgclot_core.model.IoTiming {
 // Empty PlanNode template
 // ---------------------------------------------------------------------------
 
-priv fn empty_details() -> pgclot_core.model.NodeDetails {
-    pgclot_core.model.NodeDetails {
-        filter: .None,
-        index_cond: .None,
-        hash_cond: .None,
-        merge_cond: .None,
-        join_filter: .None,
-        recheck_cond: .None,
-        one_time_filter: .None,
-        sort_key: .None,
-        group_key: .None,
-        cache_key: .None,
-        function_call: .None,
-        output: .None,
-        rows_removed_by_filter: .None,
-        rows_removed_by_join_filter: .None,
-        rows_removed_by_index_recheck: .None,
-        sort_method: .None,
-        sort_space_type: .None,
-        sort_space_kb: .None,
-        hash_batches: .None,
-        lossy_heap_blocks: .None,
-        heap_fetches: .None,
-        subplans_removed: .None,
-        join_type: .None,
-        strategy: .None,
-        scan_direction: .None,
-        partial_mode: .None,
-    }
-}
-
 priv fn empty_plan_node(id: u32, parent_id: Option<u32>, depth: u32) -> pgclot_core.model.PlanNode {
     pgclot_core.model.PlanNode {
         id,
@@ -3322,19 +3291,7 @@ priv fn parse_jit_streaming(
         return .None
     }
     enter_container(src, mut st, '{')?
-    let jit = pgclot_core.model.JitInfo {
-        functions: 0u64,
-        inlining: false,
-        optimization: false,
-        expressions: false,
-        deforming: false,
-        timing_generation_ms: 0.0,
-        timing_inlining_ms: 0.0,
-        timing_optimization_ms: 0.0,
-        timing_emission_ms: 0.0,
-        timing_deform_ms: 0.0,
-        timing_total_ms: 0.0,
-    }
+    let jit = pgclot_core.model.JitInfo {}
     let scratch: str = ""
     skip_ws(src, mut st)
     if st.pos < n && src[st.pos] == '}' {
@@ -4049,41 +4006,12 @@ pub fn parse_explain_json_flat(
 // Iterative RawNode reconstruction for legacy `parse_explain_json` API (no Box)
 // ---------------------------------------------------------------------------
 
-priv fn empty_raw_node() -> pgclot_core.model.RawNode {
-    let workers: Vec<pgclot_core.model.WorkerStats> = []
-    let plans: Vec<pgclot_core.model.RawNode> = []
-    pgclot_core.model.RawNode {
-        node_type: "",
-        parent_relationship: .None,
-        subplan_name: .None,
-        cte_name: .None,
-        relation_name: .None,
-        schema: .None,
-        alias: .None,
-        index_name: .None,
-        parallel_aware: false,
-        single_copy: false,
-        startup_cost: 0.0,
-        total_cost: 0.0,
-        plan_rows: 0.0,
-        plan_width: 0u64,
-        actual_startup_time: .None,
-        actual_total_time: .None,
-        actual_rows: .None,
-        actual_loops: .None,
-        buffers: pgclot_core.model.Buffers.zero(),
-        io_timing: pgclot_core.model.IoTiming.zero(false),
-        wal: pgclot_core.model.WalStats.zero(),
-        details: empty_details(),
-        workers_planned: 0u32,
-        workers_launched: 0u32,
-        workers,
-        plans,
-    }
-}
-
-priv fn flat_to_raw_plan_root(move parsed: ParsedInternal) -> pgclot_core.model.RawPlanRoot {
-    let ParsedInternal { flat, plan_widths, node_flags } = move parsed
+pub fn raw_plan_root_from_flat(
+    move flat: FlatParsedPlan,
+    plan_widths: Vec<u64>,
+    node_flags: Vec<u8>,
+    root_parent_none_by_index: bool,
+) -> pgclot_core.model.RawPlanRoot {
     let FlatParsedPlan {
         input_format,
         nodes,
@@ -4139,7 +4067,9 @@ priv fn flat_to_raw_plan_root(move parsed: ParsedInternal) -> pgclot_core.model.
                 (dv.subplan_name.clone(), dv.cte_name.clone(), dv.index_name.clone())
             },
         }
-        let parent_relationship: Option<str> = if (flags & FLAG_HAS_PARENT_REL) != 0u8 {
+        let parent_relationship: Option<str> = if root_parent_none_by_index {
+            if i == 0u64 { .None } else { .Some(nd.parent_rel) }
+        } else if (flags & FLAG_HAS_PARENT_REL) != 0u8 {
             .Some(nd.parent_rel)
         } else {
             .None
@@ -4186,7 +4116,7 @@ priv fn flat_to_raw_plan_root(move parsed: ParsedInternal) -> pgclot_core.model.
     let root_opt: Option<pgclot_core.model.RawNode> = if count > 0u64 { std.mem.replace(mut raw_slots[0u64], .None) } else { .None }
     let root_plan = match move root_opt {
         .Some(r) => r,
-        .None => empty_raw_node(),
+        .None => pgclot_core.model.RawNode {},
     }
     pgclot_core.model.RawPlanRoot {
         input_format,
@@ -4203,6 +4133,11 @@ priv fn flat_to_raw_plan_root(move parsed: ParsedInternal) -> pgclot_core.model.
         has_buffers,
         has_io_timing,
     }
+}
+
+priv fn flat_to_raw_plan_root(move parsed: ParsedInternal) -> pgclot_core.model.RawPlanRoot {
+    let ParsedInternal { flat, plan_widths, node_flags } = move parsed
+    raw_plan_root_from_flat(move flat, plan_widths, node_flags, false)
 }
 
 pub fn parse_explain_json(

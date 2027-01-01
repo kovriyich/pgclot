@@ -335,11 +335,11 @@ pub fn run_tui_plan(move plan: pgclot_core.model.AnalysisResult, opts: TuiLaunch
 
 pub fn run_tui_diff(
     move diff: pgclot_core.model.DiffResult,
-    plan_a: pgclot_core.model.AnalysisResult,
+    move plan_a: pgclot_core.model.AnalysisResult,
     move plan_b: pgclot_core.model.AnalysisResult,
     opts: TuiLaunchOptions,
 ) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-    let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move diff, plan_a, move plan_b)
+    let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move diff, move plan_a, move plan_b)
     run_state(move st, opts)
 }
 

@@ -43,16 +43,6 @@ pub struct FlatTimeMetricsOutput {
 }
 
 @inline(always)
-priv fn fmax(a: f64, b: f64) -> f64 {
-    if a >= b { a } else if b == b { b } else { a }
-}
-
-@inline(always)
-priv fn fclamp(x: f64, lo: f64, hi: f64) -> f64 {
-    if !(x == x) { lo } else if x < lo { lo } else if x > hi { hi } else { x }
-}
-
-@inline(always)
 priv fn clamp_finite_nonneg(x: f64) -> f64 {
     if std.f64.is_finite(x) {
         if x > 0.0 { x } else { 0.0 }
@@ -74,14 +64,7 @@ priv fn has_at_bytes(b: [u8], pos: u64, lit: [u8]) -> bool {
     if pos + n > b.len() {
         return false
     }
-    let i = 0u64
-    while i < n {
-        if b[pos + i] != lit[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    std.bytes.eq(b[pos..(pos + n)], lit)
 }
 
 @inline(always)
@@ -552,9 +535,7 @@ priv fn resolve_cte_flat(
             m += 1u64
         }
     }
-    while scope.len() > frame_start {
-        let _ = scope.pop() ?? ("", 0u32)
-    }
+    scope.truncate(frame_start)
 }
 
 priv fn compute_participants(
@@ -633,10 +614,6 @@ priv fn find_param_descendant_flat(
 }
 
 @inline(always)
-priv fn min_u64(a: u64, b: u64) -> u64 {
-    if a < b { a } else { b }
-}
-
 priv fn bufs_cover(scan: pgclot_core.model.Buffers, def_b: pgclot_core.model.Buffers) -> bool {
     scan.shared_hit >= def_b.shared_hit
         && scan.shared_read >= def_b.shared_read
@@ -651,16 +628,16 @@ priv fn bufs_cover(scan: pgclot_core.model.Buffers, def_b: pgclot_core.model.Buf
 }
 
 priv fn buf_overlap_blocks(scan: pgclot_core.model.Buffers, def_b: pgclot_core.model.Buffers) -> u64 {
-    let t = min_u64(scan.shared_hit, def_b.shared_hit)
-    t = std.u64.saturating_add(t, min_u64(scan.shared_read, def_b.shared_read))
-    t = std.u64.saturating_add(t, min_u64(scan.shared_dirtied, def_b.shared_dirtied))
-    t = std.u64.saturating_add(t, min_u64(scan.shared_written, def_b.shared_written))
-    t = std.u64.saturating_add(t, min_u64(scan.local_hit, def_b.local_hit))
-    t = std.u64.saturating_add(t, min_u64(scan.local_read, def_b.local_read))
-    t = std.u64.saturating_add(t, min_u64(scan.local_dirtied, def_b.local_dirtied))
-    t = std.u64.saturating_add(t, min_u64(scan.local_written, def_b.local_written))
-    t = std.u64.saturating_add(t, min_u64(scan.temp_read, def_b.temp_read))
-    std.u64.saturating_add(t, min_u64(scan.temp_written, def_b.temp_written))
+    let t = std.num.min(scan.shared_hit, def_b.shared_hit)
+    t = std.u64.saturating_add(t, std.num.min(scan.shared_read, def_b.shared_read))
+    t = std.u64.saturating_add(t, std.num.min(scan.shared_dirtied, def_b.shared_dirtied))
+    t = std.u64.saturating_add(t, std.num.min(scan.shared_written, def_b.shared_written))
+    t = std.u64.saturating_add(t, std.num.min(scan.local_hit, def_b.local_hit))
+    t = std.u64.saturating_add(t, std.num.min(scan.local_read, def_b.local_read))
+    t = std.u64.saturating_add(t, std.num.min(scan.local_dirtied, def_b.local_dirtied))
+    t = std.u64.saturating_add(t, std.num.min(scan.local_written, def_b.local_written))
+    t = std.u64.saturating_add(t, std.num.min(scan.temp_read, def_b.temp_read))
+    std.u64.saturating_add(t, std.num.min(scan.temp_written, def_b.temp_written))
 }
 
 priv fn cte_scan_coverage_tier(
@@ -846,7 +823,7 @@ priv fn compute_max_worker_ms(workers: [pgclot_core.model.WorkerStats]) -> Optio
         if wk.actual_total_time is .Some(wt) {
             let v = clamp_finite_nonneg(wt * (wk.actual_loops ?? 1u64).to_f64())
             mw = match mw {
-                .Some(cur) => .Some(fmax(cur, v)),
+                .Some(cur) => .Some(std.f64.max(cur, v)),
                 .None => .Some(v),
             }
         }
@@ -911,9 +888,9 @@ priv fn compute_node_inclusive(
     }
     nd.attribution = .Some(.Exact)
     let raw_p = nd.rows.planned
-    let pp = fmax(raw_p, 1.0)
-    let aa = fmax(raw_a, 1.0)
-    nd.rows.skew_factor = .Some(clamp_finite_nonneg(fmax(aa / pp, pp / aa)))
+    let pp = std.f64.max(raw_p, 1.0)
+    let aa = std.f64.max(raw_a, 1.0)
+    nd.rows.skew_factor = .Some(clamp_finite_nonneg(std.f64.max(aa / pp, pp / aa)))
     nd.rows.skew_dir = if raw_a > raw_p {
         .Some(.Under)
     } else if raw_a < raw_p {
@@ -1159,9 +1136,9 @@ priv fn finalize_node_exclusive(mut nd: pgclot_core.model.PlanNode, raw: f64, ro
     nd.time.exclusive_ms = excl
     nd.time.timing_clamped = raw < -0.5
     if root_total > 0.0 && std.f64.is_finite(root_total) {
-        nd.time.time_pct = fclamp((excl / root_total) * 100.0, 0.0, 100.0)
+        nd.time.time_pct = std.f64.clamp((excl / root_total) * 100.0, 0.0, 100.0)
         let inc = clamp_finite_nonneg(nd.time.inclusive_ms)
-        nd.time.inclusive_time_pct = fclamp((inc / root_total) * 100.0, 0.0, 100.0)
+        nd.time.inclusive_time_pct = std.f64.clamp((inc / root_total) * 100.0, 0.0, 100.0)
     }
 }
 
@@ -1692,7 +1669,7 @@ priv fn flatten_borrowed_rec(
         n.actual_loops,
         n.actual_startup_time,
         n.actual_total_time,
-        n.buffers.clone(),
+        n.buffers,
         n.io_timing,
         n.wal,
         n.details.clone(),

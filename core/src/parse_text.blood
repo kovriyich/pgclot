@@ -142,7 +142,7 @@ priv struct ParserState {
     footer: FooterSection,
     last_expr_key: ExprKey,
     pl: PendingList,
-    qs: ExprQuoteState,
+    qs: pgclot_core.sql_lex.QuoteState,
     has_root: bool,
     root_indent: u64,
 }
@@ -233,22 +233,6 @@ priv fn ends_with_bytes(b: [u8], s: u64, e: u64, lit: str) -> bool {
     true
 }
 
-@inline
-priv fn eq_at_bytes(b: [u8], pos: u64, e: u64, lit: str) -> bool {
-    let lb: [u8] = lit
-    let n = lb.len()
-    if pos + n > e {
-        return false
-    }
-    let i = 0u64
-    while i < n {
-        if b[pos + i] != lb[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn find_sub_bytes(b: [u8], start: u64, end: u64, needle: str) -> Option<u64> {
     let nb: [u8] = needle
@@ -605,7 +589,7 @@ priv fn split_top_level_commas_range(src: str, b: [u8], s: u64, e: u64) -> Vec<s
             if c == '\'' {
                 let esc = false
                 if i > s && (b[i - 1u64] == 'e' || b[i - 1u64] == 'E') {
-                    if i == s + 1u64 || !is_sql_ident_cont(b[i - 2u64]) {
+                    if i == s + 1u64 || !pgclot_core.sql_lex.is_sql_ident_cont(b[i - 2u64]) {
                         esc = true
                     }
                 }
@@ -614,8 +598,8 @@ priv fn split_top_level_commas_range(src: str, b: [u8], s: u64, e: u64) -> Vec<s
             } else if c == '"' {
                 in_dq = true
             } else if c == '$' {
-                if (i == s || !is_sql_ident_cont(b[i - 1u64])) {
-                    if match_dollar_tag_len(b, i, e) is .Some(tlen) {
+                if (i == s || !pgclot_core.sql_lex.is_sql_ident_cont(b[i - 1u64])) {
+                    if pgclot_core.sql_lex.match_dollar_tag_len(b, i, e) is .Some(tlen) {
                         dollar_start = i
                         dollar_len = tlen
                         i += tlen
@@ -762,37 +746,6 @@ priv fn next_qa_token(b: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
 // Empty PlanNode / RawNode / NodeDetails constructors
 // ---------------------------------------------------------------------------
 
-priv fn empty_details() -> pgclot_core.model.NodeDetails {
-    pgclot_core.model.NodeDetails {
-        filter: .None,
-        index_cond: .None,
-        hash_cond: .None,
-        merge_cond: .None,
-        join_filter: .None,
-        recheck_cond: .None,
-        one_time_filter: .None,
-        sort_key: .None,
-        group_key: .None,
-        cache_key: .None,
-        function_call: .None,
-        output: .None,
-        rows_removed_by_filter: .None,
-        rows_removed_by_join_filter: .None,
-        rows_removed_by_index_recheck: .None,
-        sort_method: .None,
-        sort_space_type: .None,
-        sort_space_kb: .None,
-        hash_batches: .None,
-        lossy_heap_blocks: .None,
-        heap_fetches: .None,
-        subplans_removed: .None,
-        join_type: .None,
-        strategy: .None,
-        scan_direction: .None,
-        partial_mode: .None,
-    }
-}
-
 priv fn empty_plan_node(
     id: u32,
     parent_id: Option<u32>,
@@ -850,55 +803,6 @@ priv fn empty_plan_node(
         details,
         io_wal: .None,
         parallel: .None,
-    }
-}
-
-priv fn empty_raw_node() -> pgclot_core.model.RawNode {
-    let workers: Vec<pgclot_core.model.WorkerStats> = []
-    let plans: Vec<pgclot_core.model.RawNode> = []
-    pgclot_core.model.RawNode {
-        node_type: "",
-        parent_relationship: .None,
-        subplan_name: .None,
-        cte_name: .None,
-        relation_name: .None,
-        schema: .None,
-        alias: .None,
-        index_name: .None,
-        parallel_aware: false,
-        single_copy: false,
-        startup_cost: 0.0,
-        total_cost: 0.0,
-        plan_rows: 0.0,
-        plan_width: 0u64,
-        actual_startup_time: .None,
-        actual_total_time: .None,
-        actual_rows: .None,
-        actual_loops: .None,
-        buffers: pgclot_core.model.Buffers.zero(),
-        io_timing: pgclot_core.model.IoTiming.zero(false),
-        wal: pgclot_core.model.WalStats.zero(),
-        details: empty_details(),
-        workers_planned: 0u32,
-        workers_launched: 0u32,
-        workers,
-        plans,
-    }
-}
-
-priv fn empty_jit() -> pgclot_core.model.JitInfo {
-    pgclot_core.model.JitInfo {
-        functions: 0u64,
-        inlining: false,
-        optimization: false,
-        expressions: false,
-        deforming: false,
-        timing_generation_ms: 0.0,
-        timing_inlining_ms: 0.0,
-        timing_optimization_ms: 0.0,
-        timing_emission_ms: 0.0,
-        timing_deform_ms: 0.0,
-        timing_total_ms: 0.0,
     }
 }
 
@@ -1717,7 +1621,7 @@ priv fn parse_cost_group_flat(
         if parse_f64_range(src, b, s + 5u64, e) is .Some((sc, p1)) {
             node.cost.startup = sc
             pos = p1
-            if eq_at_bytes(b, p1, e, "..") {
+            if pgclot_core.sql_lex.eq_at_bytes_range(b, p1, e, "..") {
                 if parse_f64_range(src, b, p1 + 2u64, e) is .Some((tc, p2)) {
                     node.cost.total = tc
                     pos = p2
@@ -1728,7 +1632,7 @@ priv fn parse_cost_group_flat(
         if parse_f64_range(src, b, cp + 5u64, e) is .Some((sc, p1)) {
             node.cost.startup = sc
             pos = p1
-            if eq_at_bytes(b, p1, e, "..") {
+            if pgclot_core.sql_lex.eq_at_bytes_range(b, p1, e, "..") {
                 if parse_f64_range(src, b, p1 + 2u64, e) is .Some((tc, p2)) {
                     node.cost.total = tc
                     pos = p2
@@ -1800,7 +1704,7 @@ priv fn parse_actual_group_flat(
             if want_raw {
                 flags = flags | FLAG_HAS_ACTUAL_STARTUP
             }
-            if eq_at_bytes(b, p1, e, "..") {
+            if pgclot_core.sql_lex.eq_at_bytes_range(b, p1, e, "..") {
                 if parse_f64_range(src, b, p1 + 2u64, e) is .Some((tt, p2)) {
                     node.time.total_per_loop_ms = tt
                     has_actual = true
@@ -1818,7 +1722,7 @@ priv fn parse_actual_group_flat(
             if want_raw {
                 flags = flags | FLAG_HAS_ACTUAL_STARTUP
             }
-            if eq_at_bytes(b, p1, e, "..") {
+            if pgclot_core.sql_lex.eq_at_bytes_range(b, p1, e, "..") {
                 if parse_f64_range(src, b, p1 + 2u64, e) is .Some((tt, p2)) {
                     node.time.total_per_loop_ms = tt
                     has_actual = true
@@ -2697,7 +2601,7 @@ priv fn parse_worker_rest_range(src: str, b: [u8], s: u64, e: u64, mut wk: pgclo
     if find_sub_bytes(b, ts, te, "actual time=") is .Some(tp) {
         if parse_f64_range(src, b, tp + 12u64, te) is .Some((st, p1)) {
             wk.actual_startup_time = .Some(st)
-            if eq_at_bytes(b, p1, te, "..") {
+            if pgclot_core.sql_lex.eq_at_bytes_range(b, p1, te, "..") {
                 if parse_f64_range(src, b, p1 + 2u64, te) is .Some((tt, _)) {
                     wk.actual_total_time = .Some(tt)
                 }
@@ -2948,162 +2852,6 @@ priv fn is_subplan_header_range(src: str, b: [u8], s: u64, e: u64) -> Option<(st
     .None
 }
 
-priv struct ExprQuoteState {
-    in_sq: bool,
-    sq_escape: bool,
-    in_dq: bool,
-    block_comment_depth: u32,
-    dollar_tag: str,
-}
-
-@inline
-priv fn is_dq_ident_start(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128u8
-}
-
-@inline
-priv fn is_dq_ident_cont(b: u8) -> bool {
-    is_dq_ident_start(b) || (b >= '0' && b <= '9')
-}
-
-@inline
-priv fn is_sql_ident_cont(b: u8) -> bool {
-    is_dq_ident_cont(b) || b == '$'
-}
-
-priv fn match_dollar_tag_len(b: [u8], pos: u64, end: u64) -> Option<u64> {
-    if pos >= end || b[pos] != '$' {
-        return .None
-    }
-    let i = pos + 1u64
-    if i < end && b[i] == '$' {
-        return .Some(2u64)
-    }
-    if i < end && is_dq_ident_start(b[i]) {
-        i += 1u64
-        while i < end && is_dq_ident_cont(b[i]) {
-            i += 1u64
-        }
-        if i < end && b[i] == '$' {
-            return .Some(i + 1u64 - pos)
-        }
-    }
-    .None
-}
-
-priv fn advance_expr_quote_state_range(src: str, b: [u8], s: u64, e: u64, mut qs: ExprQuoteState) {
-    let i = s
-    while i < e {
-        if qs.block_comment_depth > 0u32 {
-            let c = b[i]
-            if c == '/' && i + 1u64 < e && b[i + 1u64] == '*' {
-                qs.block_comment_depth += 1u32
-                i += 2u64
-            } else if c == '*' && i + 1u64 < e && b[i + 1u64] == '/' {
-                qs.block_comment_depth -= 1u32
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-        } else if qs.dollar_tag.len() > 0u64 {
-            let tlen = qs.dollar_tag.len()
-            if eq_at_bytes(b, i, e, qs.dollar_tag) {
-                qs.dollar_tag = ""
-                i += tlen
-                continue
-            }
-            i += 1u64
-        } else if qs.in_sq {
-            while i < e {
-                let c = b[i]
-                if c == '\'' {
-                    if i + 1u64 < e && b[i + 1u64] == '\'' {
-                        i += 2u64
-                        continue
-                    }
-                    qs.in_sq = false
-                    qs.sq_escape = false
-                    i += 1u64
-                    break
-                }
-                if qs.sq_escape && c == '\\' {
-                    i += 2u64
-                    continue
-                }
-                i += 1u64
-            }
-        } else if qs.in_dq {
-            while i < e {
-                let c = b[i]
-                if c == '"' {
-                    if i + 1u64 < e && b[i + 1u64] == '"' {
-                        i += 2u64
-                        continue
-                    }
-                    qs.in_dq = false
-                    i += 1u64
-                    break
-                }
-                i += 1u64
-            }
-        } else {
-            // Fast unquoted scan: skip all ordinary bytes until a delimiter.
-            while i < e {
-                let c = b[i]
-                if c == '\'' || c == '"' || c == '$' || c == '-' || c == '/' {
-                    break
-                }
-                i += 1u64
-            }
-            if i >= e {
-                break
-            }
-            let c = b[i]
-            if c == '-' && i + 1u64 < e && b[i + 1u64] == '-' {
-                break
-            } else if c == '/' && i + 1u64 < e && b[i + 1u64] == '*' {
-                qs.block_comment_depth = 1u32
-                i += 2u64
-            } else if c == '"' {
-                qs.in_dq = true
-                i += 1u64
-            } else if c == '\'' {
-                let esc = false
-                if i > s && (b[i - 1u64] == 'e' || b[i - 1u64] == 'E') {
-                    if i == s + 1u64 || !is_sql_ident_cont(b[i - 2u64]) {
-                        esc = true
-                    }
-                }
-                qs.in_sq = true
-                qs.sq_escape = esc
-                i += 1u64
-            } else if c == '$' {
-                if (i == s || !is_sql_ident_cont(b[i - 1u64])) {
-                    if match_dollar_tag_len(b, i, e) is .Some(tlen) {
-                        qs.dollar_tag = src[i..(i + tlen)].clone()
-                        i += tlen
-                    } else {
-                        i += 1u64
-                    }
-                } else {
-                    i += 1u64
-                }
-            } else {
-                i += 1u64
-            }
-        }
-    }
-}
-
-@inline
-priv fn is_in_open_quote(qs: ExprQuoteState) -> bool {
-    qs.in_sq || qs.in_dq || qs.block_comment_depth > 0u32 || qs.dollar_tag.len() > 0u64
-}
-
-priv fn empty_quote_state() -> ExprQuoteState {
-    ExprQuoteState { in_sq: false, sq_escape: false, in_dq: false, block_comment_depth: 0u32, dollar_tag: "" }
-}
-
 priv fn append_opt_expr_range(move o: Option<str>, src: str, s: u64, e: u64) -> Option<str> {
     match move o {
         .Some(v) => {
@@ -3241,9 +2989,9 @@ priv fn apply_node_property_range(
     mut ctx: FlatTextCtx,
     node_idx: u64,
     mut pl: PendingList,
-    mut qs: ExprQuoteState,
+    mut qs: pgclot_core.sql_lex.QuoteState,
 ) -> ExprKey {
-    qs = empty_quote_state()
+    qs = pgclot_core.sql_lex.QuoteState.empty()
     if e <= s {
         return .None
     }
@@ -3266,13 +3014,13 @@ priv fn apply_node_property_range(
     } else if c0 == 'F' {
         if starts_with_bytes(b, s, e, "Filter:") {
             let (bs, be) = trim_bounds(b, s + 7u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             ctx.nodes[node_idx].filter = .Some(src[bs..be].clone())
             return .Filter
         }
         if starts_with_bytes(b, s, e, "Function Call:") {
             let (bs, be) = trim_bounds(b, s + 14u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].function_call = .Some(src[bs..be].clone())
@@ -3289,7 +3037,7 @@ priv fn apply_node_property_range(
     } else if c0 == 'I' {
         if starts_with_bytes(b, s, e, "Index Cond:") {
             let (bs, be) = trim_bounds(b, s + 11u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].index_cond = .Some(src[bs..be].clone())
@@ -3308,13 +3056,13 @@ priv fn apply_node_property_range(
     } else if c0 == 'O' {
         if starts_with_bytes(b, s, e, "Output:") {
             let (bs, be) = trim_bounds(b, s + 7u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             start_pending_list(mut pl, .Output, node_idx, b, bs, be, is_temp)
             return .Output
         }
         if starts_with_bytes(b, s, e, "One-Time Filter:") {
             let (bs, be) = trim_bounds(b, s + 16u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].one_time_filter = .Some(src[bs..be].clone())
@@ -3348,7 +3096,7 @@ priv fn apply_node_property_range(
         }
         if starts_with_bytes(b, s, e, "Recheck Cond:") {
             let (bs, be) = trim_bounds(b, s + 13u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].recheck_cond = .Some(src[bs..be].clone())
@@ -3358,7 +3106,7 @@ priv fn apply_node_property_range(
     } else if c0 == 'S' {
         if starts_with_bytes(b, s, e, "Sort Key:") {
             let (bs, be) = trim_bounds(b, s + 9u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             start_pending_list(mut pl, .SortKey, node_idx, b, bs, be, is_temp)
             return .SortKey
         }
@@ -3386,7 +3134,7 @@ priv fn apply_node_property_range(
     } else if c0 == 'H' {
         if starts_with_bytes(b, s, e, "Hash Cond:") {
             let (bs, be) = trim_bounds(b, s + 10u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].hash_cond = .Some(src[bs..be].clone())
@@ -3448,14 +3196,14 @@ priv fn apply_node_property_range(
     } else if c0 == 'G' {
         if starts_with_bytes(b, s, e, "Group Key:") {
             let (bs, be) = trim_bounds(b, s + 10u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             start_pending_list(mut pl, .GroupKey, node_idx, b, bs, be, is_temp)
             return .GroupKey
         }
     } else if c0 == 'J' {
         if starts_with_bytes(b, s, e, "Join Filter:") {
             let (bs, be) = trim_bounds(b, s + 12u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].join_filter = .Some(src[bs..be].clone())
@@ -3465,7 +3213,7 @@ priv fn apply_node_property_range(
     } else if c0 == 'M' {
         if starts_with_bytes(b, s, e, "Merge Cond:") {
             let (bs, be) = trim_bounds(b, s + 11u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].merge_cond = .Some(src[bs..be].clone())
@@ -3475,7 +3223,7 @@ priv fn apply_node_property_range(
     } else if c0 == 'C' {
         if starts_with_bytes(b, s, e, "Cache Key:") {
             let (bs, be) = trim_bounds(b, s + 10u64, e)
-            advance_expr_quote_state_range(src, b, bs, be, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
             let bx = ctx.nodes[node_idx].take_or_init_details()
             let sl = bx.view_of_mut()
             sl[0u64].cache_key = .Some(src[bs..be].clone())
@@ -3501,7 +3249,7 @@ priv fn apply_node_property_range(
     // Track open quotes for unknown expression properties (e.g. Remote SQL:, Presorted Key:)
     if find_sub_bytes(b, s, e, ":") is .Some(cp) {
         let (bs, be) = trim_bounds(b, cp + 1u64, e)
-        advance_expr_quote_state_range(src, b, bs, be, mut qs)
+        pgclot_core.sql_lex.advance_quote_state_range(src, b, bs, be, mut qs)
     }
     .None
 }
@@ -3586,9 +3334,9 @@ priv fn process_line_bounds(
     let ind = if cols >= ps.root_indent { cols - ps.root_indent } else { 0u64 }
 
     // While inside an open multi-line SQL literal/comment, keep appending to the active expression.
-    if is_in_open_quote(ps.qs) {
+    if pgclot_core.sql_lex.is_in_open_quote(ps.qs) {
         let cur_idx = ps.stack[ps.stack.len() - 1u64].node_idx.to_u64()
-        advance_expr_quote_state_range(src, b, s, e, mut ps.qs)
+        pgclot_core.sql_lex.advance_quote_state_range(src, b, s, e, mut ps.qs)
         if ps.last_expr_key != .None {
             append_to_last_expr_range(mut ctx.nodes[cur_idx], ps.last_expr_key, src, b, s, e, raw_input, mut ps.pl)
         }
@@ -3601,7 +3349,7 @@ priv fn process_line_bounds(
         ps.active_worker = .None
         ps.in_worker_jit = false
         ps.last_expr_key = .None
-        ps.qs = empty_quote_state()
+        ps.qs = pgclot_core.sql_lex.QuoteState.empty()
         if starts_with_bytes(b, s, e, "Query Identifier:") {
             ps.footer = .None
             let (qs0, qe0) = trim_bounds(b, s + 17u64, e)
@@ -3629,7 +3377,7 @@ priv fn process_line_bounds(
         } else if eq_bytes_lit(b, s, e, "JIT:") {
             ps.footer = .Jit
             if ctx.jit is .None {
-                ctx.jit = .Some(empty_jit())
+                ctx.jit = .Some(pgclot_core.model.JitInfo {})
             }
         } else if starts_with_bytes(b, s, e, "Serialization:") {
             ps.footer = .Serialization
@@ -3695,7 +3443,7 @@ priv fn process_line_bounds(
             ps.active_worker = .None
             ps.in_worker_jit = false
             ps.last_expr_key = .None
-            ps.qs = empty_quote_state()
+            ps.qs = pgclot_core.sql_lex.QuoteState.empty()
             if ctx.nodes.len() >= pgclot_core.model.MAX_PLAN_NODES.to_u64() {
                 fail pgclot_core.model.CoreError.NodeLimitExceeded { max_nodes: pgclot_core.model.MAX_PLAN_NODES }
             }
@@ -3761,7 +3509,7 @@ priv fn process_line_bounds(
             ps.active_worker = .None
             ps.in_worker_jit = false
             ps.last_expr_key = .None
-            ps.qs = empty_quote_state()
+            ps.qs = pgclot_core.sql_lex.QuoteState.empty()
             while ps.stack.len() > 1u64 && ps.stack[ps.stack.len() - 1u64].indent >= ind {
                 ps.stack.truncate(ps.stack.len() - 1u64)
             }
@@ -3789,7 +3537,7 @@ priv fn process_line_bounds(
     if parse_worker_header_range(b, s, e) is .Some((wn, wrs, wre)) {
         flush_pending_list(mut ps.pl, raw_input, mut ctx)
         ps.last_expr_key = .None
-        ps.qs = empty_quote_state()
+        ps.qs = pgclot_core.sql_lex.QuoteState.empty()
         let pbx = ctx.nodes[cur_idx].take_or_init_parallel()
         let psl = pbx.view_of_mut()
         let wpos = upsert_worker_flat(mut psl[0u64].workers, wn)
@@ -3866,7 +3614,7 @@ priv fn process_line_bounds(
         flush_pending_list(mut ps.pl, raw_input, mut ctx)
         ps.last_expr_key = apply_node_property_range(src, b, s, e, is_temp, mut ctx, cur_idx, mut ps.pl, mut ps.qs)
     } else if ps.last_expr_key != .None {
-        advance_expr_quote_state_range(src, b, s, e, mut ps.qs)
+        pgclot_core.sql_lex.advance_quote_state_range(src, b, s, e, mut ps.qs)
         append_to_last_expr_range(mut ctx.nodes[cur_idx], ps.last_expr_key, src, b, s, e, raw_input, mut ps.pl)
     }
 }
@@ -3930,7 +3678,7 @@ priv fn parse_explain_text_core(
         footer: .None,
         last_expr_key: .None,
         pl: empty_pending_list(),
-        qs: empty_quote_state(),
+        qs: pgclot_core.sql_lex.QuoteState.empty(),
         has_root: false,
         root_indent: 0u64,
     }
@@ -4187,125 +3935,7 @@ pub fn parse_explain_text_flat(
 
 priv fn flat_to_raw_plan_root(move parsed: ParsedTextInternal) -> pgclot_core.model.RawPlanRoot {
     let ParsedTextInternal { flat, plan_widths, node_flags } = move parsed
-    let pgclot_core.parse_json.FlatParsedPlan {
-        input_format,
-        nodes,
-        child_pool,
-        child_start,
-        child_len,
-        has_actual: _,
-        planning_time_ms,
-        execution_time_ms,
-        query_identifier,
-        planning_memory_used_kb,
-        planning_memory_allocated_kb,
-        serialization,
-        triggers,
-        jit,
-        settings,
-        has_buffers,
-        has_io_timing,
-    } = move flat
-    let count = nodes.len()
-    let raw_slots: Vec<Option<pgclot_core.model.RawNode>> = std.Vec.with_capacity(count)
-    let k = 0u64
-    while k < count {
-        raw_slots.push(.None)
-        k += 1u64
-    }
-    // Reverse pre-order is guaranteed post-order because child id > parent id.
-    let i = count
-    while i > 0u64 {
-        i -= 1u64
-        let nd = std.mem.replace(mut nodes[i], empty_plan_node(0u32, .None, 0u32, "", .None))
-        let flags = node_flags[i]
-        let cstart = child_start[i].to_u64()
-        let clen = child_len[i].to_u64()
-        let plans: Vec<pgclot_core.model.RawNode> = std.Vec.with_capacity(clen)
-        let c = 0u64
-        while c < clen {
-            let cid = child_pool[cstart + c].to_u64()
-            let ch = std.mem.replace(mut raw_slots[cid], .None)
-            if ch is .Some(cn) {
-                plans.push(cn)
-            }
-            c += 1u64
-        }
-        let raw_bufs = nd.buffers_inclusive()
-        let raw_io = nd.io_timing_inclusive()
-        let raw_wal = nd.wal()
-        let raw_det = nd.to_raw_details()
-        let (subplan_name, cte_name, index_name): (Option<str>, Option<str>, Option<str>) = match nd.details {
-            .None => (.None, .None, .None),
-            .Some(db) => {
-                let dv = db.view()
-                (dv.subplan_name.clone(), dv.cte_name.clone(), dv.index_name.clone())
-            },
-        }
-        let parent_relationship: Option<str> = if i == 0u64 {
-            .None
-        } else {
-            .Some(nd.parent_rel)
-        }
-        let (workers_planned, workers_launched, workers) = match move nd.parallel {
-            .None => {
-                let empty_w: Vec<pgclot_core.model.WorkerStats> = []
-                (0u32, 0u32, empty_w)
-            },
-            .Some(pb) => {
-                let p = pb.take()
-                (p.workers_planned, p.workers_launched, p.workers)
-            },
-        }
-        raw_slots[i] = .Some(pgclot_core.model.RawNode {
-            node_type: nd.node_type,
-            parent_relationship,
-            subplan_name,
-            cte_name,
-            relation_name: nd.relation,
-            schema: nd.schema,
-            alias: nd.alias,
-            index_name,
-            parallel_aware: nd.parallel_aware,
-            single_copy: nd.single_copy,
-            startup_cost: nd.cost.startup,
-            total_cost: nd.cost.total,
-            plan_rows: nd.rows.planned,
-            plan_width: plan_widths[i],
-            actual_startup_time: if (flags & FLAG_HAS_ACTUAL_STARTUP) != 0u8 { .Some(nd.time.startup_ms) } else { .None },
-            actual_total_time: if (flags & FLAG_HAS_ACTUAL_TOTAL) != 0u8 { .Some(nd.time.total_per_loop_ms) } else { .None },
-            actual_rows: if (flags & FLAG_HAS_ACTUAL_ROWS) != 0u8 { .Some(nd.rows.actual_per_loop) } else { .None },
-            actual_loops: if (flags & FLAG_HAS_ACTUAL_LOOPS) != 0u8 { .Some(nd.rows.loops) } else { .None },
-            buffers: raw_bufs,
-            io_timing: raw_io,
-            wal: raw_wal,
-            details: raw_det,
-            workers_planned,
-            workers_launched,
-            workers,
-            plans,
-        })
-    }
-    let root_opt: Option<pgclot_core.model.RawNode> = if count > 0u64 { std.mem.replace(mut raw_slots[0u64], .None) } else { .None }
-    let root_plan = match move root_opt {
-        .Some(r) => r,
-        .None => empty_raw_node(),
-    }
-    pgclot_core.model.RawPlanRoot {
-        input_format,
-        plan: root_plan,
-        planning_time_ms,
-        execution_time_ms,
-        query_identifier,
-        planning_memory_used_kb,
-        planning_memory_allocated_kb,
-        serialization,
-        triggers,
-        jit,
-        settings,
-        has_buffers,
-        has_io_timing,
-    }
+    pgclot_core.parse_json.raw_plan_root_from_flat(move flat, plan_widths, node_flags, true)
 }
 
 pub fn parse_explain_text(

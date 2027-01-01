@@ -25,13 +25,37 @@ pub fn validate_redact_with_save(mode: RedactMode, save: bool) fails { pgclot_co
 // Identifier normalization & fast first-byte dispatched allowlists
 // ---------------------------------------------------------------------------
 
+priv struct StrMap {
+    m: std.BTreeMap<str, str>,
+}
+
+priv fn StrMap.new() -> StrMap {
+    StrMap { m: std.BTreeMap.new<str, str>() }
+}
+
+priv fn StrMap.insert(mut s: StrMap, move key: str, move value: str) {
+    s.m.insert(key, value)
+}
+
+priv fn StrMap.contains_str(s: StrMap, key: str) -> bool {
+    s.m.contains(key)
+}
+
+priv fn StrMap.get_view_str(s: StrMap, key: str) -> Option<view str> {
+    s.m.get_view(key)
+}
+
+priv fn StrMap.get_cloned_str(s: StrMap, key: str) -> Option<str> {
+    s.m.get_cloned(key)
+}
+
 priv struct IdentifierMap {
-    sch: std.Map<str, str>,
-    tbl: std.Map<str, str>,
-    idx: std.Map<str, str>,
-    trg: std.Map<str, str>,
-    cte: std.Map<str, str>,
-    col: std.Map<str, str>,
+    sch: StrMap,
+    tbl: StrMap,
+    idx: StrMap,
+    trg: StrMap,
+    cte: StrMap,
+    col: StrMap,
 }
 
 priv fn unquote_ident_span(expr: str, b: [u8], s: u64, e: u64) -> str {
@@ -574,16 +598,10 @@ priv fn push_resolved_standalone(mut out: std.bytes.Bytes, m: IdentifierMap, key
     out.push_str("col_0")
 }
 
-priv fn assign_map(prefix: str, items: std.Set<str>) -> std.Map<str, str> {
-    let view = items.items_view()
-    let list: Vec<str> = std.Vec.with_capacity(view.len())
-    let i = 0u64
-    while i < view.len() {
-        list.push(view[i].clone())
-        i += 1u64
-    }
+priv fn assign_map(prefix: str, items: std.BTreeSet<str>) -> StrMap {
+    let list = items.to_vec_cloned()
     list.sort_by { a, b => std.text.cmp(a, b) }
-    let out = std.Map.with_capacity<str, str>(list.len())
+    let out = StrMap.new()
     let idx = 1u64
     for key in list {
         let alias: str = prefix.clone()
@@ -894,54 +912,6 @@ priv fn parse_literal_in_list(
     .None
 }
 
-priv fn is_unary_keyword_span(expr: str, b: [u8], s: u64, e: u64) -> bool {
-    let n = e - s
-    if n < 2u64 || n > 9u64 {
-        return false
-    }
-    let word: view str = expr[s..e]
-    let c0 = std.text.ascii_lower(b[s])
-    if c0 == 'a' { return std.text.eq_ignore_ascii_case(word, "and") || std.text.eq_ignore_ascii_case(word, "as") }
-    if c0 == 'b' { return std.text.eq_ignore_ascii_case(word, "by") || std.text.eq_ignore_ascii_case(word, "between") }
-    if c0 == 'c' { return std.text.eq_ignore_ascii_case(word, "case") }
-    if c0 == 'e' { return std.text.eq_ignore_ascii_case(word, "else") }
-    if c0 == 'f' { return std.text.eq_ignore_ascii_case(word, "from") }
-    if c0 == 'h' { return std.text.eq_ignore_ascii_case(word, "having") }
-    if c0 == 'i' { return std.text.eq_ignore_ascii_case(word, "in") || std.text.eq_ignore_ascii_case(word, "is") || std.text.eq_ignore_ascii_case(word, "ilike") }
-    if c0 == 'l' { return std.text.eq_ignore_ascii_case(word, "limit") || std.text.eq_ignore_ascii_case(word, "like") }
-    if c0 == 'n' { return std.text.eq_ignore_ascii_case(word, "not") }
-    if c0 == 'o' { return std.text.eq_ignore_ascii_case(word, "or") || std.text.eq_ignore_ascii_case(word, "on") || std.text.eq_ignore_ascii_case(word, "offset") }
-    if c0 == 'r' { return std.text.eq_ignore_ascii_case(word, "returning") }
-    if c0 == 's' { return std.text.eq_ignore_ascii_case(word, "select") || std.text.eq_ignore_ascii_case(word, "set") }
-    if c0 == 't' { return std.text.eq_ignore_ascii_case(word, "then") }
-    if c0 == 'v' { return std.text.eq_ignore_ascii_case(word, "values") }
-    if c0 == 'w' { return std.text.eq_ignore_ascii_case(word, "where") || std.text.eq_ignore_ascii_case(word, "when") }
-    false
-}
-
-priv fn is_unary_context(
-    expr: str,
-    b: [u8],
-    prev_kind: Option<pgclot_core.sql_lex.TokenKind>,
-    prev_s: u64,
-    prev_e: u64,
-) -> bool {
-    match prev_kind {
-        .None => true,
-        .Some(k) => {
-            if k == .Operator || k == .LParen || k == .LBracket || k == .Comma
-                || k == .Semicolon || k == .TypeCast
-            {
-                true
-            } else if k == .Ident {
-                is_unary_keyword_span(expr, b, prev_s, prev_e)
-            } else {
-                false
-            }
-        },
-    }
-}
-
 priv fn collect_dot_chain(tokens: Vec<pgclot_core.sql_lex.TokenSpan>, start: u64) -> Vec<u64> {
     let segs: Vec<u64> = [start]
     let cur = start
@@ -979,7 +949,7 @@ priv fn collect_type_spec_idents(
     tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     from: u64,
     m: IdentifierMap,
-    mut col_set: std.Set<str>,
+    mut col_set: std.BTreeSet<str>,
 ) -> Option<u64> {
     let n = tokens.len()
     let cur = skip_ws_comments(tokens, from)
@@ -1090,7 +1060,7 @@ priv fn collect_type_cast_idents(
     tokens: Vec<pgclot_core.sql_lex.TokenSpan>,
     start_at_cast: u64,
     m: IdentifierMap,
-    mut col_set: std.Set<str>,
+    mut col_set: std.BTreeSet<str>,
 ) -> Option<u64> {
     let n = tokens.len()
     let p = skip_ws_comments(tokens, start_at_cast)
@@ -1103,7 +1073,7 @@ priv fn collect_type_cast_idents(
 priv fn collect_expr_idents(
     expr: str,
     m: IdentifierMap,
-    mut col_set: std.Set<str>,
+    mut col_set: std.BTreeSet<str>,
     mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
 ) {
     if expr.len() == 0u64 {
@@ -1263,7 +1233,7 @@ priv fn collect_expr_idents(
 priv fn collect_opt_expr_idents(
     expr: Option<str>,
     m: IdentifierMap,
-    mut col_set: std.Set<str>,
+    mut col_set: std.BTreeSet<str>,
     mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
 ) {
     if expr is .Some(s) {
@@ -1274,7 +1244,7 @@ priv fn collect_opt_expr_idents(
 priv fn collect_vec_expr_idents(
     exprs: Option<Vec<str>>,
     m: IdentifierMap,
-    mut col_set: std.Set<str>,
+    mut col_set: std.BTreeSet<str>,
     mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
 ) {
     if exprs is .Some(list) {
@@ -1285,11 +1255,11 @@ priv fn collect_vec_expr_idents(
 }
 
 priv struct IdentSets {
-    sch: std.Set<str>,
-    tbl: std.Set<str>,
-    idx: std.Set<str>,
-    trg: std.Set<str>,
-    cte: std.Set<str>,
+    sch: std.BTreeSet<str>,
+    tbl: std.BTreeSet<str>,
+    idx: std.BTreeSet<str>,
+    trg: std.BTreeSet<str>,
+    cte: std.BTreeSet<str>,
 }
 
 priv fn collect_plan_ident_sets(plan: pgclot_core.model.AnalysisResult, mut sets: IdentSets) {
@@ -1348,7 +1318,7 @@ priv fn collect_plan_ident_sets(plan: pgclot_core.model.AnalysisResult, mut sets
 priv fn collect_plan_ident_cols(
     plan: pgclot_core.model.AnalysisResult,
     m: IdentifierMap,
-    mut col_set: std.Set<str>,
+    mut col_set: std.BTreeSet<str>,
     mut tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>,
 ) {
     for n in plan.nodes {
@@ -1372,12 +1342,12 @@ priv fn collect_plan_ident_cols(
 
 priv fn empty_identifier_map() -> IdentifierMap {
     IdentifierMap {
-        sch: std.Map.new<str, str>(),
-        tbl: std.Map.new<str, str>(),
-        idx: std.Map.new<str, str>(),
-        trg: std.Map.new<str, str>(),
-        cte: std.Map.new<str, str>(),
-        col: std.Map.new<str, str>(),
+        sch: StrMap.new(),
+        tbl: StrMap.new(),
+        idx: StrMap.new(),
+        trg: StrMap.new(),
+        cte: StrMap.new(),
+        col: StrMap.new(),
     }
 }
 
@@ -1387,11 +1357,11 @@ priv fn build_identifier_map(
     has_b: bool,
 ) -> (IdentifierMap, Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>>) {
     let sets = IdentSets {
-        sch: std.Set.new<str>(),
-        tbl: std.Set.new<str>(),
-        idx: std.Set.new<str>(),
-        trg: std.Set.new<str>(),
-        cte: std.Set.new<str>(),
+        sch: std.BTreeSet.new<str>(),
+        tbl: std.BTreeSet.new<str>(),
+        idx: std.BTreeSet.new<str>(),
+        trg: std.BTreeSet.new<str>(),
+        cte: std.BTreeSet.new<str>(),
     }
     collect_plan_ident_sets(plan_a, mut sets)
     if has_b {
@@ -1404,10 +1374,10 @@ priv fn build_identifier_map(
         idx: assign_map("idx_", sets.idx),
         trg: assign_map("trg_", sets.trg),
         cte: assign_map("cte_", sets.cte),
-        col: std.Map.new<str, str>(),
+        col: StrMap.new(),
     }
 
-    let col_set = std.Set.new<str>()
+    let col_set = std.BTreeSet.new<str>()
     let est = plan_a.nodes.len() * 2u64 + (if has_b { plan_b.nodes.len() * 2u64 } else { 0u64 })
     let tok_cache: Vec<Option<Vec<pgclot_core.sql_lex.TokenSpan>>> = std.Vec.with_capacity(est)
     collect_plan_ident_cols(plan_a, m, mut col_set, mut tok_cache)
@@ -1521,7 +1491,7 @@ priv fn rewrite_expr_with_spans(
             prev_was_cast_kw = false
             let num_idx = skip_ws_comments(tokens, i + 1u64)
             let is_unary_num = num_idx < n && tokens[num_idx].kind == .NumberLit
-                && is_unary_context(expr, b, prev_kind, prev_s, prev_e)
+                && pgclot_core.sql_lex.is_unary_context(prev_kind, expr[prev_s..prev_e])
             if is_unary_num {
                 out.push_str("<N>")
                 prev_kind = .Some(.NumberLit)
@@ -1796,7 +1766,7 @@ priv fn redact_vec_expr_all(
     }
 }
 
-priv fn map_opt_str(o: Option<str>, m: std.Map<str, str>, keep_pg_catalog: bool) -> Option<str> {
+priv fn map_opt_str(o: Option<str>, m: StrMap, keep_pg_catalog: bool) -> Option<str> {
     match o {
         .None => .None,
         .Some(s) => {
@@ -1814,7 +1784,7 @@ priv fn map_opt_str(o: Option<str>, m: std.Map<str, str>, keep_pg_catalog: bool)
     }
 }
 
-priv fn map_subplan_name(o: Option<str>, cte_map: std.Map<str, str>) -> Option<str> {
+priv fn map_subplan_name(o: Option<str>, cte_map: StrMap) -> Option<str> {
     match o {
         .None => .None,
         .Some(sp) => {
@@ -2826,156 +2796,6 @@ priv fn is_structural_text_line(trimmed: str) -> bool {
     false
 }
 
-priv struct TextQuoteState {
-    in_sq: bool,
-    sq_escape: bool,
-    in_dq: bool,
-    block_comment_depth: u32,
-    dollar_tag: str,
-}
-
-@inline
-priv fn is_dq_ident_start(b: u8) -> bool {
-    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128u8
-}
-
-@inline
-priv fn is_dq_ident_cont(b: u8) -> bool {
-    is_dq_ident_start(b) || (b >= '0' && b <= '9')
-}
-
-@inline
-priv fn is_sql_ident_cont(b: u8) -> bool {
-    is_dq_ident_cont(b) || b == '$'
-}
-
-@inline
-priv fn eq_at_bytes(b: [u8], pos: u64, lit: str) -> bool {
-    let lb: [u8] = lit
-    let n = lb.len()
-    if pos + n > b.len() {
-        return false
-    }
-    let i = 0u64
-    while i < n {
-        if b[pos + i] != lb[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
-priv fn match_dollar_tag_len(b: [u8], pos: u64) -> Option<u64> {
-    let n = b.len()
-    if pos >= n || b[pos] != '$' {
-        return .None
-    }
-    let i = pos + 1u64
-    if i < n && b[i] == '$' {
-        return .Some(2u64)
-    }
-    if i < n && is_dq_ident_start(b[i]) {
-        i += 1u64
-        while i < n && is_dq_ident_cont(b[i]) {
-            i += 1u64
-        }
-        if i < n && b[i] == '$' {
-            return .Some(i + 1u64 - pos)
-        }
-    }
-    .None
-}
-
-priv fn advance_text_quote_state(s: str, mut qs: TextQuoteState) {
-    let b: [u8] = s
-    let n = b.len()
-    let i = 0u64
-    while i < n {
-        let c = b[i]
-        if qs.block_comment_depth > 0u32 {
-            if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
-                qs.block_comment_depth += 1u32
-                i += 2u64
-            } else if c == '*' && i + 1u64 < n && b[i + 1u64] == '/' {
-                qs.block_comment_depth -= 1u32
-                i += 2u64
-            } else {
-                i += 1u64
-            }
-        } else if qs.dollar_tag.len() > 0u64 {
-            let tlen = qs.dollar_tag.len()
-            if eq_at_bytes(b, i, qs.dollar_tag) {
-                qs.dollar_tag = ""
-                i += tlen
-                continue
-            }
-            i += 1u64
-        } else if qs.in_sq {
-            if qs.sq_escape && c == '\\' {
-                i += 2u64
-                continue
-            }
-            if c == '\'' {
-                if i + 1u64 < n && b[i + 1u64] == '\'' {
-                    i += 2u64
-                    continue
-                }
-                qs.in_sq = false
-                qs.sq_escape = false
-            }
-            i += 1u64
-        } else if qs.in_dq {
-            if c == '"' {
-                if i + 1u64 < n && b[i + 1u64] == '"' {
-                    i += 2u64
-                    continue
-                }
-                qs.in_dq = false
-            }
-            i += 1u64
-        } else {
-            if c == '-' && i + 1u64 < n && b[i + 1u64] == '-' {
-                break
-            } else if c == '/' && i + 1u64 < n && b[i + 1u64] == '*' {
-                qs.block_comment_depth = 1u32
-                i += 2u64
-            } else if c == '"' {
-                qs.in_dq = true
-                i += 1u64
-            } else if c == '\'' {
-                let esc = false
-                if i > 0u64 && (b[i - 1u64] == 'e' || b[i - 1u64] == 'E') {
-                    if i == 1u64 || !is_sql_ident_cont(b[i - 2u64]) {
-                        esc = true
-                    }
-                }
-                qs.in_sq = true
-                qs.sq_escape = esc
-                i += 1u64
-            } else if c == '$' {
-                if (i == 0u64 || !is_sql_ident_cont(b[i - 1u64])) {
-                    if match_dollar_tag_len(b, i) is .Some(tlen) {
-                        qs.dollar_tag = s[i..(i + tlen)].clone()
-                        i += tlen
-                    } else {
-                        i += 1u64
-                    }
-                } else {
-                    i += 1u64
-                }
-            } else {
-                i += 1u64
-            }
-        }
-    }
-}
-
-@inline
-priv fn is_in_open_quote(qs: TextQuoteState) -> bool {
-    qs.in_sq || qs.in_dq || qs.block_comment_depth > 0u32 || qs.dollar_tag.len() > 0u64
-}
-
 priv fn split_text_settings_pairs(rest: str) -> Vec<str> {
     let b: [u8] = rest
     let out: Vec<str> = []
@@ -3166,8 +2986,8 @@ pub fn redact_raw_text_literals(
         }
         let first_body: view str = trimmed[body_start..trimmed.len()]
         block.push_str(first_body)
-        let qs = TextQuoteState { in_sq: false, sq_escape: false, in_dq: false, block_comment_depth: 0u32, dollar_tag: "" }
-        advance_text_quote_state(first_body, mut qs)
+        let qs = pgclot_core.sql_lex.QuoteState.empty()
+        pgclot_core.sql_lex.advance_quote_state_range(first_body, first_body, 0u64, first_body.len(), mut qs)
         let j = i + 1u64
         while j < lines.len() {
             let nsp = lines[j]
@@ -3176,7 +2996,7 @@ pub fn redact_raw_text_literals(
             } else {
                 owned[(nsp.owned_idx - 1u32).to_u64()][nsp.start..nsp.end]
             }
-            if !is_in_open_quote(qs)
+            if !pgclot_core.sql_lex.is_in_open_quote(qs)
                 && (is_structural_text_line(nt) || find_text_key_colon(nt) is .Some(_))
             {
                 break
@@ -3184,7 +3004,7 @@ pub fn redact_raw_text_literals(
             block.push_byte('\n')
             push_spaces(mut block, nsp.indent)
             block.push_str(nt)
-            advance_text_quote_state(nt, mut qs)
+            pgclot_core.sql_lex.advance_quote_state_range(nt, nt, 0u64, nt.len(), mut qs)
             j += 1u64
         }
         push_spaces(mut out, sp.indent)

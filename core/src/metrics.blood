@@ -1,15 +1,5 @@
 namespace pgclot_core.metrics
 
-@inline(always)
-priv fn fmax(a: f64, b: f64) -> f64 {
-    if a >= b { a } else if b == b { b } else { a }
-}
-
-@inline(always)
-priv fn fmin(a: f64, b: f64) -> f64 {
-    if a <= b { a } else if b == b { b } else { a }
-}
-
 pub fn node_removed_filter_total(n: pgclot_core.model.PlanNode) -> f64 {
     if n.rows.loops == 0u64 {
         return 0.0
@@ -79,21 +69,16 @@ priv fn extra_buf_add(a: pgclot_core.model.ExtraBuffers, b: pgclot_core.model.Ex
 }
 
 @inline(always)
-priv fn sub_clamped(a: u64, b: u64) -> u64 {
-    if a > b { a - b } else { 0u64 }
-}
-
-@inline(always)
 priv fn extra_buf_sub(a: pgclot_core.model.ExtraBuffers, b: pgclot_core.model.ExtraBuffers) -> pgclot_core.model.ExtraBuffers {
     pgclot_core.model.ExtraBuffers {
-        shared_dirtied: sub_clamped(a.shared_dirtied, b.shared_dirtied),
-        shared_written: sub_clamped(a.shared_written, b.shared_written),
-        local_hit: sub_clamped(a.local_hit, b.local_hit),
-        local_read: sub_clamped(a.local_read, b.local_read),
-        local_dirtied: sub_clamped(a.local_dirtied, b.local_dirtied),
-        local_written: sub_clamped(a.local_written, b.local_written),
-        temp_read: sub_clamped(a.temp_read, b.temp_read),
-        temp_written: sub_clamped(a.temp_written, b.temp_written),
+        shared_dirtied: std.u64.saturating_sub(a.shared_dirtied, b.shared_dirtied),
+        shared_written: std.u64.saturating_sub(a.shared_written, b.shared_written),
+        local_hit: std.u64.saturating_sub(a.local_hit, b.local_hit),
+        local_read: std.u64.saturating_sub(a.local_read, b.local_read),
+        local_dirtied: std.u64.saturating_sub(a.local_dirtied, b.local_dirtied),
+        local_written: std.u64.saturating_sub(a.local_written, b.local_written),
+        temp_read: std.u64.saturating_sub(a.temp_read, b.temp_read),
+        temp_written: std.u64.saturating_sub(a.temp_written, b.temp_written),
     }
 }
 
@@ -113,20 +98,20 @@ priv fn io_add(a: pgclot_core.model.IoTiming, b: pgclot_core.model.IoTiming) -> 
 @inline(always)
 priv fn io_sub(a: pgclot_core.model.IoTiming, b: pgclot_core.model.IoTiming) -> pgclot_core.model.IoTiming {
     pgclot_core.model.IoTiming {
-        shared_read: fmax(0.0, a.shared_read - b.shared_read),
-        shared_write: fmax(0.0, a.shared_write - b.shared_write),
-        local_read: fmax(0.0, a.local_read - b.local_read),
-        local_write: fmax(0.0, a.local_write - b.local_write),
-        temp_read: fmax(0.0, a.temp_read - b.temp_read),
-        temp_write: fmax(0.0, a.temp_write - b.temp_write),
+        shared_read: std.f64.max(0.0, a.shared_read - b.shared_read),
+        shared_write: std.f64.max(0.0, a.shared_write - b.shared_write),
+        local_read: std.f64.max(0.0, a.local_read - b.local_read),
+        local_write: std.f64.max(0.0, a.local_write - b.local_write),
+        temp_read: std.f64.max(0.0, a.temp_read - b.temp_read),
+        temp_write: std.f64.max(0.0, a.temp_write - b.temp_write),
         io_legacy_combined: a.io_legacy_combined,
     }
 }
 
 priv fn io_min_total(a: pgclot_core.model.IoTiming, b: pgclot_core.model.IoTiming) -> f64 {
-    fmin(a.shared_read, b.shared_read) + fmin(a.shared_write, b.shared_write)
-        + fmin(a.local_read, b.local_read) + fmin(a.local_write, b.local_write)
-        + fmin(a.temp_read, b.temp_read) + fmin(a.temp_write, b.temp_write)
+    std.f64.min(a.shared_read, b.shared_read) + std.f64.min(a.shared_write, b.shared_write)
+        + std.f64.min(a.local_read, b.local_read) + std.f64.min(a.local_write, b.local_write)
+        + std.f64.min(a.temp_read, b.temp_read) + std.f64.min(a.temp_write, b.temp_write)
 }
 
 priv fn mark_excluded_flat(
@@ -343,8 +328,8 @@ priv fn finalize_analysis_result(
                         sub_read = std.u64.saturating_add(sub_read, nodes[di].shared_read_incl)
                     }
                 }
-                nodes[i].shared_hit_excl = sub_clamped(nodes[i].shared_hit_incl, sub_hit)
-                nodes[i].shared_read_excl = sub_clamped(nodes[i].shared_read_incl, sub_read)
+                nodes[i].shared_hit_excl = std.u64.saturating_sub(nodes[i].shared_hit_incl, sub_hit)
+                nodes[i].shared_read_excl = std.u64.saturating_sub(nodes[i].shared_read_incl, sub_read)
             } else {
                 let my_io_incl = nodes[i].io_timing_inclusive()
                 let sub_ex = pgclot_core.model.ExtraBuffers.zero()
@@ -376,8 +361,8 @@ priv fn finalize_analysis_result(
                         }
                     }
                 }
-                nodes[i].shared_hit_excl = sub_clamped(nodes[i].shared_hit_incl, sub_hit)
-                nodes[i].shared_read_excl = sub_clamped(nodes[i].shared_read_incl, sub_read)
+                nodes[i].shared_hit_excl = std.u64.saturating_sub(nodes[i].shared_hit_incl, sub_hit)
+                nodes[i].shared_read_excl = std.u64.saturating_sub(nodes[i].shared_read_incl, sub_read)
                 let bx = nodes[i].take_or_init_io_wal()
                 let sl = bx.view_of_mut()
                 sl[0u64].extra_buf_excl = extra_buf_sub(sl[0u64].extra_buf_incl, sub_ex)
@@ -442,7 +427,7 @@ priv fn finalize_analysis_result(
                 }
             }
         }
-        io_wall = fmin(fmax(0.0, raw_wall), root_io_total)
+        io_wall = std.f64.min(std.f64.max(0.0, raw_wall), root_io_total)
     }
 
     let root_b = if count > 0u64 {

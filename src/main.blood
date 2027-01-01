@@ -10,7 +10,7 @@ priv fn dispatch_tui(move outcome: pgclot.adapters.cli_commands.CommandOutcome) 
     match move outcome {
         .Exit { code } => code,
         .LaunchTuiPlan { plan, opts } => pgclot.adapters.tui.app.run_tui_plan(move plan, opts),
-        .LaunchTuiDiff { diff, plan_a, plan_b, opts } => pgclot.adapters.tui.app.run_tui_diff(move diff, plan_a, move plan_b, opts),
+        .LaunchTuiDiff { diff, plan_a, plan_b, opts } => pgclot.adapters.tui.app.run_tui_diff(move diff, move plan_a, move plan_b, opts),
         .LaunchTuiHistory { opts } => pgclot.adapters.tui.app.run_tui_history(opts),
     }
 }

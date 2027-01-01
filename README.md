@@ -13,7 +13,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 
 </div>
 
-`pgclot` is a single native executable (`2.59 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
+`pgclot` is a single native executable (`2.61 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
 
 ## One binary, four ways to inspect plans
 
@@ -82,7 +82,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 | **Inputs** | `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN` (file, stdin `-`, or `pgclot run` via `psql`) |
 | **Outputs** | Terminal table, interactive TUI, offline HTML graph, budgeted JSON, Markdown |
 | **Local history** | Pure-Blood directory store (`index.json` + `blobs/`, `@tag`, `#id`, `latest`, `prev`, query fingerprints) |
-| **Binary size** | `2.59 MiB` (`--opt s --lto full`, zero runtime dependencies) |
+| **Binary size** | `2.61 MiB` (`--opt s --lto full`, zero runtime dependencies) |
 
 ## Work with an agent
 
@@ -192,7 +192,7 @@ Measured on Apple Silicon (`macOS arm64`) with `./scripts/bench_dod.sh` (`25` it
 | Diff 500 nodes (compute CPU p95) | `2.71 ms` (cold wall p50/p95: `13.46 / 13.96 ms`) |
 | Peak RSS — CLI (`analyze 500`) | `4.50 MiB` |
 | Peak RSS — TUI (`open 500`) | `4.36 MiB` |
-| Release binary (`--opt s --lto full`) | `2,719,699 B` (`2.59 MiB`) |
+| Release binary (`--opt s --lto full`) | `2,736,275 B` (`2.61 MiB`) |
 
 Reproducible token compression (`--format json --budget 300`, ~4 bytes/token):
 

@@ -165,54 +165,52 @@ priv fn diff_advice_lists(
 
     // Single-map multiset diff keyed by base key (code, severity, peer_tag, peer_ids):
     // counts[K] = (count_in_A, count_in_B).
-    let counts: std.Map<Vec<u8>, (u64, u64)> = std.Map.with_capacity(advs_a.len())
+    let counts: std.BTreeMap<Vec<u8>, (u64, u64)> = std.BTreeMap.new<Vec<u8>, (u64, u64)>()
     let kb: Vec<u8> = std.Vec.with_capacity(48u64)
     let a_peer = a_to_b.view_of()
     let b_peer = b_to_a.view_of()
 
     for a in advs_a {
         write_advice_base_key(mut kb, a, true, a_peer)
-        match counts.index_of_slice_opt(kb.view_of()) {
-            .Some(slot) => {
-                let prev = counts.values_view()[slot].0
-                counts.with_value_mut(slot) { v => v.0 = prev + 1u64 }
-            },
-            .None => counts.insert(kb.clone(), (1u64, 0u64)),
+        if counts.get_view(kb) is .Some(v) {
+            let nv = (v.0 + 1u64, v.1)
+            counts.insert(kb.clone(), nv)
+        } else {
+            counts.insert(kb.clone(), (1u64, 0u64))
         }
     }
 
     let added: Vec<pgclot_core.model.AdviceRef> = []
     for b in advs_b {
         write_advice_base_key(mut kb, b, false, b_peer)
-        match counts.index_of_slice_opt(kb.view_of()) {
-            .Some(slot) => {
-                let cur = counts.values_view()[slot]
-                counts.with_value_mut(slot) { v => v.1 = cur.1 + 1u64 }
-                if cur.1 >= cur.0 {
-                    added.push(pgclot_core.model.AdviceRef {
-                        code: b.code.clone(),
-                        severity: b.severity,
-                        node_id: b.node_id,
-                    })
-                }
-            },
-            .None => {
+        if counts.get_view(kb) is .Some(v) {
+            let c0 = v.0
+            let c1 = v.1
+            counts.insert(kb.clone(), (c0, c1 + 1u64))
+            if c1 >= c0 {
                 added.push(pgclot_core.model.AdviceRef {
                     code: b.code.clone(),
                     severity: b.severity,
                     node_id: b.node_id,
                 })
-            },
+            }
+        } else {
+            added.push(pgclot_core.model.AdviceRef {
+                code: b.code.clone(),
+                severity: b.severity,
+                node_id: b.node_id,
+            })
         }
     }
 
     let resolved: Vec<pgclot_core.model.AdviceRef> = []
     for a in advs_a {
         write_advice_base_key(mut kb, a, true, a_peer)
-        if counts.index_of_slice_opt(kb.view_of()) is .Some(slot) {
-            let rem_b = counts.values_view()[slot].1
+        if counts.get_view(kb) is .Some(v) {
+            let rem_b = v.1
+            let c0 = v.0
             if rem_b > 0u64 {
-                counts.with_value_mut(slot) { v => v.1 = rem_b - 1u64 }
+                counts.insert(kb.clone(), (c0, rem_b - 1u64))
             } else {
                 resolved.push(pgclot_core.model.AdviceRef {
                     code: a.code.clone(),

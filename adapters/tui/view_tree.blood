@@ -26,7 +26,7 @@ pub struct TreeViewState {
     pub plan: Option<pgclot_core.model.AnalysisResult>,
     pub selected_idx: u64,
     pub scroll_offset: u64,
-    pub collapsed: Set<u32>,
+    pub collapsed: std.BTreeSet<u32>,
     pub metric: BarMetric,
     pub filter_query: str,
     pub inspector_scroll: u64,
@@ -36,14 +36,14 @@ pub struct TreeViewState {
     body_rows_raw: u64,
     filter_editing: bool,
     node_by_id_dense: Vec<u64>,
-    node_by_id_extra: Map<u32, u64>,
+    node_by_id_extra: std.BTreeMap<u32, u64>,
     node_sev_rank: Vec<u8>,
     subtree_size: Vec<u64>,
     metric_maxima: [f64; 4],
     adv_crit: u64,
     adv_warn: u64,
     adv_info: u64,
-    advices_by_node: Map<u32, Vec<u64>>,
+    advices_by_node: std.BTreeMap<u32, Vec<u64>>,
     cached_visible: Vec<u64>,
     cached_guides: Vec<u32>,
     search_haystacks: Vec<str>,
@@ -57,7 +57,7 @@ pub fn TreeViewState.empty() -> TreeViewState {
         plan: Option.None,
         selected_idx: 0u64,
         scroll_offset: 0u64,
-        collapsed: Set.new<u32>(),
+        collapsed: std.BTreeSet.new<u32>(),
         metric: BarMetric.Time,
         filter_query: "",
         inspector_scroll: 0u64,
@@ -67,14 +67,14 @@ pub fn TreeViewState.empty() -> TreeViewState {
         body_rows_raw: 22u64,
         filter_editing: false,
         node_by_id_dense: [],
-        node_by_id_extra: Map.new<u32, u64>(),
+        node_by_id_extra: std.BTreeMap.new<u32, u64>(),
         node_sev_rank: [],
         subtree_size: [],
         metric_maxima: [0.0; 4],
         adv_crit: 0u64,
         adv_warn: 0u64,
         adv_info: 0u64,
-        advices_by_node: Map.new<u32, Vec<u64>>(),
+        advices_by_node: std.BTreeMap.new<u32, Vec<u64>>(),
         cached_visible: [],
         cached_guides: [],
         search_haystacks: [],
@@ -84,7 +84,7 @@ pub fn TreeViewState.empty() -> TreeViewState {
     }
 }
 
-priv fn build_id_table(p: pgclot_core.model.AnalysisResult) -> (Vec<u64>, Map<u32, u64>) {
+priv fn build_id_table(p: pgclot_core.model.AnalysisResult) -> (Vec<u64>, std.BTreeMap<u32, u64>) {
     let n = p.nodes.len()
     let cap_limit = if n * 4u64 + 16u64 < 65536u64 { n * 4u64 + 16u64 } else { 65536u64 }
     let max_id = 0u64
@@ -97,7 +97,7 @@ priv fn build_id_table(p: pgclot_core.model.AnalysisResult) -> (Vec<u64>, Map<u3
         i += 1u64
     }
     let dense = Vec.filled<u64>(max_id, std.u64.MAX)
-    let extra = Map.new<u32, u64>()
+    let extra = std.BTreeMap.new<u32, u64>()
     i = 0u64
     while i < n {
         let id = p.nodes[i].id
@@ -112,13 +112,13 @@ priv fn build_id_table(p: pgclot_core.model.AnalysisResult) -> (Vec<u64>, Map<u3
     (dense, extra)
 }
 
-priv fn lookup_id(dense: Vec<u64>, extra: Map<u32, u64>, id: u32) -> Option<u64> {
+priv fn lookup_id(dense: Vec<u64>, extra: std.BTreeMap<u32, u64>, id: u32) -> Option<u64> {
     let id_u = id.to_u64()
     if id_u < dense.len() {
         let idx = dense[id_u]
         if idx != std.u64.MAX { Option.Some(idx) } else { Option.None }
     } else {
-        extra.lookup(id)
+        extra.get_cloned(id)
     }
 }
 
@@ -169,10 +169,10 @@ priv fn compute_metric_maxima(p: pgclot_core.model.AnalysisResult) -> [f64; 4] {
 priv fn index_advices(
     p: pgclot_core.model.AnalysisResult,
     dense: Vec<u64>,
-    extra: Map<u32, u64>,
-) -> (Vec<u8>, Map<u32, Vec<u64>>, u64, u64, u64) {
+    extra: std.BTreeMap<u32, u64>,
+) -> (Vec<u8>, std.BTreeMap<u32, Vec<u64>>, u64, u64, u64) {
     let ranks: Vec<u8> = Vec.filled<u8>(p.nodes.len(), 3u8)
-    let by_node = Map.new<u32, Vec<u64>>()
+    let by_node = std.BTreeMap.new<u32, Vec<u64>>()
     let c = 0u64
     let w = 0u64
     let inf = 0u64
@@ -216,7 +216,7 @@ pub fn TreeViewState.from_plan(move plan: pgclot_core.model.AnalysisResult) -> T
         plan: Option.Some(plan),
         selected_idx: 0u64,
         scroll_offset: 0u64,
-        collapsed: Set.new<u32>(),
+        collapsed: std.BTreeSet.new<u32>(),
         metric,
         filter_query: "",
         inspector_scroll: 0u64,

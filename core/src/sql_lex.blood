@@ -105,21 +105,6 @@ priv fn ascii_lower_byte(c: u8) -> u8 {
     }
 }
 
-priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
-    let ba: [u8] = a
-    let bb: [u8] = b
-    if ba.len() != bb.len() {
-        return false
-    }
-    let i = 0u64
-    while i < ba.len() {
-        if ascii_lower_byte(ba[i]) != ascii_lower_byte(bb[i]) {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
 
 priv fn lower_ascii_span(b: [u8], s: str, start: u64, end: u64) -> str {
     let i = start
@@ -179,6 +164,178 @@ pub fn is_uuid_literal(s: str) -> bool {
         return false
     }
     is_uuid_at(b, 0u64)
+}
+
+pub struct QuoteState {
+    pub in_sq: bool,
+    pub sq_escape: bool,
+    pub in_dq: bool,
+    pub block_comment_depth: u32,
+    pub dollar_tag: str,
+}
+
+pub fn QuoteState.empty() -> QuoteState {
+    QuoteState { in_sq: false, sq_escape: false, in_dq: false, block_comment_depth: 0u32, dollar_tag: "" }
+}
+
+@inline
+pub fn is_dq_ident_start(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_' || b >= 128u8
+}
+
+@inline
+pub fn is_dq_ident_cont(b: u8) -> bool {
+    is_dq_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+@inline
+pub fn is_sql_ident_cont(b: u8) -> bool {
+    is_dq_ident_cont(b) || b == '$'
+}
+
+@inline
+pub fn eq_at_bytes_range(b: [u8], pos: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let n = lb.len()
+    if pos + n > e {
+        return false
+    }
+    let i = 0u64
+    while i < n {
+        if b[pos + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn match_dollar_tag_len(b: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos >= end || b[pos] != '$' {
+        return .None
+    }
+    let i = pos + 1u64
+    if i < end && b[i] == '$' {
+        return .Some(2u64)
+    }
+    if i < end && is_dq_ident_start(b[i]) {
+        i += 1u64
+        while i < end && is_dq_ident_cont(b[i]) {
+            i += 1u64
+        }
+        if i < end && b[i] == '$' {
+            return .Some(i + 1u64 - pos)
+        }
+    }
+    .None
+}
+
+pub fn advance_quote_state_range(src: str, b: [u8], s: u64, e: u64, mut qs: QuoteState) {
+    let i = s
+    while i < e {
+        if qs.block_comment_depth > 0u32 {
+            let c = b[i]
+            if c == '/' && i + 1u64 < e && b[i + 1u64] == '*' {
+                qs.block_comment_depth += 1u32
+                i += 2u64
+            } else if c == '*' && i + 1u64 < e && b[i + 1u64] == '/' {
+                qs.block_comment_depth -= 1u32
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else if qs.dollar_tag.len() > 0u64 {
+            let tlen = qs.dollar_tag.len()
+            if eq_at_bytes_range(b, i, e, qs.dollar_tag) {
+                qs.dollar_tag = ""
+                i += tlen
+                continue
+            }
+            i += 1u64
+        } else if qs.in_sq {
+            while i < e {
+                let c = b[i]
+                if c == '\'' {
+                    if i + 1u64 < e && b[i + 1u64] == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    qs.in_sq = false
+                    qs.sq_escape = false
+                    i += 1u64
+                    break
+                }
+                if qs.sq_escape && c == '\\' {
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+            }
+        } else if qs.in_dq {
+            while i < e {
+                let c = b[i]
+                if c == '"' {
+                    if i + 1u64 < e && b[i + 1u64] == '"' {
+                        i += 2u64
+                        continue
+                    }
+                    qs.in_dq = false
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+        } else {
+            while i < e {
+                let c = b[i]
+                if c == '\'' || c == '"' || c == '$' || c == '-' || c == '/' {
+                    break
+                }
+                i += 1u64
+            }
+            if i >= e {
+                break
+            }
+            let c = b[i]
+            if c == '-' && i + 1u64 < e && b[i + 1u64] == '-' {
+                break
+            } else if c == '/' && i + 1u64 < e && b[i + 1u64] == '*' {
+                qs.block_comment_depth = 1u32
+                i += 2u64
+            } else if c == '"' {
+                qs.in_dq = true
+                i += 1u64
+            } else if c == '\'' {
+                let esc = false
+                if i > s && (b[i - 1u64] == 'e' || b[i - 1u64] == 'E') {
+                    if i == s + 1u64 || !is_sql_ident_cont(b[i - 2u64]) {
+                        esc = true
+                    }
+                }
+                qs.in_sq = true
+                qs.sq_escape = esc
+                i += 1u64
+            } else if c == '$' {
+                if (i == s || !is_sql_ident_cont(b[i - 1u64])) {
+                    if match_dollar_tag_len(b, i, e) is .Some(tlen) {
+                        qs.dollar_tag = src[i..(i + tlen)].clone()
+                        i += tlen
+                    } else {
+                        i += 1u64
+                    }
+                } else {
+                    i += 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+    }
+}
+
+@inline
+pub fn is_in_open_quote(qs: QuoteState) -> bool {
+    qs.in_sq || qs.in_dq || qs.block_comment_depth > 0u32 || qs.dollar_tag.len() > 0u64
 }
 
 priv fn scan_radix_digits(b: [u8], from: u64, base: u8) -> Option<u64> {
@@ -695,8 +852,8 @@ pub fn tokenize(input: str, mode: LexMode) -> Vec<Token> fails { pgclot_core.mod
 }
 
 priv fn is_dml_keyword(word: str) -> bool {
-    eq_ignore_ascii_case(word, "INSERT") || eq_ignore_ascii_case(word, "UPDATE")
-        || eq_ignore_ascii_case(word, "DELETE") || eq_ignore_ascii_case(word, "MERGE")
+    std.text.eq_ignore_ascii_case(word, "INSERT") || std.text.eq_ignore_ascii_case(word, "UPDATE")
+        || std.text.eq_ignore_ascii_case(word, "DELETE") || std.text.eq_ignore_ascii_case(word, "MERGE")
 }
 
 pub fn validate_sql_for_run(sql: str, allow_dml: bool) -> str fails { pgclot_core.model.CoreError } {
@@ -750,10 +907,7 @@ pub fn validate_sql_for_run(sql: str, allow_dml: bool) -> str fails { pgclot_cor
             message: "SQL must start with SELECT, WITH, TABLE or VALUES",
         }
     }
-    match check_with_leading(sql, tokens, first_idx, stmt_end, allow_dml, 0u32) {
-        .Some(e) => fail e,
-        .None => {},
-    }
+    check_with_leading(sql, tokens, first_idx, stmt_end, allow_dml, 0u32)?
     if semi_count == 1u64 {
         return sql[0..semi_pos].trim_end()
     }
@@ -939,9 +1093,9 @@ priv fn skip_one_value(sql: str, tokens: Vec<TokenSpan>, from: u64, limit: u64) 
         let more_words = true
         while more_words && nxt < limit && tokens[nxt].kind == .Ident {
             let w: view str = sql[tokens[nxt].start..tokens[nxt].end]
-            if eq_ignore_ascii_case(w, "varying") || eq_ignore_ascii_case(w, "precision")
-                || eq_ignore_ascii_case(w, "with") || eq_ignore_ascii_case(w, "without")
-                || eq_ignore_ascii_case(w, "time") || eq_ignore_ascii_case(w, "zone")
+            if std.text.eq_ignore_ascii_case(w, "varying") || std.text.eq_ignore_ascii_case(w, "precision")
+                || std.text.eq_ignore_ascii_case(w, "with") || std.text.eq_ignore_ascii_case(w, "without")
+                || std.text.eq_ignore_ascii_case(w, "time") || std.text.eq_ignore_ascii_case(w, "zone")
             {
                 nxt = sig_next_before(tokens, nxt + 1u64, limit)?
             } else {
@@ -981,27 +1135,27 @@ priv fn skip_cte_search_cycle(
             return .Some(cur)
         }
         let tok_txt: view str = sql[tok.start..tok.end]
-        if eq_ignore_ascii_case(tok_txt, "search") {
+        if std.text.eq_ignore_ascii_case(tok_txt, "search") {
             let mode = sig_next_before(tokens, cur + 1u64, limit)?
             let mode_txt: view str = sql[tokens[mode].start..tokens[mode].end]
             if tokens[mode].kind != .Ident
-                || (!eq_ignore_ascii_case(mode_txt, "breadth")
-                    && !eq_ignore_ascii_case(mode_txt, "depth"))
+                || (!std.text.eq_ignore_ascii_case(mode_txt, "breadth")
+                    && !std.text.eq_ignore_ascii_case(mode_txt, "depth"))
             {
                 return .None
             }
             let first = sig_next_before(tokens, mode + 1u64, limit)?
-            if tokens[first].kind != .Ident || !eq_ignore_ascii_case(sql[tokens[first].start..tokens[first].end], "first") {
+            if tokens[first].kind != .Ident || !std.text.eq_ignore_ascii_case(sql[tokens[first].start..tokens[first].end], "first") {
                 return .None
             }
             let by = sig_next_before(tokens, first + 1u64, limit)?
-            if tokens[by].kind != .Ident || !eq_ignore_ascii_case(sql[tokens[by].start..tokens[by].end], "by") {
+            if tokens[by].kind != .Ident || !std.text.eq_ignore_ascii_case(sql[tokens[by].start..tokens[by].end], "by") {
                 return .None
             }
             let col_first = sig_next_before(tokens, by + 1u64, limit)?
             let after_cols = skip_ident_list(tokens, col_first, limit)?
             if tokens[after_cols].kind != .Ident
-                || !eq_ignore_ascii_case(sql[tokens[after_cols].start..tokens[after_cols].end], "set")
+                || !std.text.eq_ignore_ascii_case(sql[tokens[after_cols].start..tokens[after_cols].end], "set")
             {
                 return .None
             }
@@ -1010,14 +1164,14 @@ priv fn skip_cte_search_cycle(
                 return .None
             }
             cur = sig_next_before(tokens, seq_col + 1u64, limit)?
-        } else if eq_ignore_ascii_case(tok_txt, "cycle") {
+        } else if std.text.eq_ignore_ascii_case(tok_txt, "cycle") {
             let col_first = sig_next_before(tokens, cur + 1u64, limit)?
             if !is_ident_token(tokens[col_first].kind) {
                 return .None
             }
             let after_cols = skip_ident_list(tokens, col_first, limit)?
             if tokens[after_cols].kind != .Ident
-                || !eq_ignore_ascii_case(sql[tokens[after_cols].start..tokens[after_cols].end], "set")
+                || !std.text.eq_ignore_ascii_case(sql[tokens[after_cols].start..tokens[after_cols].end], "set")
             {
                 return .None
             }
@@ -1027,16 +1181,16 @@ priv fn skip_cte_search_cycle(
             }
             let cursor2 = sig_next_before(tokens, mark_col + 1u64, limit)?
             let c2_txt: view str = sql[tokens[cursor2].start..tokens[cursor2].end]
-            if tokens[cursor2].kind == .Ident && eq_ignore_ascii_case(c2_txt, "to") {
+            if tokens[cursor2].kind == .Ident && std.text.eq_ignore_ascii_case(c2_txt, "to") {
                 let after_val = skip_one_value(sql, tokens, cursor2 + 1u64, limit)?
                 if tokens[after_val].kind != .Ident
-                    || !eq_ignore_ascii_case(sql[tokens[after_val].start..tokens[after_val].end], "default")
+                    || !std.text.eq_ignore_ascii_case(sql[tokens[after_val].start..tokens[after_val].end], "default")
                 {
                     return .None
                 }
                 let after_default = skip_one_value(sql, tokens, after_val + 1u64, limit)?
                 if tokens[after_default].kind != .Ident
-                    || !eq_ignore_ascii_case(sql[tokens[after_default].start..tokens[after_default].end], "using")
+                    || !std.text.eq_ignore_ascii_case(sql[tokens[after_default].start..tokens[after_default].end], "using")
                 {
                     return .None
                 }
@@ -1046,7 +1200,7 @@ priv fn skip_cte_search_cycle(
                 }
                 cur = sig_next_before(tokens, path_col + 1u64, limit)?
             } else if tokens[cursor2].kind == .Ident
-                && eq_ignore_ascii_case(c2_txt, "using")
+                && std.text.eq_ignore_ascii_case(c2_txt, "using")
             {
                 let path_col = sig_next_before(tokens, cursor2 + 1u64, limit)?
                 if !is_ident_token(tokens[path_col].kind) {
@@ -1064,9 +1218,9 @@ priv fn skip_cte_search_cycle(
 }
 
 priv fn is_set_op_keyword(word: str) -> bool {
-    eq_ignore_ascii_case(word, "UNION")
-        || eq_ignore_ascii_case(word, "INTERSECT")
-        || eq_ignore_ascii_case(word, "EXCEPT")
+    std.text.eq_ignore_ascii_case(word, "UNION")
+        || std.text.eq_ignore_ascii_case(word, "INTERSECT")
+        || std.text.eq_ignore_ascii_case(word, "EXCEPT")
 }
 
 priv fn scan_query_for_into_and_setops(
@@ -1076,7 +1230,7 @@ priv fn scan_query_for_into_and_setops(
     limit: u64,
     allow_dml: bool,
     depth: u32,
-) -> Option<pgclot_core.model.CoreError> {
+) -> () fails { pgclot_core.model.CoreError } {
     let paren_depth = 0u32
     let prev_kind: Option<TokenKind> = .None
     let i = start_idx
@@ -1102,36 +1256,36 @@ priv fn scan_query_for_into_and_setops(
         }
         if paren_depth == 0u32 && k == .Ident {
             let txt: view str = sql[tokens[i].start..tokens[i].end]
-            if eq_ignore_ascii_case(txt, "INTO") && prev_kind != .Some(.Dot) {
-                return .Some(sql_val_error(
+            if std.text.eq_ignore_ascii_case(txt, "INTO") && prev_kind != .Some(.Dot) {
+                fail sql_val_error(
                     tokens[i].start,
                     "SELECT ... INTO is forbidden (DDL table creation)",
-                ))
+                )
             }
             if is_set_op_keyword(txt) {
                 let nxt_opt = sig_next_before(tokens, i + 1u64, limit)
                 let .Some(ni) = nxt_opt else {
-                    return .Some(sql_val_error(tokens[i].start, "incomplete set operation"))
+                    fail sql_val_error(tokens[i].start, "incomplete set operation")
                 }
                 let arm_idx = ni
                 let arm_txt: view str = sql[tokens[arm_idx].start..tokens[arm_idx].end]
                 if tokens[arm_idx].kind == .Ident
-                    && (eq_ignore_ascii_case(arm_txt, "ALL")
-                        || eq_ignore_ascii_case(arm_txt, "DISTINCT"))
+                    && (std.text.eq_ignore_ascii_case(arm_txt, "ALL")
+                        || std.text.eq_ignore_ascii_case(arm_txt, "DISTINCT"))
                 {
                     let arm2 = sig_next_before(tokens, arm_idx + 1u64, limit)
                     let .Some(ni2) = arm2 else {
-                        return .Some(sql_val_error(tokens[arm_idx].start, "incomplete set operation"))
+                        fail sql_val_error(tokens[arm_idx].start, "incomplete set operation")
                     }
                     arm_idx = ni2
                 }
-                return check_with_leading(sql, tokens, arm_idx, limit, allow_dml, depth + 1u32)
+                check_with_leading(sql, tokens, arm_idx, limit, allow_dml, depth + 1u32)?
+                return
             }
         }
         prev_kind = .Some(k)
         i += 1u64
     }
-    .None
 }
 
 priv fn check_with_leading(
@@ -1141,57 +1295,57 @@ priv fn check_with_leading(
     end_limit: u64,
     allow_dml: bool,
     depth: u32,
-) -> Option<pgclot_core.model.CoreError> {
+) -> () fails { pgclot_core.model.CoreError } {
     if depth > 64u32 {
-        return .Some(sql_val_error(0u64, "SQL nesting limit exceeded"))
+        fail sql_val_error(0u64, "SQL nesting limit exceeded")
     }
     let limit = if end_limit < tokens.len() { end_limit } else { tokens.len() }
     let idx = idx0
     if idx >= limit {
-        return .Some(sql_val_error(0u64, "incomplete SQL statement"))
+        fail sql_val_error(0u64, "incomplete SQL statement")
     }
     if tokens[idx].kind == .LParen {
         let after_opt = skip_parens(tokens, idx, limit)
         let .Some(after_paren) = after_opt else {
-            return .Some(sql_val_error(tokens[idx].start, "unterminated parenthesized query"))
+            fail sql_val_error(tokens[idx].start, "unterminated parenthesized query")
         }
         let inner_limit = after_paren - 1u64
         let inner_first_opt = sig_next_before(tokens, idx + 1u64, inner_limit)
         let .Some(inner_first) = inner_first_opt else {
-            return .Some(sql_val_error(tokens[idx].start, "empty parenthesized query"))
+            fail sql_val_error(tokens[idx].start, "empty parenthesized query")
         }
-        match check_with_leading(sql, tokens, inner_first, inner_limit, allow_dml, depth + 1u32) {
-            .Some(e) => return .Some(e),
-            .None => {},
-        }
-        return scan_query_for_into_and_setops(sql, tokens, after_paren, limit, allow_dml, depth)
+        check_with_leading(sql, tokens, inner_first, inner_limit, allow_dml, depth + 1u32)?
+        scan_query_for_into_and_setops(sql, tokens, after_paren, limit, allow_dml, depth)?
+        return
     }
     let tok = tokens[idx]
     if tok.kind != .Ident {
-        return .Some(sql_val_error(
+        fail sql_val_error(
             tok.start,
             "statement must start with SELECT, WITH, TABLE or VALUES",
-        ))
+        )
     }
     let txt: view str = sql[tok.start..tok.end]
-    if eq_ignore_ascii_case(txt, "SELECT") || eq_ignore_ascii_case(txt, "TABLE")
-        || eq_ignore_ascii_case(txt, "VALUES")
+    if std.text.eq_ignore_ascii_case(txt, "SELECT") || std.text.eq_ignore_ascii_case(txt, "TABLE")
+        || std.text.eq_ignore_ascii_case(txt, "VALUES")
     {
-        return scan_query_for_into_and_setops(sql, tokens, idx + 1u64, limit, allow_dml, depth)
+        scan_query_for_into_and_setops(sql, tokens, idx + 1u64, limit, allow_dml, depth)?
+        return
     }
     if is_dml_keyword(txt) {
         if allow_dml {
-            return .None
+            return
         }
-        return .Some(sql_val_error(
+        fail sql_val_error(
             tok.start,
             "DML statements (INSERT/UPDATE/DELETE/MERGE) require --allow-dml",
-        ))
+        )
     }
-    if eq_ignore_ascii_case(txt, "WITH") {
-        return validate_with_clause(sql, tokens, idx, limit, allow_dml, depth + 1u32)
+    if std.text.eq_ignore_ascii_case(txt, "WITH") {
+        validate_with_clause(sql, tokens, idx, limit, allow_dml, depth + 1u32)?
+        return
     }
-    .Some(sql_val_error(tok.start, "statement is not allowed by the SQL whitelist"))
+    fail sql_val_error(tok.start, "statement is not allowed by the SQL whitelist")
 }
 
 priv fn validate_with_clause(
@@ -1201,20 +1355,20 @@ priv fn validate_with_clause(
     end_limit: u64,
     allow_dml: bool,
     depth: u32,
-) -> Option<pgclot_core.model.CoreError> {
+) -> () fails { pgclot_core.model.CoreError } {
     if depth > 64u32 {
-        return .Some(sql_val_error(tokens[with_idx].start, "SQL nesting limit exceeded"))
+        fail sql_val_error(tokens[with_idx].start, "SQL nesting limit exceeded")
     }
     let limit = if end_limit < tokens.len() { end_limit } else { tokens.len() }
     let first_after = sig_next_before(tokens, with_idx + 1u64, limit)
     let .Some(first_ni) = first_after else {
-        return .Some(sql_val_error(tokens[with_idx].start, "incomplete WITH clause"))
+        fail sql_val_error(tokens[with_idx].start, "incomplete WITH clause")
     }
     let cursor = first_ni
-    if tokens[cursor].kind == .Ident && eq_ignore_ascii_case(sql[tokens[cursor].start..tokens[cursor].end], "recursive") {
+    if tokens[cursor].kind == .Ident && std.text.eq_ignore_ascii_case(sql[tokens[cursor].start..tokens[cursor].end], "recursive") {
         let nxt = sig_next_before(tokens, cursor + 1u64, limit)
         let .Some(ni) = nxt else {
-            return .Some(sql_val_error(tokens[cursor].start, "incomplete WITH clause"))
+            fail sql_val_error(tokens[cursor].start, "incomplete WITH clause")
         }
         cursor = ni
     }
@@ -1223,79 +1377,75 @@ priv fn validate_with_clause(
     let parsing = true
     while parsing {
         if cursor >= limit || (tokens[cursor].kind != .Ident && tokens[cursor].kind != .QuotedIdent) {
-            return .Some(sql_val_error(tokens[with_idx].start, "invalid WITH clause"))
+            fail sql_val_error(tokens[with_idx].start, "invalid WITH clause")
         }
         let after_name = sig_next_before(tokens, cursor + 1u64, limit)
         let .Some(an) = after_name else {
-            return .Some(sql_val_error(tokens[cursor].start, "invalid WITH clause"))
+            fail sql_val_error(tokens[cursor].start, "invalid WITH clause")
         }
         let as_scan = an
         if tokens[as_scan].kind == .LParen {
             let cp = skip_parens(tokens, as_scan, limit)
             let .Some(after_cp) = cp else {
-                return .Some(sql_val_error(tokens[as_scan].start, "unterminated CTE column list"))
+                fail sql_val_error(tokens[as_scan].start, "unterminated CTE column list")
             }
             let nxt = sig_next_before(tokens, after_cp, limit)
             let .Some(ni) = nxt else {
-                return .Some(sql_val_error(tokens[cursor].start, "invalid WITH clause"))
+                fail sql_val_error(tokens[cursor].start, "invalid WITH clause")
             }
             as_scan = ni
         }
         if as_scan >= limit || tokens[as_scan].kind != .Ident
-            || !eq_ignore_ascii_case(sql[tokens[as_scan].start..tokens[as_scan].end], "as")
+            || !std.text.eq_ignore_ascii_case(sql[tokens[as_scan].start..tokens[as_scan].end], "as")
         {
-            return .Some(sql_val_error(tokens[cursor].start, "CTE is missing AS"))
+            fail sql_val_error(tokens[cursor].start, "CTE is missing AS")
         }
         let after_as = sig_next_before(tokens, as_scan + 1u64, limit)
         let .Some(aa) = after_as else {
-            return .Some(sql_val_error(tokens[as_scan].start, "invalid WITH clause"))
+            fail sql_val_error(tokens[as_scan].start, "invalid WITH clause")
         }
         let body_prep = aa
-        if tokens[body_prep].kind == .Ident && eq_ignore_ascii_case(sql[tokens[body_prep].start..tokens[body_prep].end], "not") {
+        if tokens[body_prep].kind == .Ident && std.text.eq_ignore_ascii_case(sql[tokens[body_prep].start..tokens[body_prep].end], "not") {
             let nxt = sig_next_before(tokens, body_prep + 1u64, limit)
             let .Some(ni) = nxt else {
-                return .Some(sql_val_error(tokens[body_prep].start, "invalid WITH clause"))
+                fail sql_val_error(tokens[body_prep].start, "invalid WITH clause")
             }
             body_prep = ni
         }
         if tokens[body_prep].kind == .Ident
-            && eq_ignore_ascii_case(sql[tokens[body_prep].start..tokens[body_prep].end], "materialized")
+            && std.text.eq_ignore_ascii_case(sql[tokens[body_prep].start..tokens[body_prep].end], "materialized")
         {
             let nxt = sig_next_before(tokens, body_prep + 1u64, limit)
             let .Some(ni) = nxt else {
-                return .Some(sql_val_error(tokens[body_prep].start, "invalid WITH clause"))
+                fail sql_val_error(tokens[body_prep].start, "invalid WITH clause")
             }
             body_prep = ni
         }
         if body_prep >= limit || tokens[body_prep].kind != .LParen {
-            return .Some(sql_val_error(tokens[cursor].start, "CTE body must be parenthesized"))
+            fail sql_val_error(tokens[cursor].start, "CTE body must be parenthesized")
         }
         let after_body_opt = skip_parens(tokens, body_prep, limit)
         let .Some(after_body) = after_body_opt else {
-            return .Some(sql_val_error(tokens[body_prep].start, "unterminated CTE body"))
+            fail sql_val_error(tokens[body_prep].start, "unterminated CTE body")
         }
         let body_limit = after_body - 1u64
         let first_body_opt = sig_next_before(tokens, body_prep + 1u64, body_limit)
         let .Some(first_body) = first_body_opt else {
-            return .Some(sql_val_error(tokens[body_prep].start, "empty CTE body"))
+            fail sql_val_error(tokens[body_prep].start, "empty CTE body")
         }
-        let body_err = check_with_leading(sql, tokens, first_body, body_limit, allow_dml, depth + 1u32)
-        match body_err {
-            .Some(e) => return .Some(e),
-            .None => {},
-        }
+        check_with_leading(sql, tokens, first_body, body_limit, allow_dml, depth + 1u32)?
         let after_sig_opt = sig_next_before(tokens, after_body, limit)
         let .Some(after_sig_raw) = after_sig_opt else {
-            return .Some(sql_val_error(tokens[with_idx].start, "WITH clause has no main statement"))
+            fail sql_val_error(tokens[with_idx].start, "WITH clause has no main statement")
         }
         let after_clause_opt = skip_cte_search_cycle(sql, tokens, after_sig_raw, limit)
         let .Some(after_sig) = after_clause_opt else {
-            return .Some(sql_val_error(tokens[after_sig_raw].start, "invalid SEARCH/CYCLE clause"))
+            fail sql_val_error(tokens[after_sig_raw].start, "invalid SEARCH/CYCLE clause")
         }
         if tokens[after_sig].kind == .Comma {
             let next_cte_opt = sig_next_before(tokens, after_sig + 1u64, limit)
             let .Some(next_cte) = next_cte_opt else {
-                return .Some(sql_val_error(tokens[after_sig].start, "missing CTE after comma"))
+                fail sql_val_error(tokens[after_sig].start, "missing CTE after comma")
             }
             cursor = next_cte
         } else {
@@ -1305,9 +1455,8 @@ priv fn validate_with_clause(
         }
     }
     if have_main {
-        return check_with_leading(sql, tokens, main_idx, limit, allow_dml, depth + 1u32)
+        check_with_leading(sql, tokens, main_idx, limit, allow_dml, depth + 1u32)?
     }
-    .None
 }
 
 priv fn parse_in_list(input: str, tokens: Vec<TokenSpan>, start_after_in: u64, allow_param: bool) -> Option<(u64, bool)> {
@@ -1366,7 +1515,7 @@ priv fn parse_in_list(input: str, tokens: Vec<TokenSpan>, start_after_in: u64, a
     .None
 }
 
-priv fn is_unary_keyword(word: str) -> bool {
+pub fn is_unary_keyword(word: str) -> bool {
     let b: [u8] = word
     let n = b.len()
     if n < 2u64 || n > 9u64 {
@@ -1374,54 +1523,54 @@ priv fn is_unary_keyword(word: str) -> bool {
     }
     let c0 = ascii_lower_byte(b[0u64])
     if c0 == 'a' {
-        return eq_ignore_ascii_case(word, "and") || eq_ignore_ascii_case(word, "as")
+        return std.text.eq_ignore_ascii_case(word, "and") || std.text.eq_ignore_ascii_case(word, "as")
     }
     if c0 == 'b' {
-        return eq_ignore_ascii_case(word, "by") || eq_ignore_ascii_case(word, "between")
+        return std.text.eq_ignore_ascii_case(word, "by") || std.text.eq_ignore_ascii_case(word, "between")
     }
     if c0 == 'c' {
-        return eq_ignore_ascii_case(word, "case")
+        return std.text.eq_ignore_ascii_case(word, "case")
     }
     if c0 == 'e' {
-        return eq_ignore_ascii_case(word, "else")
+        return std.text.eq_ignore_ascii_case(word, "else")
     }
     if c0 == 'f' {
-        return eq_ignore_ascii_case(word, "from")
+        return std.text.eq_ignore_ascii_case(word, "from")
     }
     if c0 == 'h' {
-        return eq_ignore_ascii_case(word, "having")
+        return std.text.eq_ignore_ascii_case(word, "having")
     }
     if c0 == 'i' {
-        return eq_ignore_ascii_case(word, "in") || eq_ignore_ascii_case(word, "is") || eq_ignore_ascii_case(word, "ilike")
+        return std.text.eq_ignore_ascii_case(word, "in") || std.text.eq_ignore_ascii_case(word, "is") || std.text.eq_ignore_ascii_case(word, "ilike")
     }
     if c0 == 'l' {
-        return eq_ignore_ascii_case(word, "limit") || eq_ignore_ascii_case(word, "like")
+        return std.text.eq_ignore_ascii_case(word, "limit") || std.text.eq_ignore_ascii_case(word, "like")
     }
     if c0 == 'n' {
-        return eq_ignore_ascii_case(word, "not")
+        return std.text.eq_ignore_ascii_case(word, "not")
     }
     if c0 == 'o' {
-        return eq_ignore_ascii_case(word, "or") || eq_ignore_ascii_case(word, "on") || eq_ignore_ascii_case(word, "offset")
+        return std.text.eq_ignore_ascii_case(word, "or") || std.text.eq_ignore_ascii_case(word, "on") || std.text.eq_ignore_ascii_case(word, "offset")
     }
     if c0 == 'r' {
-        return eq_ignore_ascii_case(word, "returning")
+        return std.text.eq_ignore_ascii_case(word, "returning")
     }
     if c0 == 's' {
-        return eq_ignore_ascii_case(word, "select") || eq_ignore_ascii_case(word, "set")
+        return std.text.eq_ignore_ascii_case(word, "select") || std.text.eq_ignore_ascii_case(word, "set")
     }
     if c0 == 't' {
-        return eq_ignore_ascii_case(word, "then")
+        return std.text.eq_ignore_ascii_case(word, "then")
     }
     if c0 == 'v' {
-        return eq_ignore_ascii_case(word, "values")
+        return std.text.eq_ignore_ascii_case(word, "values")
     }
     if c0 == 'w' {
-        return eq_ignore_ascii_case(word, "where") || eq_ignore_ascii_case(word, "when")
+        return std.text.eq_ignore_ascii_case(word, "where") || std.text.eq_ignore_ascii_case(word, "when")
     }
     false
 }
 
-priv fn is_unary_context(prev_kind: Option<TokenKind>, prev_ident: str) -> bool {
+pub fn is_unary_context(prev_kind: Option<TokenKind>, prev_ident: str) -> bool {
     match prev_kind {
         .None => true,
         .Some(k) => {
@@ -1489,7 +1638,7 @@ pub fn rewrite_sql_literals(input: str, opts: RewriteOptions) -> str {
             i += 1u64
         } else if kind == .Ident && opts.collapse_in_lists
             && (tok.end - tok.start == 2u64)
-            && eq_ignore_ascii_case(input[tok.start..tok.end], "in")
+            && std.text.eq_ignore_ascii_case(input[tok.start..tok.end], "in")
         {
             let list_opt = parse_in_list(input, tokens, i + 1u64, allow_param_collapse)
             if list_opt is .Some(found) {
