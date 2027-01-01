@@ -184,53 +184,25 @@ priv fn is_all_digits_range(b: [u8], s: u64, e: u64) -> bool {
 @inline
 priv fn eq_bytes_lit(b: [u8], s: u64, e: u64, lit: str) -> bool {
     let lb: [u8] = lit
-    let n = lb.len()
-    if e - s != n {
-        return false
-    }
-    let i = 0u64
-    while i < n {
-        if b[s + i] != lb[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    e - s == lb.len() && std.bytes.eq(b[s..e], lb)
 }
 
 @inline
 priv fn starts_with_bytes(b: [u8], s: u64, e: u64, lit: str) -> bool {
     let lb: [u8] = lit
-    let n = lb.len()
-    if e - s < n {
+    if e - s < lb.len() {
         return false
     }
-    let i = 0u64
-    while i < n {
-        if b[s + i] != lb[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    std.bytes.starts_with(b[s..e], lb)
 }
 
 @inline
 priv fn ends_with_bytes(b: [u8], s: u64, e: u64, lit: str) -> bool {
     let lb: [u8] = lit
-    let n = lb.len()
-    if e - s < n {
+    if e - s < lb.len() {
         return false
     }
-    let base = e - n
-    let i = 0u64
-    while i < n {
-        if b[base + i] != lb[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    std.bytes.ends_with(b[s..e], lb)
 }
 
 
@@ -243,22 +215,8 @@ priv fn find_sub_bytes(b: [u8], start: u64, end: u64, needle: str) -> Option<u64
     if start + nlen > end {
         return .None
     }
-    let first = nb[0u64]
-    let limit = end - nlen
-    let i = start
-    while i <= limit {
-        if b[i] == first {
-            let j = 1u64
-            while j < nlen && b[i + j] == nb[j] {
-                j += 1u64
-            }
-            if j == nlen {
-                return .Some(i)
-            }
-        }
-        i += 1u64
-    }
-    .None
+    let pos = std.bytes.find(b, start, end, nb)
+    if pos == end { .None } else { .Some(pos) }
 }
 
 priv fn rfind_sub_bytes(b: [u8], start: u64, end: u64, needle: str) -> Option<u64> {
@@ -267,22 +225,10 @@ priv fn rfind_sub_bytes(b: [u8], start: u64, end: u64, needle: str) -> Option<u6
     if nlen == 0u64 || start + nlen > end {
         return .None
     }
-    let first = nb[0u64]
-    let i = end - nlen + 1u64
-    while i > start {
-        let p = i - 1u64
-        if b[p] == first {
-            let j = 1u64
-            while j < nlen && b[p + j] == nb[j] {
-                j += 1u64
-            }
-            if j == nlen {
-                return .Some(p)
-            }
-        }
-        i = p
+    match std.bytes.rfind(b[start..end], nb) {
+        .Some(p) => .Some(start + p),
+        .None => .None,
     }
-    .None
 }
 
 @inline
@@ -1388,13 +1334,9 @@ priv fn looks_like_text_explain_mode(input: str, allow_auto_explain: bool) -> bo
     let saw_query_plan = false
     let saw_auto_explain = false
     while p < n && checked < 64u32 {
-        let e = p
-        while e < n && b[e] != '\n' {
-            e += 1u64
-        }
-        let line_end = if e > p && b[e - 1u64] == '\r' { e - 1u64 } else { e }
-        let (cs, ce, _) = strip_single_psql_border_range(b, p, line_end)
-        p = if e < n { e + 1u64 } else { n }
+        let line_start = p
+        let line_end = std.bytes.next_line(b, mut p)
+        let (cs, ce, _) = strip_single_psql_border_range(b, line_start, line_end)
         let (ts, te) = trim_bounds(b, cs, ce)
         if ts >= te
             || is_separator_range(b, ts, te)
@@ -1460,13 +1402,8 @@ pub fn preprocess_text_lines(raw_input: str, max_input_bytes: u64) -> Preprocess
     let has_psql_frame = false
 
     while p < n {
-        let e = p
-        while e < n && b[e] != '\n' {
-            e += 1u64
-        }
-        let line_end = if e > p && b[e - 1u64] == '\r' { e - 1u64 } else { e }
         let line_start = p
-        p = if e < n { e + 1u64 } else { n }
+        let line_end = std.bytes.next_line(b, mut p)
 
         let (us0, ue0, line_bordered) = strip_single_psql_border_range(b, line_start, line_end)
         if line_bordered {
@@ -3689,13 +3626,8 @@ priv fn parse_explain_text_core(
     let wrap_buf = std.bytes.Bytes.new()
 
     while p < n {
-        let e = p
-        while e < n && rb[e] != '\n' {
-            e += 1u64
-        }
-        let line_end = if e > p && rb[e - 1u64] == '\r' { e - 1u64 } else { e }
         let line_start = p
-        p = if e < n { e + 1u64 } else { n }
+        let line_end = std.bytes.next_line(rb, mut p)
 
         if line_start >= line_end {
             continue

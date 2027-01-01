@@ -1786,6 +1786,41 @@ pub fn normalize_sql(sql: str) -> str {
     )
 }
 
+pub fn expr_contains_params(expr: str, has_single: bool, single_param: str, multi_params: Vec<str>) -> bool {
+    let b: [u8] = expr
+    let n = b.len()
+    if std.bytes.find_byte_opt(b, '$') is .None {
+        return false
+    }
+    let matched = false
+    let pos = 0u64
+    while pos < n {
+        let sp = match (try scan_one_span(b, pos, .Expression)) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        if sp.kind == .Param && !matched {
+            let tok = b[sp.start..sp.end]
+            if has_single {
+                let sb: [u8] = single_param
+                if std.bytes.eq(tok, sb) {
+                    matched = true
+                }
+            } else {
+                for p in multi_params {
+                    let pb: [u8] = p
+                    if std.bytes.eq(tok, pb) {
+                        matched = true
+                        break
+                    }
+                }
+            }
+        }
+        pos = sp.end
+    }
+    matched
+}
+
 pub fn extract_predicate_tokens(expr: str) -> Vec<str> {
     let b: [u8] = expr
     let n = b.len()

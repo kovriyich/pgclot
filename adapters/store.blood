@@ -1433,7 +1433,6 @@ pub fn Store.close(move store: Store) {
 // ---------------------------------------------------------------------------------------------
 
 pub struct SaveRequest {
-    pub analysis: pgclot_core.model.AnalysisResult,
     pub raw_input: str,
     pub sample_sql: str,
     pub source: str,
@@ -1514,7 +1513,7 @@ priv fn cmp_candidate_asc(a: PruneCandidate, b: PruneCandidate) -> Ordering {
     }
 }
 
-pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+pub fn save_run(mut store: Store, analysis: pgclot_core.model.AnalysisResult, req: SaveRequest) -> SaveResult needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
     // 1. Fail-fast validation before acquiring the lock.
     try {
         pgclot_core.validate_redact_with_save(req.redact_mode, true)?
@@ -1537,7 +1536,7 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
     // 2. Redact FIRST, then truncate sample_sql to 8 KiB on a UTF-8 boundary.
     // Avoid copying `req.raw_input` (up to 64 MiB) when no redaction is requested.
     let redacted_raw: Option<str> = if req.redact_mode == .LiteralsOnly {
-        let input_fmt = req.analysis.input_format.clone()
+        let input_fmt = analysis.input_format.clone()
         let rr = try {
             pgclot_core.redact_raw_input_for_save(req.raw_input, input_fmt, pgclot_core.model.HARD_MAX_INPUT_BYTES)?
         } catch {
@@ -1560,19 +1559,19 @@ pub fn save_run(mut store: Store, req: SaveRequest) -> SaveResult needs { std.sy
         truncate_utf8(req.sample_sql, MAX_SAMPLE_SQL_BYTES)
     }
 
-    let fp = req.analysis.meta.query_fingerprint.clone()
-    let fp_source = req.analysis.meta.fp_source
-    let input_format = req.analysis.input_format.clone()
-    let is_analyzed = req.analysis.is_analyzed
-    let total_buffers = total_buffers_of(req.analysis.summary.buffers)
-    let shared_read = sat_i64(req.analysis.summary.buffers.shared_read)
-    let temp_written = sat_i64(req.analysis.summary.buffers.temp_written)
-    let node_count = req.analysis.summary.node_count.to_i64()
-    let max_skew = clean_f64(max_row_skew_of(req.analysis.nodes), 1.0)
-    let critical = critical_advice_count_of(req.analysis.advices)
-    let exec_ms = clean_f64(req.analysis.summary.execution_ms, 0.0)
-    let plan_ms = clean_f64(req.analysis.summary.planning_ms, 0.0)
-    let pg_version = req.analysis.meta.pg_version.clone()
+    let fp = analysis.meta.query_fingerprint.clone()
+    let fp_source = analysis.meta.fp_source
+    let input_format = analysis.input_format.clone()
+    let is_analyzed = analysis.is_analyzed
+    let total_buffers = total_buffers_of(analysis.summary.buffers)
+    let shared_read = sat_i64(analysis.summary.buffers.shared_read)
+    let temp_written = sat_i64(analysis.summary.buffers.temp_written)
+    let node_count = analysis.summary.node_count.to_i64()
+    let max_skew = clean_f64(max_row_skew_of(analysis.nodes), 1.0)
+    let critical = critical_advice_count_of(analysis.advices)
+    let exec_ms = clean_f64(analysis.summary.execution_ms, 0.0)
+    let plan_ms = clean_f64(analysis.summary.planning_ms, 0.0)
+    let pg_version = analysis.meta.pg_version.clone()
     let new_bytes = sat_i64(stored_raw_len)
     let tag_opt = req.tag.clone()
     let force_tag = req.force_tag

@@ -41,16 +41,6 @@ pub fn apply_launch_caps(move caps: terminal.Caps, opts: TuiLaunchOptions) -> te
 // effect helpers (all failures are turned into status text; none can abort the TUI)
 // ---------------------------------------------------------------------------------------------
 
-priv fn open_plan_web(plan: pgclot_core.model.AnalysisResult) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pgclot.adapters.html_export.HtmlExportError } {
-    let html = pgclot.adapters.html_export.render_plan_html(plan)?
-    pgclot.adapters.html_export.open_in_browser(html)?
-}
-
-priv fn open_diff_web(diff: pgclot_core.model.DiffResult) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { pgclot.adapters.html_export.HtmlExportError } {
-    let html = pgclot.adapters.html_export.render_diff_html(diff)?
-    pgclot.adapters.html_export.open_in_browser(html)?
-}
-
 priv fn web_error_text(e: pgclot.adapters.html_export.HtmlExportError) -> str {
     let msg = pgclot.adapters.html_export.error_text(e)
     match pgclot.adapters.html_export.error_temp_path(e) {
@@ -126,22 +116,30 @@ priv fn run_effect(
             set_status(mut state, format_copy_status(markdown.len(), r))
             false
         },
-        .OpenWebPlan { plan } => {
-            let msg = try {
-                let path = open_plan_web(plan)?
-                "Opened ${path}"
-            } catch {
-                e => web_error_text(e),
+        .OpenWebPlan => {
+            let msg = if state.tree.plan is .Some(plan) {
+                try {
+                    let path = pgclot.adapters.html_export.open_plan_in_browser(plan)?
+                    "Opened ${path}"
+                } catch {
+                    e => web_error_text(e),
+                }
+            } else {
+                "Nothing to open: no plan loaded."
             }
             set_status(mut state, msg)
             false
         },
-        .OpenWebDiff { diff } => {
-            let msg = try {
-                let path = open_diff_web(diff)?
-                "Opened ${path}"
-            } catch {
-                e => web_error_text(e),
+        .OpenWebDiff => {
+            let msg = if state.diff.diff is .Some(diff) {
+                try {
+                    let path = pgclot.adapters.html_export.open_diff_in_browser(diff)?
+                    "Opened ${path}"
+                } catch {
+                    e => web_error_text(e),
+                }
+            } else {
+                "Nothing to open: no diff loaded."
             }
             set_status(mut state, msg)
             false

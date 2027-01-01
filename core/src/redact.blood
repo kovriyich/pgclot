@@ -600,13 +600,12 @@ priv fn push_resolved_standalone(mut out: std.bytes.Bytes, m: IdentifierMap, key
 
 priv fn assign_map(prefix: str, items: std.BTreeSet<str>) -> StrMap {
     let list = items.to_vec_cloned()
-    list.sort_by { a, b => std.text.cmp(a, b) }
     let out = StrMap.new()
     let idx = 1u64
-    for key in list {
+    for key in move list {
         let alias: str = prefix.clone()
         alias.push_u64(idx)
-        out.insert(key.clone(), alias)
+        out.insert(key, alias)
         idx += 1u64
     }
     out

@@ -23,7 +23,6 @@ priv fn analyze(raw: str, sql: Option<str>) -> pgclot_core.model.AnalysisResult 
 
 priv fn save(mut s: pgclot.adapters.store.Store, a: pgclot_core.model.AnalysisResult, raw: str, tag: Option<str>, force: bool) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
     let req = pgclot.adapters.store.SaveRequest {
-        analysis: a.clone(),
         raw_input: raw.clone(),
         sample_sql: "SELECT 1",
         source: "file",
@@ -35,7 +34,7 @@ priv fn save(mut s: pgclot.adapters.store.Store, a: pgclot_core.model.AnalysisRe
         max_runs: 2000i64,
         max_db_mb: 256i64,
     }
-    pgclot.adapters.store.save_run(mut s, req)?.run_id
+    pgclot.adapters.store.save_run(mut s, a, req)?.run_id
 }
 
 priv fn ref_id(mut s: pgclot.adapters.store.Store, raw: str, fp: Option<str>) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {

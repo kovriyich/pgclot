@@ -881,7 +881,6 @@ priv fn save_analysis(
         .None => detect_git_rev(),
     }
     let req = pgclot.adapters.store.SaveRequest {
-        analysis: plan.clone(),
         raw_input: raw_input,
         sample_sql: sample_sql,
         source: source.clone(),
@@ -900,7 +899,7 @@ priv fn save_analysis(
     }
     defer pgclot.adapters.store.Store.close(move store)
     let r = try {
-        pgclot.adapters.store.save_run(mut store, req)?
+        pgclot.adapters.store.save_run(mut store, plan, req)?
     } catch {
         e => fail e_store(e),
     }

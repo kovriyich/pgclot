@@ -1748,91 +1748,6 @@ pub fn error_text(err: HtmlExportError) -> str {
     }
 }
 
-/// Returns the byte index of the first `<`, `>`, `&`, U+2028 (E2 80 A8) or U+2029 (E2 80 A9)
-/// in `raw_json`, or `.None` when the JSON is already script-tag-safe.
-priv fn find_first_script_escape(raw_json: str) -> Option<u64> {
-    let bs: [u8] = raw_json
-    let n = bs.len()
-    let i = 0u64
-    while i < n {
-        let b = bs[i]
-        if b == '<' || b == '>' || b == '&' {
-            return .Some(i)
-        }
-        if b == 0xE2u8 && i + 2u64 < n && bs[i + 1u64] == 0x80u8 {
-            let b2 = bs[i + 2u64]
-            if b2 == 0xA8u8 || b2 == 0xA9u8 {
-                return .Some(i)
-            }
-        }
-        i += 1u64
-    }
-    .None
-}
-
-/// Appends script-safe JSON directly into `out` starting from the first byte needing escape
-/// (`first`), bulk-copying clean byte runs via `push_str_range`.
-priv fn escape_json_from_into(mut out: std.text.Builder, raw_json: str, first: u64) {
-    let bs: [u8] = raw_json
-    let n = bs.len()
-    if first > 0u64 {
-        out.push_str_range(raw_json, 0u64, first)
-    }
-    let start = first
-    let i = first
-    while i < n {
-        let b = bs[i]
-        if b == '<' {
-            if i > start { out.push_str_range(raw_json, start, i - start) }
-            out.push_str("\\u003c")
-            i += 1u64
-            start = i
-        } else if b == '>' {
-            if i > start { out.push_str_range(raw_json, start, i - start) }
-            out.push_str("\\u003e")
-            i += 1u64
-            start = i
-        } else if b == '&' {
-            if i > start { out.push_str_range(raw_json, start, i - start) }
-            out.push_str("\\u0026")
-            i += 1u64
-            start = i
-        } else if b == 0xE2u8 && i + 2u64 < n && bs[i + 1u64] == 0x80u8 {
-            let b2 = bs[i + 2u64]
-            if b2 == 0xA8u8 {
-                if i > start { out.push_str_range(raw_json, start, i - start) }
-                out.push_str("\\u2028")
-                i += 3u64
-                start = i
-            } else if b2 == 0xA9u8 {
-                if i > start { out.push_str_range(raw_json, start, i - start) }
-                out.push_str("\\u2029")
-                i += 3u64
-                start = i
-            } else {
-                i += 1u64
-            }
-        } else {
-            i += 1u64
-        }
-    }
-    if start < n {
-        out.push_str_range(raw_json, start, n - start)
-    }
-}
-
-/// Single-pass script-safe JSON escaper for embedding inside `<script type="application/json">`.
-/// The result is still valid RFC 8259 JSON: `<`, `>`, `&`, U+2028 (E2 80 A8) and U+2029 (E2 80 A9)
-/// only occur inside strings, so replacing them by `\uXXXX` preserves every decoded value.
-pub fn escape_json_for_script_tag(raw_json: str) -> str {
-    let .Some(first) = find_first_script_escape(raw_json) else {
-        return raw_json.clone()
-    }
-    let out = std.text.Builder.with_capacity(raw_json.len() + 32u64)
-    escape_json_from_into(mut out, raw_json, first)
-    out.finish()
-}
-
 /// Byte offsets inside `VIEWER_HTML` around `__PGCLOT_DATA__`:
 /// `VIEWER_HTML[0..prefix_end]` ends with `<script id="pgclot-data" type="application/json">`,
 /// and `VIEWER_HTML[suffix_start..]` begins with `</script>`.
@@ -1852,42 +1767,6 @@ pub fn template_spans() -> HtmlTemplateSpans fails { HtmlExportError } {
         prefix_end: pos + DATA_OPEN_TAG.len(),
         suffix_start: pos + DATA_PLACEHOLDER_TAG.len() - DATA_CLOSE_TAG.len(),
     }
-}
-
-priv fn inject_script_safe_bytes(json_bytes: [u8]) -> str fails { HtmlExportError } {
-    let sp = template_spans()?
-    let vlen = VIEWER_HTML.len()
-    let out = std.bytes.Bytes.with_capacity(sp.prefix_end + json_bytes.len + (vlen - sp.suffix_start))
-    out.push_str_range(VIEWER_HTML, 0u64, sp.prefix_end)
-    if json_bytes.len == 0u64 {
-        out.push_str(escape_json_for_script_tag(""))
-    } else {
-        out.push_bytes(json_bytes)
-    }
-    out.push_str_range(VIEWER_HTML, sp.suffix_start, vlen - sp.suffix_start)
-    out.into_str_lossy()
-}
-
-pub fn render_plan_html(
-    result: pgclot_core.model.AnalysisResult,
-) -> str fails { HtmlExportError } {
-    let raw = try {
-        pgclot_core.budget_json.serialize_analysis_json_bytes(result, .None, true)?
-    } catch {
-        e => fail HtmlExportError.CoreSerialize { message: e.display() },
-    }
-    inject_script_safe_bytes(raw.view_of())?
-}
-
-pub fn render_diff_html(
-    diff: pgclot_core.model.DiffResult,
-) -> str fails { HtmlExportError } {
-    let raw = try {
-        pgclot_core.budget_json.serialize_diff_json_bytes(diff, .None, true)?
-    } catch {
-        e => fail HtmlExportError.CoreSerialize { message: e.display() },
-    }
-    inject_script_safe_bytes(raw.view_of())?
 }
 
 /// `$TMPDIR` is used only if it is a non-root absolute path (never `/`, `-flag`, or a URL scheme).
@@ -2007,13 +1886,6 @@ priv fn create_web_temp_chunks(
     fail HtmlExportError.Io { path: dir, message: "cannot create a unique temp file after 16 attempts" }
 }
 
-pub fn create_web_temp_html(
-    html: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { HtmlExportError } {
-    let empty: [u8] = ""
-    create_web_temp_chunks(html, empty, empty)?
-}
-
 priv fn launch_browser_path(
     move path: str,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { HtmlExportError } {
@@ -2047,13 +1919,6 @@ priv fn launch_browser_path(
         _ => fail HtmlExportError.OpenerFailed { opener, path, exit_code: .None, message: "terminated by signal" },
     }
     path
-}
-
-pub fn open_in_browser(
-    html: str,
-) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { HtmlExportError } {
-    let path = create_web_temp_html(html)?
-    launch_browser_path(move path)?
 }
 
 pub fn open_plan_in_browser(

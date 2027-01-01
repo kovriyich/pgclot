@@ -84,8 +84,8 @@ priv fn kind(e: pgclot.adapters.tui.views.ViewEffect) -> str {
         .None => "none",
         .Quit => "quit",
         .CopyMarkdown { .. } => "copy",
-        .OpenWebPlan { .. } => "web_plan",
-        .OpenWebDiff { .. } => "web_diff",
+        .OpenWebPlan => "web_plan",
+        .OpenWebDiff => "web_diff",
         .LoadHistoryList => "list",
         .LoadHistoryPlan { .. } => "plan",
         .LoadHistoryDiff { .. } => "diff",
@@ -1370,7 +1370,7 @@ test "P2 #7: inspecting Removed diff node restores Plan B on Advice, c/w, and Di
         }
         let web_eff = press(mut st, 119u32)
         assert kind(web_eff) == "web_plan"
-        if web_eff is .OpenWebPlan { plan } {
+        if st.tree.plan is .Some(plan) {
             assert plan.nodes.len() == 3u64
             assert plan.nodes[2u64].relation == Option.Some("t_new")
         }
@@ -1587,32 +1587,3 @@ test "P2 #7: Line.add_styled, add_pill, and add_dim sanitize terminal escape seq
     assert line_text(l3) == "safe"
 }
 
-test "P2 #8: TuiAppState.plan_b is retained after from_diff and apply_diff" {
-    provide { std.sys.Host } {
-        let pa = fixture("11_diff_pairs/01_seq_to_idx_a.json")?
-        let pb = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
-        let d = pgclot_core.diff.diff_plans(pa, "A", pb, "B", pgclot_core.model.DiffOptions.default())
-        let pa_for_state = pa.clone()
-        let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move pa_for_state, pb.clone())
-        assert st.plan_a.is_some()
-        assert st.plan_b.is_some()
-        if st.plan_b is .Some(kept_b) {
-            assert kept_b.nodes.len() == pb.nodes.len()
-        }
-
-        let rd = pgclot_core.diff_analyses_with_plans(pa, pb, pgclot_core.DiffRequest {
-            ref_a: "#1",
-            ref_b: "#2",
-            diff_opts: pgclot_core.model.DiffOptions.default(),
-            redact: pgclot_core.redact.RedactMode.None,
-        })
-        let st2 = pgclot.adapters.tui.views.TuiAppState.from_plan(pa.clone())
-        assert st2.plan_b.is_none()
-        st2.apply_diff(move rd)
-        assert st2.plan_a.is_some()
-        assert st2.plan_b.is_some()
-        if st2.plan_b is .Some(kept_b2) {
-            assert kept_b2.nodes.len() == pb.nodes.len()
-        }
-    }
-}

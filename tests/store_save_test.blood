@@ -38,7 +38,6 @@ priv fn analyze(raw: str, sql: Option<str>) -> pgclot_core.model.AnalysisResult 
 }
 
 priv fn mk_req(
-    a: pgclot_core.model.AnalysisResult,
     raw: str,
     sql: str,
     tag: Option<str>,
@@ -48,7 +47,6 @@ priv fn mk_req(
     max_mb: i64,
 ) -> pgclot.adapters.store.SaveRequest {
     pgclot.adapters.store.SaveRequest {
-        analysis: a.clone(),
         raw_input: raw.clone(),
         sample_sql: sql.clone(),
         source: "file",
@@ -62,8 +60,8 @@ priv fn mk_req(
     }
 }
 
-priv fn simple_req(a: pgclot_core.model.AnalysisResult, raw: str, tag: Option<str>, force: bool) -> pgclot.adapters.store.SaveRequest {
-    mk_req(a, raw, "SELECT 1", tag, force, .None, 2000i64, 256i64)
+priv fn simple_req(raw: str, tag: Option<str>, force: bool) -> pgclot.adapters.store.SaveRequest {
+    mk_req(raw, "SELECT 1", tag, force, .None, 2000i64, 256i64)
 }
 
 priv fn open_kind(path: str) -> str needs { std.sys.Fs, std.sys.Clock } {
@@ -280,7 +278,7 @@ test "save_run rejects stored_raw larger than HARD_MAX_INPUT_BYTES before writin
         let too_big = payload_ascii(pgclot_core.model.HARD_MAX_INPUT_BYTES + 1u64)?
         let s = pgclot.adapters.store.Store.open(dir)?
         defer pgclot.adapters.store.Store.close(move s)
-        let r = try pgclot.adapters.store.save_run(mut s, mk_req(a, too_big, "", .None, false, .None, 2000i64, 256i64))
+        let r = try pgclot.adapters.store.save_run(mut s, a, mk_req(too_big, "", .None, false, .None, 2000i64, 256i64))
         assert r is .Err(.InvalidArgs { .. })
         assert mode_of("${dir}/blobs/1.plan").is_none()
         let idx = pgclot.adapters.store.read_index(dir)?
@@ -357,7 +355,7 @@ test "save_run writes 0600 blob, redacts before 8 KiB UTF-8 truncation, and hand
         long_sql.push(payload_utf8_2byte(4100u64)?)
         long_sql.push("' FROM orders")
 
-        let res1 = pgclot.adapters.store.save_run(mut s, mk_req(a, raw, long_sql, .Some("base"), false, .LiteralsOnly, 2000i64, 256i64))?
+        let res1 = pgclot.adapters.store.save_run(mut s, a, mk_req(raw, long_sql, .Some("base"), false, .LiteralsOnly, 2000i64, 256i64))?
         assert res1.run_id == 1i64
         assert mode_of("${dir}/blobs/1.plan") == .Some(0o600u16)
 
@@ -367,9 +365,9 @@ test "save_run writes 0600 blob, redacts before 8 KiB UTF-8 truncation, and hand
         assert std.text.is_char_boundary(idx.queries[0u64].sample_sql, idx.queries[0u64].sample_sql.len())
 
         // Duplicate tag without --force fails; with --force succeeds.
-        let dup = try pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .Some("base"), false))
+        let dup = try pgclot.adapters.store.save_run(mut s, a, simple_req(raw, .Some("base"), false))
         assert dup is .Err(.TagAlreadyExists { .. })
-        let res2 = pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .Some("base"), true))?
+        let res2 = pgclot.adapters.store.save_run(mut s, a, simple_req(raw, .Some("base"), true))?
         assert res2.run_id == 2i64
     }
 }
@@ -385,7 +383,7 @@ test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
         let s1 = pgclot.adapters.store.Store.open("${t.path()}/c1")?
         defer pgclot.adapters.store.Store.close(move s1)
         let huge = payload_ascii(1_200_000u64)?
-        let r1 = pgclot.adapters.store.save_run(mut s1, mk_req(a, huge, "", .None, false, .None, 2000i64, 1i64))?
+        let r1 = pgclot.adapters.store.save_run(mut s1, a, mk_req(huge, "", .None, false, .None, 2000i64, 1i64))?
         assert r1.warnings.len() == 1u64
         assert r1.warnings[0u64].contains("alone exceeds")
 
@@ -393,25 +391,25 @@ test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
         let s2 = pgclot.adapters.store.Store.open("${t.path()}/c2")?
         defer pgclot.adapters.store.Store.close(move s2)
         let big = payload_ascii(600_000u64)?
-        let _ = pgclot.adapters.store.save_run(mut s2, mk_req(a, big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
-        let r2 = pgclot.adapters.store.save_run(mut s2, mk_req(a, big, "", .None, false, .None, 2000i64, 1i64))?
+        let _ = pgclot.adapters.store.save_run(mut s2, a, mk_req(big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
+        let r2 = pgclot.adapters.store.save_run(mut s2, a, mk_req(big, "", .None, false, .None, 2000i64, 1i64))?
         assert r2.warnings.len() == 1u64
         assert r2.warnings[0u64].contains("together with tagged runs")
 
         // Case 3: all remaining runs are tagged.
         let s3 = pgclot.adapters.store.Store.open("${t.path()}/c3")?
         defer pgclot.adapters.store.Store.close(move s3)
-        let _ = pgclot.adapters.store.save_run(mut s3, mk_req(a, big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
-        let r3 = pgclot.adapters.store.save_run(mut s3, mk_req(a, big, "", .Some("t2"), false, .None, 2000i64, 1i64))?
+        let _ = pgclot.adapters.store.save_run(mut s3, a, mk_req(big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
+        let r3 = pgclot.adapters.store.save_run(mut s3, a, mk_req(big, "", .Some("t2"), false, .None, 2000i64, 1i64))?
         assert r3.warnings.len() == 1u64
         assert r3.warnings[0u64].contains("all remaining runs are tagged")
 
         // max_runs prunes oldest untagged and deletes its blob.
         let s4 = pgclot.adapters.store.Store.open("${t.path()}/c4")?
         defer pgclot.adapters.store.Store.close(move s4)
-        let _ = pgclot.adapters.store.save_run(mut s4, simple_req(a, raw, .None, false))?
-        let _ = pgclot.adapters.store.save_run(mut s4, simple_req(a, raw, .None, false))?
-        let r4 = pgclot.adapters.store.save_run(mut s4, mk_req(a, raw, "", .None, false, .None, 2i64, 256i64))?
+        let _ = pgclot.adapters.store.save_run(mut s4, a, simple_req(raw, .None, false))?
+        let _ = pgclot.adapters.store.save_run(mut s4, a, simple_req(raw, .None, false))?
+        let r4 = pgclot.adapters.store.save_run(mut s4, a, mk_req(raw, "", .None, false, .None, 2i64, 256i64))?
         assert r4.pruned_runs == 1i64
         assert mode_of("${t.path()}/c4/blobs/1.plan").is_none()
         assert mode_of("${t.path()}/c4/blobs/3.plan") == .Some(0o600u16)
@@ -425,7 +423,7 @@ test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
 priv fn worker_one_save(dir: str, a: pgclot_core.model.AnalysisResult, raw: str) needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError } {
     let s = pgclot.adapters.store.Store.open(dir)?
     defer pgclot.adapters.store.Store.close(move s)
-    let _ = pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .None, false))?
+    let _ = pgclot.adapters.store.save_run(mut s, a, simple_req(raw, .None, false))?
 }
 
 priv fn worker_run(dir: str, iters: u64) needs { std.sys.Fs, std.sys.Clock } fails { pgclot.adapters.store.StoreError, std.sys.IoError, std.Malformed, pgclot_core.model.CoreError } {
@@ -517,7 +515,7 @@ test "P2 #5: save_run normalizes non-finite floats so cached_index matches on-di
         a.summary.execution_ms = std.f64.NAN
         a.summary.planning_ms = std.f64.INFINITY
         a.nodes[0].rows.skew_factor = .Some(std.f64.INFINITY)
-        let _ = pgclot.adapters.store.save_run(mut s, simple_req(a, raw, .None, false))?
+        let _ = pgclot.adapters.store.save_run(mut s, a, simple_req(raw, .None, false))?
 
         let (_sk, cached) = pgclot.adapters.store.take_index_locked(mut s, pgclot.adapters.store.INDEX_MAX_BYTES)?
         let disk = pgclot.adapters.store.read_index(dir)?

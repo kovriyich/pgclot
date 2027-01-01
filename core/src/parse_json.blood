@@ -176,18 +176,10 @@ priv fn bytes_eq_lit(b: [u8], start: u64, end: u64, lit: [u8]) -> bool {
 }
 
 priv fn bytes_starts_with(b: [u8], start: u64, end: u64, lit: [u8]) -> bool {
-    let n = lit.len()
-    if end < start || end - start < n {
+    if end < start || end - start < lit.len() {
         return false
     }
-    let i = 0u64
-    while i < n {
-        if b[start + i] != lit[i] {
-            return false
-        }
-        i += 1u64
-    }
-    true
+    std.bytes.starts_with(b[start..end], lit)
 }
 
 priv fn bytes_find_sub(b: [u8], start: u64, end: u64, needle: [u8]) -> Option<u64> {
@@ -198,16 +190,8 @@ priv fn bytes_find_sub(b: [u8], start: u64, end: u64, needle: [u8]) -> Option<u6
     if end < start || end - start < nlen {
         return .None
     }
-    let first = needle[0]
-    let limit = end - nlen
-    let i = start
-    while i <= limit {
-        if b[i] == first && bytes_starts_with(b, i, end, needle) {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
+    let pos = std.bytes.find(b, start, end, needle)
+    if pos == end { .None } else { .Some(pos) }
 }
 
 priv fn is_row_count_footer_bytes(b: [u8], start: u64, end: u64) -> bool {
@@ -263,28 +247,25 @@ priv fn looks_like_complete_json_bytes(b: [u8], start: u64) -> bool {
     }
     let p = start
     while p < n {
-        let e = p
-        while e < n && b[e] != '\n' {
-            e += 1u64
-        }
+        let line_start = p
+        let e = std.bytes.next_line(b, mut p)
         let te = e
-        while te > p && (b[te - 1u64] == ' ' || b[te - 1u64] == '\t' || b[te - 1u64] == '\r') {
+        while te > line_start && (b[te - 1u64] == ' ' || b[te - 1u64] == '\t' || b[te - 1u64] == '\r') {
             te -= 1u64
         }
-        if te > p {
+        if te > line_start {
             let last_b = b[te - 1u64]
             if last_b == '+' {
                 return false
             }
             // U+21B5 (↵): E2 86 B5, U+2026 (…): E2 80 A6
-            if last_b == 0xB5u8 && te >= p + 3u64 && b[te - 3u64] == 0xE2u8 && b[te - 2u64] == 0x86u8 {
+            if last_b == 0xB5u8 && te >= line_start + 3u64 && b[te - 3u64] == 0xE2u8 && b[te - 2u64] == 0x86u8 {
                 return false
             }
-            if last_b == 0xA6u8 && te >= p + 3u64 && b[te - 3u64] == 0xE2u8 && b[te - 2u64] == 0x80u8 {
+            if last_b == 0xA6u8 && te >= line_start + 3u64 && b[te - 3u64] == 0xE2u8 && b[te - 2u64] == 0x80u8 {
                 return false
             }
         }
-        p = if e < n { e + 1u64 } else { n }
     }
     true
 }
@@ -301,14 +282,8 @@ priv fn strip_psql_wrapper_slow(input: str, bom_start: u64) -> str fails { pgclo
     let escaped = false
     let p = bom_start
     while p < n {
-        let e = p
-        while e < n && b[e] != '\n' {
-            e += 1u64
-        }
-        let line_end = if e > p && b[e - 1u64] == '\r' { e - 1u64 } else { e }
         let s0 = p
-        let s1 = line_end
-        p = if e < n { e + 1u64 } else { n }
+        let s1 = std.bytes.next_line(b, mut p)
 
         if s1 > s0 && b[s0] == '|' {
             s0 += 1u64

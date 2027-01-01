@@ -696,11 +696,17 @@ pub fn render_analysis_md(plan: pgclot_core.model.AnalysisResult, opts: FormatOp
 // Single-plan Table renderer
 // ---------------------------------------------------------------------------
 
+priv struct TreeLayout {
+    child_off: Vec<u64>,
+    child_pool: Vec<u32>,
+    adv_off: Vec<u64>,
+    adv_pool: Vec<u64>,
+}
+
 priv fn render_tree_node(
     nodes: Vec<pgclot_core.model.PlanNode>,
-    children: Vec<Vec<u32>>,
+    layout: TreeLayout,
     advices: Vec<pgclot_core.model.Advice>,
-    node_advices: Vec<Vec<u64>>,
     is_analyzed: bool,
     id: u32,
     mut prefix: std.bytes.Bytes,
@@ -773,7 +779,10 @@ priv fn render_tree_node(
         out.push_str(" plan_rows=")
         out.push_str(fmt_num(n.rows.planned))
     }
-    for ai in node_advices[idx] {
+    let adv_start = layout.adv_off[idx]
+    let adv_end = layout.adv_off[idx + 1u64]
+    for ai_i in adv_start..adv_end {
+        let ai = layout.adv_pool[ai_i]
         let a = advices[ai]
         let c_code = match a.severity {
             .Critical => "31",
@@ -786,16 +795,16 @@ priv fn render_tree_node(
         push_color_close(mut out, opts)
     }
     out.push_byte('\n')
-    let ch_len = children[idx].len()
-    for c_i in 0..ch_len {
-        let last = c_i + 1u64 == ch_len
+    let ch_start = layout.child_off[idx]
+    let ch_end = layout.child_off[idx + 1u64]
+    for c_i in ch_start..ch_end {
+        let last = c_i + 1u64 == ch_end
         render_tree_node(
             nodes,
-            children,
+            layout,
             advices,
-            node_advices,
             is_analyzed,
-            children[idx][c_i],
+            layout.child_pool[c_i],
             mut prefix,
             false,
             last,
@@ -859,22 +868,16 @@ pub fn render_analysis_table(plan: pgclot_core.model.AnalysisResult, opts: Forma
     out.push_u64(plan.advices.len())
     out.push_str("\n\nPlan Tree:\n")
 
-    // Plan tree: pre-bucket children and advices in O(N + A).
+    // Plan tree: CSR-bucketed children and advices in O(N + A).
     let n_nodes = plan.nodes.len()
     if n_nodes > 0u64 {
-        let children: Vec<Vec<u32>> = std.Vec.with_capacity(n_nodes)
-        let node_advices: Vec<Vec<u64>> = std.Vec.with_capacity(n_nodes)
-        for _ in 0..n_nodes {
-            let ec: Vec<u32> = []
-            children.push(ec)
-            let ea: Vec<u64> = []
-            node_advices.push(ea)
-        }
+        let child_cnt: Vec<u64> = std.Vec.filled(n_nodes, 0u64)
+        let adv_cnt: Vec<u64> = std.Vec.filled(n_nodes, 0u64)
         for i in 0..n_nodes {
             if plan.nodes[i].parent_id is .Some(pid) {
                 let p = pid.to_u64()
                 if p < n_nodes {
-                    children[p].push(plan.nodes[i].id)
+                    child_cnt[p] += 1u64
                 }
             }
         }
@@ -882,16 +885,61 @@ pub fn render_analysis_table(plan: pgclot_core.model.AnalysisResult, opts: Forma
             if plan.advices[ai].node_id is .Some(nid) {
                 let ni = nid.to_u64()
                 if ni < n_nodes {
-                    node_advices[ni].push(ai)
+                    adv_cnt[ni] += 1u64
                 }
             }
+        }
+        let child_off: Vec<u64> = std.Vec.with_capacity(n_nodes + 1u64)
+        let adv_off: Vec<u64> = std.Vec.with_capacity(n_nodes + 1u64)
+        let child_cursor: Vec<u64> = std.Vec.with_capacity(n_nodes)
+        let adv_cursor: Vec<u64> = std.Vec.with_capacity(n_nodes)
+        let csum = 0u64
+        let asum = 0u64
+        child_off.push(0u64)
+        adv_off.push(0u64)
+        for i in 0..n_nodes {
+            child_cursor.push(csum)
+            adv_cursor.push(asum)
+            csum += child_cnt[i]
+            asum += adv_cnt[i]
+            child_off.push(csum)
+            adv_off.push(asum)
+        }
+        let child_pool: Vec<u32> = std.Vec.filled(csum, 0u32)
+        let adv_pool: Vec<u64> = std.Vec.filled(asum, 0u64)
+        let cp = child_pool.view_of_mut()
+        let ap = adv_pool.view_of_mut()
+        for i in 0..n_nodes {
+            if plan.nodes[i].parent_id is .Some(pid) {
+                let p = pid.to_u64()
+                if p < n_nodes {
+                    let pos = child_cursor[p]
+                    cp[pos] = plan.nodes[i].id
+                    child_cursor[p] += 1u64
+                }
+            }
+        }
+        for ai in 0..plan.advices.len() {
+            if plan.advices[ai].node_id is .Some(nid) {
+                let ni = nid.to_u64()
+                if ni < n_nodes {
+                    let pos = adv_cursor[ni]
+                    ap[pos] = ai
+                    adv_cursor[ni] += 1u64
+                }
+            }
+        }
+        let layout = TreeLayout {
+            child_off,
+            child_pool,
+            adv_off,
+            adv_pool,
         }
         let prefix = std.bytes.Bytes.with_capacity(256u64)
         render_tree_node(
             plan.nodes,
-            children,
+            layout,
             plan.advices,
-            node_advices,
             plan.is_analyzed,
             plan.nodes[0].id,
             mut prefix,
@@ -1164,12 +1212,7 @@ pub fn render_diff_md(diff: pgclot_core.model.DiffResult, opts: FormatOptions) -
         out.push_str("None.\n")
     } else {
         for sc in diff.shape_changes {
-            let s = if opts.ascii {
-                std.text.replace(sc, "→", "->")
-            } else {
-                sc.clone()
-            }
-            let esc = escape_md_cell(s)
+            let esc = escape_md_cell(sc)
             out.push_str("- ")
             if esc.starts_with("- ") || esc.starts_with("+ ") {
                 out.push_byte('\\')
@@ -1461,13 +1504,8 @@ pub fn render_diff_table(diff: pgclot_core.model.DiffResult, opts: FormatOptions
         out.push_str("  None.\n")
     } else {
         for sc in diff.shape_changes {
-            let s = if opts.ascii {
-                std.text.replace(sc, "→", "->")
-            } else {
-                sc.clone()
-            }
             out.push_str("  - ")
-            push_sanitized(mut out, s)
+            push_sanitized(mut out, sc)
             out.push_byte('\n')
         }
     }

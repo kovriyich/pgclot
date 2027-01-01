@@ -127,13 +127,7 @@ priv fn slice_eq_arena(arena_view: [u8], off: u64, len: u64, probe: [u8]) -> boo
     if end > arena_view.len() {
         return false
     }
-    let a = arena_view[off..end]
-    for i in 0..probe.len() {
-        if a[i] != probe[i] {
-            return false
-        }
-    }
-    true
+    std.bytes.eq(arena_view[off..end], probe)
 }
 
 priv fn ByteKeyTable.get_or_insert(mut t: ByteKeyTable, probe: [u8]) -> (u32, bool) {
@@ -264,6 +258,33 @@ priv fn BucketIndex.insert_new_at(mut idx: BucketIndex, pos: u64, rep_item: u32,
         idx.slots[pos] = bid
     }
     bid
+}
+
+@inline
+priv fn BucketIndex.find_bucket(
+    idx: BucketIndex,
+    h: u64,
+    sb_v: [Sig],
+    probe: Sig,
+    eq: (Sig, Sig) -> bool,
+) -> (bool, u64, u32) {
+    let slots = idx.slots.view_of()
+    let mask = slots.len() - 1u64
+    let hashes = idx.hash.view_of()
+    let reps = idx.rep.view_of()
+    let pos = h & mask
+    while true {
+        let bid = slots[pos]
+        if bid == NO_IDX {
+            return (false, pos, NO_IDX)
+        }
+        let bi = bid.to_u64()
+        if hashes[bi] == h && eq(sb_v[reps[bi].to_u64()], probe) {
+            return (true, pos, bid)
+        }
+        pos = (pos + 1u64) & mask
+    }
+    (false, 0u64, NO_IDX)
 }
 
 // Flat 3-u32 key table for Stage 2b inverted token index (rk_id, alias_id, tok)
@@ -1565,21 +1586,9 @@ priv fn stage1_b_insert(
 ) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage1_hash(sj, leaf_pool, join_sides, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage1_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, join_sides) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage1_eq(a, b, leaf_pool, join_sides) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
@@ -1592,66 +1601,38 @@ priv fn stage1_b_lookup(
     join_sides: [JoinSides],
 ) -> Option<u32> {
     let h = stage1_hash(sa_sig, leaf_pool, join_sides, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage1_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, join_sides) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage1_eq(a, b, leaf_pool, join_sides) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
 
-priv fn stage1_pred_insert(mut idx: BucketIndex, sb_v: [Sig], j32: u32, pred_pool: [u32]) -> (u32, bool) {
+priv fn stage1_pred_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j32: u32,
+    pred_pool: [u32],
+) -> (u32, bool) {
     let sj = sb_v[j32.to_u64()]
     let h = pred_hash(sj, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        let rep = sb_v[reps[bi].to_u64()]
-        if hashes[bi] == h && slice_eq_u32_pool(pred_pool, rep.pred_off, rep.pred_len, sj.pred_off, sj.pred_len) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => slice_eq_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j32, h), true)
 }
 
-priv fn stage1_pred_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, pred_pool: [u32]) -> Option<u32> {
+priv fn stage1_pred_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    pred_pool: [u32],
+) -> Option<u32> {
     let h = pred_hash(sa_sig, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        let rep = sb_v[reps[bi].to_u64()]
-        if hashes[bi] == h && slice_eq_u32_pool(pred_pool, rep.pred_off, rep.pred_len, sa_sig.pred_off, sa_sig.pred_len) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => slice_eq_u32_pool(pred_pool, a.pred_off, a.pred_len, b.pred_off, b.pred_len) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
@@ -1827,45 +1808,31 @@ priv fn run_stage1(
     }
 }
 
-priv fn rel_alias_pred_insert(mut idx: BucketIndex, sigs: [Sig], item_i: u64, pred_pool: [u32]) -> (u32, bool) {
-    let s = sigs[item_i]
-    let h = rel_alias_pred_hash(s, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && rel_alias_pred_eq(sigs[reps[bi].to_u64()], s, pred_pool) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+priv fn rel_alias_pred_insert(
+    mut idx: BucketIndex,
+    sigs: [Sig],
+    item_i: u64,
+    pred_pool: [u32],
+) -> (u32, bool) {
+    let sj = sigs[item_i]
+    let h = rel_alias_pred_hash(sj, pred_pool, idx.seed)
+    let (found, pos, bid) = idx.find_bucket(h, sigs, sj, { a, b => rel_alias_pred_eq(a, b, pred_pool) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, item_i.to_u32(), h), true)
 }
 
-priv fn rel_alias_pred_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, pred_pool: [u32]) -> Option<u32> {
+priv fn rel_alias_pred_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    pred_pool: [u32],
+) -> Option<u32> {
     let h = rel_alias_pred_hash(sa_sig, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && rel_alias_pred_eq(sb_v[reps[bi].to_u64()], sa_sig, pred_pool) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => rel_alias_pred_eq(a, b, pred_pool) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
@@ -2335,45 +2302,31 @@ priv fn run_stage3(sa: Vec<Sig>, sb: Vec<Sig>, mut st: MatchState) {
     }
 }
 
-priv fn stage4_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32]) -> (u32, bool) {
+priv fn stage4_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+    leaf_pool: [u32],
+) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage4_hash(sj, leaf_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage4_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage4_eq(a, b, leaf_pool) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
 
-priv fn stage4_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32]) -> Option<u32> {
+priv fn stage4_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    leaf_pool: [u32],
+) -> Option<u32> {
     let h = stage4_hash(sa_sig, leaf_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage4_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage4_eq(a, b, leaf_pool) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
@@ -2425,21 +2378,9 @@ priv fn stage4_exact_insert(
 ) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage4_exact_hash(sj, leaf_pool, pred_pool, join_sides, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage4_exact_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, pred_pool, join_sides) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage4_exact_eq(a, b, leaf_pool, pred_pool, join_sides) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
@@ -2453,21 +2394,9 @@ priv fn stage4_exact_lookup(
     join_sides: [JoinSides],
 ) -> Option<u32> {
     let h = stage4_exact_hash(sa_sig, leaf_pool, pred_pool, join_sides, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage4_exact_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, pred_pool, join_sides) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage4_exact_eq(a, b, leaf_pool, pred_pool, join_sides) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
@@ -2586,45 +2515,31 @@ priv fn run_stage4(
     apply_cands(move out, mut st)
 }
 
-priv fn stage5_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32]) -> (u32, bool) {
+priv fn stage5_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+    leaf_pool: [u32],
+) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage5_hash(sj, leaf_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage5_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage5_eq(a, b, leaf_pool) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
 
-priv fn stage5_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32]) -> Option<u32> {
+priv fn stage5_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    leaf_pool: [u32],
+) -> Option<u32> {
     let h = stage5_hash(sa_sig, leaf_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage5_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage5_eq(a, b, leaf_pool) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
@@ -2655,21 +2570,9 @@ priv fn stage5_exact_insert(
 ) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage5_exact_hash(sj, leaf_pool, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage5_exact_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, pred_pool) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage5_exact_eq(a, b, leaf_pool, pred_pool) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
@@ -2682,21 +2585,9 @@ priv fn stage5_exact_lookup(
     pred_pool: [u32],
 ) -> Option<u32> {
     let h = stage5_exact_hash(sa_sig, leaf_pool, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage5_exact_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, pred_pool) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage5_exact_eq(a, b, leaf_pool, pred_pool) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
@@ -2813,88 +2704,60 @@ priv fn run_stage5(
     apply_cands(move out, mut st)
 }
 
-priv fn stage6a_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64, leaf_pool: [u32], pred_pool: [u32]) -> (u32, bool) {
+priv fn stage6a_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage6a_hash(sj, leaf_pool, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage6a_eq(sb_v[reps[bi].to_u64()], sj, leaf_pool, pred_pool) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage6a_eq(a, b, leaf_pool, pred_pool) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
 
-priv fn stage6a_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig, leaf_pool: [u32], pred_pool: [u32]) -> Option<u32> {
+priv fn stage6a_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+    leaf_pool: [u32],
+    pred_pool: [u32],
+) -> Option<u32> {
     let h = stage6a_hash(sa_sig, leaf_pool, pred_pool, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage6a_eq(sb_v[reps[bi].to_u64()], sa_sig, leaf_pool, pred_pool) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage6a_eq(a, b, leaf_pool, pred_pool) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
 
-priv fn stage6b_insert(mut idx: BucketIndex, sb_v: [Sig], j: u64) -> (u32, bool) {
+priv fn stage6b_insert(
+    mut idx: BucketIndex,
+    sb_v: [Sig],
+    j: u64,
+) -> (u32, bool) {
     let sj = sb_v[j]
     let h = stage6b_hash(sj, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            break
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage6b_eq(sb_v[reps[bi].to_u64()], sj) {
-            return (bid, false)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, pos, bid) = idx.find_bucket(h, sb_v, sj, { a, b => stage6b_eq(a, b) })
+    if found {
+        return (bid, false)
     }
     (idx.insert_new_at(pos, j.to_u32(), h), true)
 }
 
-priv fn stage6b_lookup(idx: BucketIndex, sb_v: [Sig], sa_sig: Sig) -> Option<u32> {
+priv fn stage6b_lookup(
+    idx: BucketIndex,
+    sb_v: [Sig],
+    sa_sig: Sig,
+) -> Option<u32> {
     let h = stage6b_hash(sa_sig, idx.seed)
-    let slots = idx.slots.view_of()
-    let mask = slots.len() - 1u64
-    let hashes = idx.hash.view_of()
-    let reps = idx.rep.view_of()
-    let pos = h & mask
-    while true {
-        let bid = slots[pos]
-        if bid == NO_IDX {
-            return .None
-        }
-        let bi = bid.to_u64()
-        if hashes[bi] == h && stage6b_eq(sb_v[reps[bi].to_u64()], sa_sig) {
-            return .Some(bid)
-        }
-        pos = (pos + 1u64) & mask
+    let (found, _pos, bid) = idx.find_bucket(h, sb_v, sa_sig, { a, b => stage6b_eq(a, b) })
+    if found {
+        return .Some(bid)
     }
     .None
 }
