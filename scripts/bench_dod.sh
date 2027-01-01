@@ -81,8 +81,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
             exit 1
             ;;
     esac
-    echo "bench_dod: building release binary with --opt 3 --lto full..." >&2
-    "$BLOOD_BIN" build --opt 3 --lto full >&2
+    echo "bench_dod: building release binary with --opt s --lto full..." >&2
+    "$BLOOD_BIN" build --opt s --lto full >&2
 fi
 
 BIN=""
@@ -325,7 +325,7 @@ checks = [
     ("Diff 500 nodes (compute CPU p95)", f"{d500_compute:.2f} ms (cold wall p50/p95: {d500['wall_p50']:.2f}/{d500['wall_p95']:.2f} ms)", "<= 15 ms", d500_compute <= 15.0),
     ("Peak RSS CLI (`analyze 500`)", f"{a500['max_rss_mib']:.2f} MiB", "<= 12 MiB", a500["max_rss_mib"] <= 12.0),
     ("Peak RSS TUI (`open 500`)", f"{tui['rss_mib']:.2f} MiB (rc={tui['rc']}, bytes={tui['rendered_bytes']}, mouse={len(tui['mouse_found'])})", "<= 15 MiB", tui["rc"] == 0 and len(tui["mouse_found"]) == 0 and tui["rss_mib"] <= 15.0),
-    ("Release binary size (`--opt 3 --lto full`)", f"{bin_bytes:,} B ({bin_mib:.2f} MiB)", "guardrails.sh (<= 4.0 MiB)", size_ok),
+    ("Release binary size (`--opt s --lto full`)", f"{bin_bytes:,} B ({bin_mib:.2f} MiB)", "guardrails.sh (<= 4.0 MiB)", size_ok),
     ("Guardrail #2 (guardrails.sh)", "PASS" if guardrails_rc == 0 else f"FAILED (rc={guardrails_rc})", "guardrails.sh exit 0", guardrails_rc == 0),
 ]
 

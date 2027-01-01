@@ -244,6 +244,26 @@ test "Medium #5 and HIGH-18: unrelated Removed and Added nodes on same relation 
     assert d2.advice_resolved.any { x => x.code == "CUSTOM_RULE" }
 }
 
+test "advices_evaluated marks attach_advice and lets diff skip re-evaluation" {
+    let evaluated = pgclot_core.advice.attach_advice(sp(100.0, 0u64, false)?)
+    assert evaluated.advices_evaluated
+    assert evaluated.advices.len() > 0u64
+
+    // Plan A is marked evaluated with no advices -> must not re-run evaluate_advice.
+    // Plan B is not marked -> must be evaluated, so its advice shows up as added.
+    let pa = sp(100.0, 0u64, false)?
+    pa.advices_evaluated = true
+    let pb = sp(100.0, 0u64, false)?
+    let d = dp(pa, pb)
+    assert d.advice_added.len() > 0u64
+
+    let pa2 = sp(100.0, 0u64, false)?
+    pa2.advices_evaluated = true
+    let pb2 = sp(100.0, 0u64, false)?
+    let d2 = pgclot_core.diff.diff_plans_owned(pa2, "A", pb2, "B", pgclot_core.model.DiffOptions.default(), true)
+    assert d2.advice_added.len() > 0u64
+}
+
 test "HIGH-14: DiffResult.redacted tracks redaction across diff_plans and diff_analyses" {
     let a = sp(10.0, 10u64, true)?
     let b = sp(20.0, 20u64, true)?

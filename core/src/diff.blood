@@ -301,12 +301,14 @@ priv fn diff_plans_inner(
     let added: Vec<pgclot_core.model.AdviceRef> = []
     let resolved: Vec<pgclot_core.model.AdviceRef> = []
     if mode == .Analyzed {
-        let (a_out, r_out) = if plan_a.advices.len() > 0u64 && plan_b.advices.len() > 0u64 {
+        let a_evaluated = plan_a.advices_evaluated || plan_a.advices.len() > 0u64
+        let b_evaluated = plan_b.advices_evaluated || plan_b.advices.len() > 0u64
+        let (a_out, r_out) = if a_evaluated && b_evaluated {
             diff_advice_lists(plan_a.advices, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
-        } else if plan_a.advices.len() > 0u64 {
+        } else if a_evaluated {
             let computed_b = pgclot_core.advice.evaluate_advice(plan_b)
             diff_advice_lists(plan_a.advices, computed_b, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
-        } else if plan_b.advices.len() > 0u64 {
+        } else if b_evaluated {
             let computed_a = pgclot_core.advice.evaluate_advice(plan_a)
             diff_advice_lists(computed_a, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
         } else {
@@ -390,12 +392,14 @@ pub fn diff_plans_owned(
     let added: Vec<pgclot_core.model.AdviceRef> = []
     let resolved: Vec<pgclot_core.model.AdviceRef> = []
     if mode == .Analyzed {
-        let (a_out, r_out) = if plan_a.advices.len() > 0u64 && plan_b.advices.len() > 0u64 {
+        let a_evaluated = plan_a.advices_evaluated || plan_a.advices.len() > 0u64
+        let b_evaluated = plan_b.advices_evaluated || plan_b.advices.len() > 0u64
+        let (a_out, r_out) = if a_evaluated && b_evaluated {
             diff_advice_lists(plan_a.advices, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
-        } else if plan_a.advices.len() > 0u64 {
+        } else if a_evaluated {
             let computed_b = pgclot_core.advice.evaluate_advice(plan_b)
             diff_advice_lists(plan_a.advices, computed_b, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
-        } else if plan_b.advices.len() > 0u64 {
+        } else if b_evaluated {
             let computed_a = pgclot_core.advice.evaluate_advice(plan_a)
             diff_advice_lists(computed_a, plan_b.advices, plan_a.nodes.len(), plan_b.nodes.len(), m.node_diffs)
         } else {

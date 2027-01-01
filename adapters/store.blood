@@ -514,7 +514,7 @@ pub fn LockGuard.unlock(move g: LockGuard) needs { std.sys.Fs } {
 }
 
 priv fn acquire_flock_with_backoff(fd: std.os.Fd, mode: std.os.FlockMode, lock_path: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
-    let deadline = sat_add(std.sys.Clock.wall().ns, LOCK_DEADLINE_NS)
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), LOCK_DEADLINE_NS.to_u64())
     let sleep_ms = LOCK_BACKOFF_INITIAL_MS
     while true {
         let got = try {
@@ -532,7 +532,7 @@ priv fn acquire_flock_with_backoff(fd: std.os.Fd, mode: std.os.FlockMode, lock_p
         if got {
             return true
         }
-        let now = std.sys.Clock.wall().ns
+        let now = std.sys.Clock.now()
         if now >= deadline {
             return false
         }

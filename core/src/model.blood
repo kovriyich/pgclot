@@ -929,6 +929,7 @@ pub struct AnalysisResult {
     pub nodes: Vec<PlanNode>,
     pub triggers: Vec<TriggerInfo>,
     pub jit: Option<JitInfo>,
+    pub advices_evaluated: bool = false,
 }
 
 @derive(Copy)

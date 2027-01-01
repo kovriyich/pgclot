@@ -522,5 +522,6 @@ pub fn attach_advice(move plan: pgclot_core.model.AnalysisResult) -> pgclot_core
     let adv = evaluate_advice(plan)
     let out = plan
     out.advices = adv
+    out.advices_evaluated = true
     out
 }

@@ -437,13 +437,11 @@ priv fn Jb.push_dynamic_key(mut j: Jb, k: str, comma: bool) {
 
 // Static-prefix emitters (caller passes pre-formatted literal prefix like `,"field":` or `{"field":`)
 
-@inline(always)
 priv fn Jb.p_str(mut j: Jb, pfx: str, v: str) {
     j.b.push_str(pfx)
     j.push_json_str(v)
 }
 
-@inline(always)
 priv fn Jb.p_str_nz(mut j: Jb, pfx: str, v: str) {
     if v.len() > 0u64 {
         j.b.push_str(pfx)
@@ -451,7 +449,6 @@ priv fn Jb.p_str_nz(mut j: Jb, pfx: str, v: str) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_str_or(mut j: Jb, pfx: str, null_lit: str, v: Option<str>) {
     match v {
         .Some(s) => {
@@ -462,7 +459,6 @@ priv fn Jb.p_opt_str_or(mut j: Jb, pfx: str, null_lit: str, v: Option<str>) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_str_nz(mut j: Jb, pfx: str, v: Option<str>) {
     if v is .Some(s) {
         if s.len() > 0u64 {
@@ -472,7 +468,6 @@ priv fn Jb.p_opt_str_nz(mut j: Jb, pfx: str, v: Option<str>) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_bool(mut j: Jb, pfx: str, v: bool) {
     j.b.push_str(pfx)
     if v {
@@ -482,13 +477,11 @@ priv fn Jb.p_bool(mut j: Jb, pfx: str, v: bool) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_u64(mut j: Jb, pfx: str, v: u64) {
     j.b.push_str(pfx)
     j.b.push_u64(v)
 }
 
-@inline(always)
 priv fn Jb.p_u64_nz(mut j: Jb, pfx: str, v: u64) {
     if v != 0u64 {
         j.b.push_str(pfx)
@@ -496,13 +489,11 @@ priv fn Jb.p_u64_nz(mut j: Jb, pfx: str, v: u64) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_u32(mut j: Jb, pfx: str, v: u32) {
     j.b.push_str(pfx)
     j.b.push_u64(v.to_u64())
 }
 
-@inline(always)
 priv fn Jb.p_u32_nz(mut j: Jb, pfx: str, v: u32) {
     if v != 0u32 {
         j.b.push_str(pfx)
@@ -510,13 +501,11 @@ priv fn Jb.p_u32_nz(mut j: Jb, pfx: str, v: u32) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_i64(mut j: Jb, pfx: str, v: i64) {
     j.b.push_str(pfx)
     j.b.push_i64(v)
 }
 
-@inline(always)
 priv fn Jb.p_i64_nz(mut j: Jb, pfx: str, v: i64) {
     if v != 0i64 {
         j.b.push_str(pfx)
@@ -524,7 +513,6 @@ priv fn Jb.p_i64_nz(mut j: Jb, pfx: str, v: i64) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_u32(mut j: Jb, pfx: str, v: Option<u32>) {
     j.b.push_str(pfx)
     match v {
@@ -533,7 +521,6 @@ priv fn Jb.p_opt_u32(mut j: Jb, pfx: str, v: Option<u32>) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_u32_keep_zero(mut j: Jb, pfx: str, v: Option<u32>) {
     if v is .Some(x) {
         j.b.push_str(pfx)
@@ -541,7 +528,6 @@ priv fn Jb.p_opt_u32_keep_zero(mut j: Jb, pfx: str, v: Option<u32>) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_i64(mut j: Jb, pfx: str, v: Option<i64>) {
     j.b.push_str(pfx)
     match v {
@@ -550,7 +536,6 @@ priv fn Jb.p_opt_i64(mut j: Jb, pfx: str, v: Option<i64>) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_f64_full(mut j: Jb, pfx: str, v: f64) {
     j.b.push_str(pfx)
     j.push_f64_full(v)
@@ -564,7 +549,6 @@ priv fn Jb.p_f64_nz(mut j: Jb, pfx: str, v: f64, max_dec: u8) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_f64_full_or(mut j: Jb, pfx: str, null_lit: str, v: Option<f64>) {
     match v {
         .Some(x) => {
@@ -589,7 +573,6 @@ priv fn Jb.p_opt_f64_nz(mut j: Jb, pfx: str, v: Option<f64>, max_dec: u8) {
     }
 }
 
-@inline(always)
 priv fn Jb.p_opt_u64_or(mut j: Jb, pfx: str, null_lit: str, v: Option<u64>) {
     match v {
         .Some(x) => {
@@ -917,6 +900,82 @@ priv fn write_details_full_cold(
     j.b.push_byte('}')
 }
 
+@inline(never)
+priv fn write_io_wal_full_cold(mut j: Jb, n: pgclot_core.model.PlanNode) {
+    match n.io_wal {
+        .Some(wb) => {
+            let w = wb.view()
+            write_buffers_full(mut j, n.buffers_inclusive())
+            j.b.push_str(",\"buffers_exclusive\":")
+            write_buffers_full(mut j, n.buffers_exclusive())
+            if !w.io_timing_inclusive_ms.has_any() && !w.io_timing_inclusive_ms.io_legacy_combined
+                && !w.io_timing_exclusive_ms.has_any() && !w.io_timing_exclusive_ms.io_legacy_combined
+                && (!std.f64.is_finite(w.io_wall_ms) || w.io_wall_ms == 0.0)
+                && (w.wal.records | w.wal.fpi | w.wal.bytes) == 0u64
+            {
+                j.b.push_str(",\"io_timing_inclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_timing_exclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_wall_ms\":0.0,\"wal\":{\"records\":0,\"fpi\":0,\"bytes\":0},\"details\":")
+            } else {
+                j.b.push_str(",\"io_timing_inclusive_ms\":")
+                write_io_full(mut j, w.io_timing_inclusive_ms)
+                j.b.push_str(",\"io_timing_exclusive_ms\":")
+                write_io_full(mut j, w.io_timing_exclusive_ms)
+                j.p_f64_full(",\"io_wall_ms\":", w.io_wall_ms)
+                j.b.push_str(",\"wal\":")
+                write_wal_full(mut j, w.wal)
+                j.b.push_str(",\"details\":")
+            }
+        },
+        .None => {},
+    }
+}
+
+@inline(never)
+priv fn write_parallel_full_cold(mut j: Jb, n: pgclot_core.model.PlanNode) {
+    match n.parallel {
+        .Some(pb) => {
+            let pv = pb.view()
+            if pv.workers_planned == 0u32 && pv.workers_launched == 0u32
+                && pv.effective_participants == 1u32 && pv.max_worker_ms.is_none()
+                && pv.workers.len() == 0u64
+            {
+                if n.omitted_children == 0u32 {
+                    j.b.push_str(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":0}")
+                } else {
+                    j.p_u32(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":", n.omitted_children)
+                    j.b.push_byte('}')
+                }
+            } else {
+                j.p_u32(",\"parallel\":{\"workers_planned\":", pv.workers_planned)
+                j.p_u32(",\"workers_launched\":", pv.workers_launched)
+                j.p_u32(",\"effective_participants\":", pv.effective_participants)
+                j.p_opt_f64_full_or(",\"max_worker_ms\":", ",\"max_worker_ms\":null", pv.max_worker_ms)
+                j.b.push_str(",\"workers\":[")
+                let wfirst = true
+                for w in pv.workers {
+                    if wfirst {
+                        wfirst = false
+                    } else {
+                        j.b.push_byte(',')
+                    }
+                    j.p_u32("{\"worker_number\":", w.worker_number)
+                    j.p_opt_f64_full_or(",\"actual_startup_time\":", ",\"actual_startup_time\":null", w.actual_startup_time)
+                    j.p_opt_f64_full_or(",\"actual_total_time\":", ",\"actual_total_time\":null", w.actual_total_time)
+                    j.p_opt_f64_full_or(",\"actual_rows\":", ",\"actual_rows\":null", w.actual_rows)
+                    j.p_opt_u64_or(",\"actual_loops\":", ",\"actual_loops\":null", w.actual_loops)
+                    j.b.push_str(",\"buffers\":")
+                    write_buffers_full(mut j, w.buffers)
+                    j.b.push_str(",\"io_timing\":")
+                    write_io_full(mut j, w.io_timing)
+                    j.b.push_byte('}')
+                }
+                j.p_u32("]},\"omitted_children\":", n.omitted_children)
+                j.b.push_byte('}')
+            }
+        },
+        .None => {},
+    }
+}
+
 priv fn write_node_full(mut j: Jb, n: pgclot_core.model.PlanNode) {
     j.b.reserve(2560u64)
     j.p_u32("{\"id\":", n.id)
@@ -1001,28 +1060,7 @@ priv fn write_node_full(mut j: Jb, n: pgclot_core.model.PlanNode) {
             write_shared_only_buffers_full(mut j, n.shared_hit_excl, n.shared_read_excl)
             j.b.push_str(",\"io_timing_inclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_timing_exclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_wall_ms\":0.0,\"wal\":{\"records\":0,\"fpi\":0,\"bytes\":0},\"details\":")
         },
-        .Some(wb) => {
-            let w = wb.view()
-            write_buffers_full(mut j, n.buffers_inclusive())
-            j.b.push_str(",\"buffers_exclusive\":")
-            write_buffers_full(mut j, n.buffers_exclusive())
-            if !w.io_timing_inclusive_ms.has_any() && !w.io_timing_inclusive_ms.io_legacy_combined
-                && !w.io_timing_exclusive_ms.has_any() && !w.io_timing_exclusive_ms.io_legacy_combined
-                && (!std.f64.is_finite(w.io_wall_ms) || w.io_wall_ms == 0.0)
-                && (w.wal.records | w.wal.fpi | w.wal.bytes) == 0u64
-            {
-                j.b.push_str(",\"io_timing_inclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_timing_exclusive_ms\":{\"shared_read\":0.0,\"shared_write\":0.0,\"local_read\":0.0,\"local_write\":0.0,\"temp_read\":0.0,\"temp_write\":0.0,\"io_legacy_combined\":false},\"io_wall_ms\":0.0,\"wal\":{\"records\":0,\"fpi\":0,\"bytes\":0},\"details\":")
-            } else {
-                j.b.push_str(",\"io_timing_inclusive_ms\":")
-                write_io_full(mut j, w.io_timing_inclusive_ms)
-                j.b.push_str(",\"io_timing_exclusive_ms\":")
-                write_io_full(mut j, w.io_timing_exclusive_ms)
-                j.p_f64_full(",\"io_wall_ms\":", w.io_wall_ms)
-                j.b.push_str(",\"wal\":")
-                write_wal_full(mut j, w.wal)
-                j.b.push_str(",\"details\":")
-            }
-        },
+        .Some(_) => write_io_wal_full_cold(mut j, n),
     }
     match n.details {
         .None => {
@@ -1041,52 +1079,12 @@ priv fn write_node_full(mut j: Jb, n: pgclot_core.model.PlanNode) {
         .None => {
             if n.omitted_children == 0u32 {
                 j.b.push_str(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":0}")
-                return
-            }
-            j.p_u32(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":", n.omitted_children)
-            j.b.push_byte('}')
-            return
-        },
-        .Some(pb) => {
-            let pv = pb.view()
-            if pv.workers_planned == 0u32 && pv.workers_launched == 0u32
-                && pv.effective_participants == 1u32 && pv.max_worker_ms.is_none()
-                && pv.workers.len() == 0u64
-            {
-                if n.omitted_children == 0u32 {
-                    j.b.push_str(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":0}")
-                    return
-                }
+            } else {
                 j.p_u32(",\"parallel\":{\"workers_planned\":0,\"workers_launched\":0,\"effective_participants\":1,\"max_worker_ms\":null,\"workers\":[]},\"omitted_children\":", n.omitted_children)
                 j.b.push_byte('}')
-                return
             }
-            j.p_u32(",\"parallel\":{\"workers_planned\":", pv.workers_planned)
-            j.p_u32(",\"workers_launched\":", pv.workers_launched)
-            j.p_u32(",\"effective_participants\":", pv.effective_participants)
-            j.p_opt_f64_full_or(",\"max_worker_ms\":", ",\"max_worker_ms\":null", pv.max_worker_ms)
-            j.b.push_str(",\"workers\":[")
-            let wfirst = true
-            for w in pv.workers {
-                if wfirst {
-                    wfirst = false
-                } else {
-                    j.b.push_byte(',')
-                }
-                j.p_u32("{\"worker_number\":", w.worker_number)
-                j.p_opt_f64_full_or(",\"actual_startup_time\":", ",\"actual_startup_time\":null", w.actual_startup_time)
-                j.p_opt_f64_full_or(",\"actual_total_time\":", ",\"actual_total_time\":null", w.actual_total_time)
-                j.p_opt_f64_full_or(",\"actual_rows\":", ",\"actual_rows\":null", w.actual_rows)
-                j.p_opt_u64_or(",\"actual_loops\":", ",\"actual_loops\":null", w.actual_loops)
-                j.b.push_str(",\"buffers\":")
-                write_buffers_full(mut j, w.buffers)
-                j.b.push_str(",\"io_timing\":")
-                write_io_full(mut j, w.io_timing)
-                j.b.push_byte('}')
-            }
-            j.p_u32("]},\"omitted_children\":", n.omitted_children)
-            j.b.push_byte('}')
         },
+        .Some(_) => write_parallel_full_cold(mut j, n),
     }
 }
 

@@ -110,8 +110,8 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
             exit 1
             ;;
     esac
-    echo "package-release: building pgclot with --opt 3 --lto full..." >&2
-    "$BLOOD_BIN" build --opt 3 --lto full
+    echo "package-release: building pgclot with --opt s --lto full..." >&2
+    "$BLOOD_BIN" build --opt s --lto full
     echo "package-release: running blood check..." >&2
     "$BLOOD_BIN" check
 else
