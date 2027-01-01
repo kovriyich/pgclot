@@ -2238,15 +2238,7 @@ priv fn stage3_collect_unique(sa_v: [Sig], st_marked: [bool]) -> Vec<(u64, u32)>
     if items.len() == 0u64 {
         return items
     }
-    items.sort_unstable_by { x, y =>
-        if x.0 < y.0 {
-            .Less
-        } else if x.0 > y.0 {
-            .Greater
-        } else {
-            .Equal
-        }
-    }
+    items = items.sorted_by_key { x => x.0 }
     let out: Vec<(u64, u32)> = std.Vec.with_capacity(items.len())
     let i = 0u64
     while i < items.len() {

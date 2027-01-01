@@ -1,14 +1,5 @@
 namespace pgclot_core_metrics_io_test
 
-priv fn approx(a: f64, b: f64) -> bool {
-    let d = a - b
-    if d < 0.0 {
-        -d < 0.000001
-    } else {
-        d < 0.000001
-    }
-}
-
 priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text("tests/fixtures/${name}")?
 }
@@ -36,9 +27,9 @@ test "buffers and io are cumulative and not multiplied by loops" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Nested Loop","Actual Total Time":100.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":1000,"Shared I/O Read Time":5.0,"Plans":[
         {"Node Type":"Index Scan","Parent Relationship":"Inner","Relation Name":"t","Index Name":"i","Actual Total Time":0.1,"Actual Rows":1,"Actual Loops":500,"Shared Hit Blocks":1000,"Shared I/O Read Time":5.0}]}}]"#)?
     assert r.nodes[1].buffers_inclusive().shared_hit == 1000u64
-    assert approx(r.nodes[1].io_timing_inclusive().shared_read, 5.0)
+    std.r#test.assert_close("r.nodes[1].io_timing_inclusive().shared_read", r.nodes[1].io_timing_inclusive().shared_read, 5.0, 0.000001)
     assert r.nodes[0].buffers_exclusive().shared_hit == 0u64
-    assert approx(r.nodes[1].io_timing_exclusive().shared_read, 5.0)
+    std.r#test.assert_close("r.nodes[1].io_timing_exclusive().shared_read", r.nodes[1].io_timing_exclusive().shared_read, 5.0, 0.000001)
 }
 
 test "three level exclusive buffers and summary invariant" {
@@ -51,7 +42,7 @@ test "three level exclusive buffers and summary invariant" {
     assert r.nodes[0].buffers_exclusive().shared_read == 0u64
     assert r.nodes[1].buffers_exclusive().shared_read == 8u64
     assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive())
-    assert approx(r.summary.buffers.shared_hit_ratio ?? 0.0, 100.0 / 118.0)
+    std.r#test.assert_close("r.summary.buffers.shared_hit_ratio ?? 0.0", r.summary.buffers.shared_hit_ratio ?? 0.0, 100.0 / 118.0, 0.000001)
 }
 
 test "shared hit ratio is none for zero reads and hits" {
@@ -60,7 +51,7 @@ test "shared hit ratio is none for zero reads and hits" {
         assert e.summary.buffers.shared_hit_ratio == .None
         assert e.summary.buffers.temp_spill_bytes == 0u64
         let b = fixture("11_diff_pairs/01_seq_to_idx_b.json")?
-        assert approx(b.summary.buffers.shared_hit_ratio ?? 0.0, 412.0 / 430.0)
+        std.r#test.assert_close("b.summary.buffers.shared_hit_ratio ?? 0.0", b.summary.buffers.shared_hit_ratio ?? 0.0, 412.0 / 430.0, 0.000001)
     }
 }
 
@@ -76,9 +67,9 @@ test "cte buffers and io are not double counted" {
         assert r.nodes[0].buffers_exclusive().total_blocks() == 0u64
         assert r.summary.buffers.shared_read == 2045u64
         assert same_buffers(r.summary.buffers, r.nodes[0].buffers_inclusive())
-        assert approx(r.nodes[1].io_timing_exclusive().shared_read, 12.0)
-        assert approx(r.nodes[3].io_timing_exclusive().shared_read, 0.0)
-        assert approx(r.summary.io_wall_ms, 12.0)
+        std.r#test.assert_close("r.nodes[1].io_timing_exclusive().shared_read", r.nodes[1].io_timing_exclusive().shared_read, 12.0, 0.000001)
+        std.r#test.assert_close("r.nodes[3].io_timing_exclusive().shared_read", r.nodes[3].io_timing_exclusive().shared_read, 0.0, 0.000001)
+        std.r#test.assert_close("r.summary.io_wall_ms", r.summary.io_wall_ms, 12.0, 0.000001)
         assert r.summary.io_wall_ms <= r.summary.io_timing_ms.total_ms() + 0.000000001
         assert r.nodes[16].buffers_exclusive().total_blocks() == 0u64
         assert r.nodes[16].io_wall_ms() == 0.0
@@ -92,8 +83,8 @@ test "cte io jitter keeps partial coverage" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Append","Actual Total Time":200.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":99.999,"Plans":[
         {"Node Type":"Seq Scan","Parent Relationship":"InitPlan","Subplan Name":"CTE c","CTE Name":"c","Relation Name":"t","Actual Total Time":50.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":100.000},
         {"Node Type":"CTE Scan","Parent Relationship":"Member","CTE Name":"c","Alias":"c","Actual Total Time":60.0,"Actual Rows":1,"Actual Loops":1,"Shared I/O Read Time":99.999}]}}]"#)?
-    assert approx(r.nodes[2].io_timing_exclusive().total_ms(), 0.0)
-    assert approx(r.summary.io_wall_ms, 99.999)
+    std.r#test.assert_close("r.nodes[2].io_timing_exclusive().total_ms()", r.nodes[2].io_timing_exclusive().total_ms(), 0.0, 0.000001)
+    std.r#test.assert_close("r.summary.io_wall_ms", r.summary.io_wall_ms, 99.999, 0.000001)
     assert r.summary.io_wall_ms <= r.summary.io_timing_ms.total_ms() + 0.000000001
 }
 
@@ -101,10 +92,10 @@ test "parallel io wall time divides by participants" {
     provide { std.sys.Host } {
         let r = fixture("03_parallel_gather.json")?
         assert r.nodes[2].effective_participants() == 3u32
-        assert approx(r.nodes[2].io_timing_exclusive().shared_read, 30.0)
-        assert approx(r.nodes[2].io_wall_ms(), 10.0)
-        assert approx(r.summary.io_timing_ms.shared_read, 30.0)
-        assert approx(r.summary.io_wall_ms, 10.0)
+        std.r#test.assert_close("r.nodes[2].io_timing_exclusive().shared_read", r.nodes[2].io_timing_exclusive().shared_read, 30.0, 0.000001)
+        std.r#test.assert_close("r.nodes[2].io_wall_ms()", r.nodes[2].io_wall_ms(), 10.0, 0.000001)
+        std.r#test.assert_close("r.summary.io_timing_ms.shared_read", r.summary.io_timing_ms.shared_read, 30.0, 0.000001)
+        std.r#test.assert_close("r.summary.io_wall_ms", r.summary.io_wall_ms, 10.0, 0.000001)
     }
 }
 
@@ -112,24 +103,24 @@ test "legacy and modern io timing flags with pg17 summary fields" {
     provide { std.sys.Host } {
         let l = fixture("09b_pg15_legacy_io.json")?
         assert l.summary.io_timing_ms.io_legacy_combined
-        assert approx(l.summary.io_timing_ms.shared_read, 14.5)
+        std.r#test.assert_close("l.summary.io_timing_ms.shared_read", l.summary.io_timing_ms.shared_read, 14.5, 0.000001)
         assert l.summary.serialization.format == "text"
         assert l.summary.serialization.time_ms == 0.0
         let m = fixture("09_pg17_pg18_features.json")?
         assert !m.summary.io_timing_ms.io_legacy_combined
-        assert approx(m.summary.planning_memory_used_kb, 5120.0)
-        assert approx(m.summary.planning_memory_allocated_kb, 8192.0)
+        std.r#test.assert_close("m.summary.planning_memory_used_kb", m.summary.planning_memory_used_kb, 5120.0, 0.000001)
+        std.r#test.assert_close("m.summary.planning_memory_allocated_kb", m.summary.planning_memory_allocated_kb, 8192.0, 0.000001)
         assert m.summary.serialization.format == "text"
-        assert approx(m.summary.serialization.time_ms, 25.0)
+        std.r#test.assert_close("m.summary.serialization.time_ms", m.summary.serialization.time_ms, 25.0, 0.000001)
         assert m.triggers.len() == 1u64
         assert m.jit.is_some()
-        assert approx(m.summary.jit_ms, 16.5)
+        std.r#test.assert_close("m.summary.jit_ms", m.summary.jit_ms, 16.5, 0.000001)
         assert m.summary.wal.records == 45u64
         assert m.has_buffers
         assert m.has_io_timing
         assert m.meta.query_identifier.is_some()
         assert m.meta.settings.len() == parse(read_fixture("09_pg17_pg18_features.json")?)?.settings.len()
-        assert approx(m.summary.io_wall_ms, 17.5)
+        std.r#test.assert_close("m.summary.io_wall_ms", m.summary.io_wall_ms, 17.5, 0.000001)
         assert m.schema_version == "1.0"
         assert m.kind == "plan"
         assert m.input_format == "json"
@@ -145,8 +136,8 @@ test "blcksz derived values and discard ratio" {
     assert r.summary.buffers.temp_spill_bytes == 1048576u64
     assert r.nodes[0].buffers_exclusive().total_read_bytes() == 18u64 * 8192u64
     assert r.nodes[0].buffers_exclusive().shared_total() == 2u64
-    assert approx(pgclot_core.metrics.node_removed_filter_total(r.nodes[0]), 400.0)
-    assert approx(pgclot_core.metrics.node_discard_ratio(r.nodes[0]), 400.0 / 500.0)
+    std.r#test.assert_close("node_removed_filter_total", pgclot_core.metrics.node_removed_filter_total(r.nodes[0]), 400.0, 0.000001)
+    std.r#test.assert_close("node_discard_ratio", pgclot_core.metrics.node_discard_ratio(r.nodes[0]), 400.0 / 500.0, 0.000001)
 }
 
 test "bottleneck targets and estimate only ordering" {
@@ -227,23 +218,23 @@ test "chained cte io does not leak into wall time" {
     let a = analyze(chained_cte_json("30.0", ""))?
     assert a.nodes[2].cte_def_node_id() == .Some(1u32)
     assert a.nodes[2].io_timing_exclusive().total_ms() == 0.0
-    assert approx(a.nodes[4].io_wall_ms(), 10.0)
-    assert approx(a.summary.io_wall_ms, 10.0)
+    std.r#test.assert_close("a.nodes[4].io_wall_ms()", a.nodes[4].io_wall_ms(), 10.0, 0.000001)
+    std.r#test.assert_close("a.summary.io_wall_ms", a.summary.io_wall_ms, 10.0, 0.000001)
     let extra = ",{\"Node Type\":\"CTE Scan\",\"Parent Relationship\":\"Member\",\"CTE Name\":\"b\",\"Alias\":\"b\",\"Actual Total Time\":30.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared I/O Read Time\":50.0}"
     let b = analyze(chained_cte_json("80.0", extra))?
-    assert approx(b.summary.io_wall_ms, 60.0)
+    std.r#test.assert_close("b.summary.io_wall_ms", b.summary.io_wall_ms, 60.0, 0.000001)
 }
 
 test "HIGH-8: scalar initplan io timing is subtracted from referencing descendant" {
     let r = analyze(r#"[{"Plan":{"Node Type":"Subquery Scan","Alias":"sq","Actual Total Time":12.0,"Actual Rows":10,"Actual Loops":1,"Shared Hit Blocks":50,"Shared I/O Read Time":8.0,"Plans":[
         {"Node Type":"Result","Parent Relationship":"InitPlan","Subplan Name":"InitPlan 1 (returns $0)","Actual Total Time":3.0,"Actual Rows":1,"Actual Loops":1,"Shared Hit Blocks":10,"Shared I/O Read Time":2.5},
         {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"orders","Filter":"(user_id > $0)","Actual Total Time":10.0,"Actual Rows":10,"Actual Loops":1,"Shared Hit Blocks":40,"Shared I/O Read Time":7.0}]}}]"#)?
-    assert approx(r.nodes[2].time.exclusive_ms, 7.0)
+    std.r#test.assert_close("r.nodes[2].time.exclusive_ms", r.nodes[2].time.exclusive_ms, 7.0, 0.000001)
     assert r.nodes[2].buffers_exclusive().shared_hit == 30u64
-    assert approx(r.nodes[2].io_timing_exclusive().shared_read, 4.5)
-    assert approx(r.nodes[1].io_timing_exclusive().shared_read, 2.5)
-    assert approx(r.nodes[0].io_timing_exclusive().shared_read, 1.0)
-    assert approx(r.summary.io_wall_ms, 8.0)
+    std.r#test.assert_close("r.nodes[2].io_timing_exclusive().shared_read", r.nodes[2].io_timing_exclusive().shared_read, 4.5, 0.000001)
+    std.r#test.assert_close("r.nodes[1].io_timing_exclusive().shared_read", r.nodes[1].io_timing_exclusive().shared_read, 2.5, 0.000001)
+    std.r#test.assert_close("r.nodes[0].io_timing_exclusive().shared_read", r.nodes[0].io_timing_exclusive().shared_read, 1.0, 0.000001)
+    std.r#test.assert_close("r.summary.io_wall_ms", r.summary.io_wall_ms, 8.0, 0.000001)
 }
 
 test "HIGH-11: negative io timing never produces negative summary io_wall_ms" {

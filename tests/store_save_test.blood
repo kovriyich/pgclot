@@ -144,8 +144,8 @@ test "init: nested dirs 0700, index.json & .lock 0600, schema v1 without normali
         assert mode_of("${dir}/.lock") == .Some(0o600u16)
 
         let idx_text = std.sys.Fs.read_text("${dir}/index.json")?
-        assert std.text.contains(idx_text, "\"schema_version\":1")
-        assert std.text.contains(idx_text, "\"next_run_id\":1")
+        std.r#test.assert_contains("idx_text", idx_text, "\"schema_version\":1")
+        std.r#test.assert_contains("idx_text", idx_text, "\"next_run_id\":1")
         assert !std.text.contains(idx_text, "normalized_json")
 
         // Re-open takes fast path cleanly.
@@ -385,7 +385,7 @@ test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
         let huge = payload_ascii(1_200_000u64)?
         let r1 = pgclot.adapters.store.save_run(mut s1, a, mk_req(huge, "", .None, false, .None, 2000i64, 1i64))?
         assert r1.warnings.len() == 1u64
-        assert r1.warnings[0u64].contains("alone exceeds")
+        std.r#test.assert_contains("r1.warnings[0u64]", r1.warnings[0u64], "alone exceeds")
 
         // Case 2: untagged run together with tagged runs exceeds --max-db-mb.
         let s2 = pgclot.adapters.store.Store.open("${t.path()}/c2")?
@@ -394,7 +394,7 @@ test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
         let _ = pgclot.adapters.store.save_run(mut s2, a, mk_req(big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
         let r2 = pgclot.adapters.store.save_run(mut s2, a, mk_req(big, "", .None, false, .None, 2000i64, 1i64))?
         assert r2.warnings.len() == 1u64
-        assert r2.warnings[0u64].contains("together with tagged runs")
+        std.r#test.assert_contains("r2.warnings[0u64]", r2.warnings[0u64], "together with tagged runs")
 
         // Case 3: all remaining runs are tagged.
         let s3 = pgclot.adapters.store.Store.open("${t.path()}/c3")?
@@ -402,7 +402,7 @@ test "auto-prune: max_runs, max_db_mb, and 3 warning cases" {
         let _ = pgclot.adapters.store.save_run(mut s3, a, mk_req(big, "", .Some("t1"), false, .None, 2000i64, 1i64))?
         let r3 = pgclot.adapters.store.save_run(mut s3, a, mk_req(big, "", .Some("t2"), false, .None, 2000i64, 1i64))?
         assert r3.warnings.len() == 1u64
-        assert r3.warnings[0u64].contains("all remaining runs are tagged")
+        std.r#test.assert_contains("r3.warnings[0u64]", r3.warnings[0u64], "all remaining runs are tagged")
 
         // max_runs prunes oldest untagged and deletes its blob.
         let s4 = pgclot.adapters.store.Store.open("${t.path()}/c4")?

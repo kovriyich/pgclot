@@ -60,7 +60,7 @@ test "sql fingerprint is literal and layout insensitive" {
     let s2 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("select * from t where status = 'x'"), p)
     assert s1.fingerprint == s2.fingerprint
     let other = pgclot_core.fingerprint.compute_query_fingerprint(.Some("select * from users where status = 'x'"), p)
-    assert other.fingerprint != s1.fingerprint
+    std.r#test.assert_ne("other.fingerprint", other.fingerprint, s1.fingerprint)
     let n1 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("SELECT * FROM t WHERE x = 42 AND y = 100"), p)
     let n2 = pgclot_core.fingerprint.compute_query_fingerprint(.Some("SELECT * FROM t WHERE x = 0x7FFF AND y = 1_234"), p)
     assert n1.fingerprint == n2.fingerprint

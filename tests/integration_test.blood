@@ -2,7 +2,7 @@ namespace pgclot_integration_test
 
 // End-to-end integration and stress test suite against the built CLI binary.
 // Runs 100% offline with zero live PostgreSQL dependency.
-// Build first: `blood build --opt s --lto full`
+// Build first: `blood build --opt 3 --lto full`
 
 priv struct RunOut {
     code: i32,
@@ -45,7 +45,7 @@ priv fn resolve_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         }
         i += 1
     }
-    std.sys.Stdio.eprintln("CLI binary not found (tried PGCLOT_BIN, ./pgclot, ./target/pgclot); run `blood build --opt s --lto full` first")
+    std.sys.Stdio.eprintln("CLI binary not found (tried PGCLOT_BIN, ./pgclot, ./target/pgclot); run `blood build --opt 3 --lto full` first")
     assert false
     ""
 }
@@ -256,8 +256,8 @@ test "int A2: no normalized_json in index.json and on-the-fly hydration" {
 
         let idx_text = std.sys.Fs.read_text("${db}/index.json")?
         assert !std.text.contains(idx_text, "normalized_json")
-        assert std.text.contains(idx_text, "\"schema_version\":1")
-        assert std.text.contains(idx_text, "\"raw_bytes\":")
+        std.r#test.assert_contains("idx_text", idx_text, "\"schema_version\":1")
+        std.r#test.assert_contains("idx_text", idx_text, "\"raw_bytes\":")
 
         let rtag = run_bin(["history", "tag", "#1", "after-idx", "--db", db.clone()])?
         assert rtag.code == 0i32
@@ -265,8 +265,8 @@ test "int A2: no normalized_json in index.json and on-the-fly hydration" {
         let rshow = run_bin(["history", "show", "#1", "--format", "json", "--db", db.clone()])?
         assert rshow.code == 0i32
         assert_valid_json(rshow.stdout)
-        assert std.text.contains(rshow.stdout, "\"tags\":[\"after-idx\"]")
-        assert std.text.contains(rshow.stdout, "\"run_id\":1")
+        std.r#test.assert_contains("rshow.stdout", rshow.stdout, "\"tags\":[\"after-idx\"]")
+        std.r#test.assert_contains("rshow.stdout", rshow.stdout, "\"run_id\":1")
     }
 }
 
@@ -342,7 +342,7 @@ test "int A4: fail-fast on schema_version > 1" {
 
         let rl = run_bin(["history", "list", "--db", db.clone()])?
         assert rl.code == 2i32
-        assert std.text.contains(rl.stderr, "schema version 99 is newer than supported v1")
+        std.r#test.assert_contains("rl.stderr", rl.stderr, "schema version 99 is newer than supported v1")
     }
 }
 
@@ -361,17 +361,17 @@ test "int A5: tags, --force, and @<tag> ambiguity (sql vs relations)" {
         assert r2.code == 0i32
         let fp2 = extract_json_str_field(r2.stdout, "query_fingerprint") ?? ""
         assert fp2.len() > 0u64
-        assert fp1 != fp2
+        std.r#test.assert_ne("fp1", fp1, fp2)
 
         let ramb = run_bin(["history", "show", "@before", "--db", db.clone()])?
         assert ramb.code == 2i32
-        assert std.text.contains(ramb.stderr, "#1")
-        assert std.text.contains(ramb.stderr, "#2")
-        assert std.text.contains(ramb.stderr, fp1)
-        assert std.text.contains(ramb.stderr, fp2)
-        assert std.text.contains(ramb.stderr, "sql")
-        assert std.text.contains(ramb.stderr, "relations")
-        assert std.text.contains(ramb.stderr, "--fp")
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, "#1")
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, "#2")
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, fp1)
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, fp2)
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, "sql")
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, "relations")
+        std.r#test.assert_contains("ramb.stderr", ramb.stderr, "--fp")
 
         let rq1 = run_bin(["history", "show", "@${fp1}:before", "--db", db.clone(), "--format", "json"])?
         assert rq1.code == 0i32
@@ -405,7 +405,7 @@ test "int A6: --max-db-mb live_bytes, >16 MiB save reclaim, prune --include-tagg
         assert r3.code == 0i32
         let rl1 = run_bin(["history", "list", "--format", "json", "--db", db1.clone()])?
         assert rl1.code == 0i32
-        assert std.text.contains(rl1.stdout, "\"keepme\"")
+        std.r#test.assert_contains("rl1.stdout", rl1.stdout, "\"keepme\"")
         let doc1 = std.json.Doc.parse(rl1.stdout)?
         assert doc1.root().is_array()
         assert doc1.root().len() == 2u64
@@ -435,7 +435,7 @@ test "int A6: --max-db-mb live_bytes, >16 MiB save reclaim, prune --include-tagg
         assert rtag2.code == 0i32
         let rtag3 = run_bin(["analyze", p450.clone(), "--save", "--tag", "t3", "--max-db-mb", "1", "--db", db1.clone(), "--format", "json"])?
         assert rtag3.code == 0i32
-        assert std.text.contains(rtag3.stderr, "prune --include-tagged")
+        std.r#test.assert_contains("rtag3.stderr", rtag3.stderr, "prune --include-tagged")
 
         let before_prune = store_bytes(db1)
         let rprune = run_bin(["history", "prune", "--keep", "0", "--include-tagged", "--db", db1.clone()])?
@@ -466,8 +466,8 @@ test "int A7: --save --redact-all rejected; --save --redact scrubs literals" {
         let rshow = run_bin(["history", "show", "#1", "--format", "json", "--db", db.clone()])?
         assert rshow.code == 0i32
         assert_valid_json(rshow.stdout)
-        assert std.text.contains(rshow.stdout, "***")
-        assert std.text.contains(rshow.stdout, "<N>")
+        std.r#test.assert_contains("rshow.stdout", rshow.stdout, "***")
+        std.r#test.assert_contains("rshow.stdout", rshow.stdout, "<N>")
     }
 }
 
@@ -504,51 +504,51 @@ test "int B1-B3: mock psql argv, DATABASE_URL password isolation, and stdin wrap
         let args1 = std.sys.Fs.read_text("${out_dir}/args")?
         let env1 = std.sys.Fs.read_text("${out_dir}/env")?
         assert !std.text.contains(args1, "\n-d\n") && !std.text.starts_with(args1, "-d\n")
-        assert std.text.contains(args1, "--no-psqlrc")
-        assert std.text.contains(args1, "-X")
-        assert std.text.contains(args1, "-w")
-        assert std.text.contains(args1, "-A")
-        assert std.text.contains(args1, "-t")
-        assert std.text.contains(args1, "-q")
-        assert std.text.contains(args1, "-v")
-        assert std.text.contains(args1, "ON_ERROR_STOP=1")
-        assert std.text.contains(args1, "-f")
-        assert std.text.contains(env1, "CT=10")
-        assert std.text.contains(env1, "ENC=UTF8")
+        std.r#test.assert_contains("args1", args1, "--no-psqlrc")
+        std.r#test.assert_contains("args1", args1, "-X")
+        std.r#test.assert_contains("args1", args1, "-w")
+        std.r#test.assert_contains("args1", args1, "-A")
+        std.r#test.assert_contains("args1", args1, "-t")
+        std.r#test.assert_contains("args1", args1, "-q")
+        std.r#test.assert_contains("args1", args1, "-v")
+        std.r#test.assert_contains("args1", args1, "ON_ERROR_STOP=1")
+        std.r#test.assert_contains("args1", args1, "-f")
+        std.r#test.assert_contains("env1", env1, "CT=10")
+        std.r#test.assert_contains("env1", env1, "ENC=UTF8")
 
         // B2: DATABASE_URL fallback without and with password
         let p2 = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", "postgres://u@h/db")])
         let r2 = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p2)?
         assert r2.code == 0i32
         let args2 = std.sys.Fs.read_text("${out_dir}/args")?
-        assert std.text.contains(args2, "-d\npostgres://u@h/db")
+        std.r#test.assert_contains("args2", args2, "-d\npostgres://u@h/db")
 
         let p3 = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", "postgres://u:Secret@h/db")])
         let r3 = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p3)?
         assert r3.code == 0i32
         let args3 = std.sys.Fs.read_text("${out_dir}/args")?
         let env3 = std.sys.Fs.read_text("${out_dir}/env")?
-        assert std.text.contains(args3, "postgres://u@h/db")
+        std.r#test.assert_contains("args3", args3, "postgres://u@h/db")
         assert !std.text.contains(args3, "Secret")
-        assert std.text.contains(env3, "PW=Secret")
+        std.r#test.assert_contains("env3", env3, "PW=Secret")
 
         // B3: exact stdin wrapper with trailing comment (no semicolon)
         let p4 = patch_with_path(bin_dir, out_dir, [])
         let r4 = run_bin_env(["run", "--sql", "SELECT 1 -- trailing comment", "--format", "json"], p4)?
         assert r4.code == 0i32
         let in4 = std.sys.Fs.read_text("${out_dir}/stdin")?
-        assert std.text.contains(in4, "BEGIN TRANSACTION READ ONLY;")
-        assert std.text.contains(in4, "SET LOCAL statement_timeout = 30000;")
-        assert std.text.contains(in4, "SET LOCAL lock_timeout = 5000;")
-        assert std.text.contains(in4, "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)")
-        assert std.text.contains(in4, "SELECT 1 -- trailing comment\n;\nROLLBACK;\n")
+        std.r#test.assert_contains("in4", in4, "BEGIN TRANSACTION READ ONLY;")
+        std.r#test.assert_contains("in4", in4, "SET LOCAL statement_timeout = 30000;")
+        std.r#test.assert_contains("in4", in4, "SET LOCAL lock_timeout = 5000;")
+        std.r#test.assert_contains("in4", in4, "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)")
+        std.r#test.assert_contains("in4", in4, "SELECT 1 -- trailing comment\n;\nROLLBACK;\n")
 
         // B3b: trailing semicolon + comment stripped cleanly
         let p5 = patch_with_path(bin_dir, out_dir, [])
         let r5 = run_bin_env(["run", "--sql", "SELECT 1; -- stripped", "--format", "json"], p5)?
         assert r5.code == 0i32
         let in5 = std.sys.Fs.read_text("${out_dir}/stdin")?
-        assert std.text.contains(in5, "SELECT 1\n;\nROLLBACK;\n")
+        std.r#test.assert_contains("in5", in5, "SELECT 1\n;\nROLLBACK;\n")
     }
 }
 
@@ -588,11 +588,11 @@ cat tests/fixtures/01_simple_seq_vs_idx.json
         let p_ok = patch_with_path(bin_dir, out_dir, [])
         let r_ok = run_bin_env(["run", "--sql", "DELETE FROM orders WHERE id = 1", "--allow-dml", "--format", "json"], p_ok)?
         assert r_ok.code == 0i32
-        assert std.text.contains(r_ok.stderr, "WARNING: --allow-dml")
+        std.r#test.assert_contains("r_ok.stderr", r_ok.stderr, "WARNING: --allow-dml")
         let in_ok = std.sys.Fs.read_text("${out_dir}/stdin")?
         assert std.text.starts_with(in_ok, "BEGIN;\n")
         assert !std.text.contains(in_ok, "READ ONLY")
-        assert std.text.contains(in_ok, "\nROLLBACK;\n")
+        std.r#test.assert_contains("in_ok", in_ok, "\nROLLBACK;\n")
     }
 }
 
@@ -666,7 +666,7 @@ print("OK")
             std.sys.Stdio.eprintln("B6 stderr: ${r.stderr}")
         }
         assert r.code == 0i32
-        assert std.text.contains(r.stdout, "OK")
+        std.r#test.assert_contains("r.stdout", r.stdout, "OK")
     }
 }
 
@@ -683,9 +683,9 @@ test "int B7: password scrubber redacts psql stderr" {
 
         let p = patch_with_path(bin_dir, out_dir, [])
         let r = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p)?
-        assert r.code != 0i32
-        assert std.text.contains(r.stderr, "postgres://admin:***@db.internal:5432/prod")
-        assert std.text.contains(r.stderr, "password=***")
+        std.r#test.assert_ne("r.code", r.code, 0i32)
+        std.r#test.assert_contains("r.stderr", r.stderr, "postgres://admin:***@db.internal:5432/prod")
+        std.r#test.assert_contains("r.stderr", r.stderr, "password=***")
         assert !std.text.contains(r.stderr, "SuperSecret123")
         assert !std.text.contains(r.stderr, "MyPass999")
         assert !std.text.contains(r.stderr, "QuotedPass")
@@ -717,7 +717,7 @@ exit 0
         assert r.code == 0i32
         let opened_path = std.sys.Fs.read_text("${out_dir}/opened_path")?
         assert opened_path.len() > 0u64
-        assert std.text.contains(r.stderr, "opened ${opened_path}")
+        std.r#test.assert_contains("r.stderr", r.stderr, "opened ${opened_path}")
         assert mode_of(opened_path) == .Some(0o600u16)
 
         let html = std.sys.Fs.read_text(opened_path)?
@@ -750,11 +750,11 @@ test "int C3: HTML XSS golden escaping inside <script id=pgclot-data>" {
         assert !std.text.contains(data, "&")
         assert !std.text.contains(data, s2028)
         assert !std.text.contains(data, s2029)
-        assert std.text.contains(data, "\\u003c")
-        assert std.text.contains(data, "\\u003e")
-        assert std.text.contains(data, "\\u0026")
-        assert std.text.contains(data, "\\u2028")
-        assert std.text.contains(data, "\\u2029")
+        std.r#test.assert_contains("data", data, "\\u003c")
+        std.r#test.assert_contains("data", data, "\\u003e")
+        std.r#test.assert_contains("data", data, "\\u0026")
+        std.r#test.assert_contains("data", data, "\\u2028")
+        std.r#test.assert_contains("data", data, "\\u2029")
         assert_valid_json(data)
     }
 }
@@ -774,12 +774,12 @@ test "int D1-D3: input size (16/64 MiB), depth (>128), and node count (>20000) l
         assert rgen.code == 0i32
         let r17 = run_bin(["analyze", big])?
         assert r17.code == 2i32
-        assert std.text.contains(r17.stderr, "--max-input-mb")
+        std.r#test.assert_contains("r17.stderr", r17.stderr, "--max-input-mb")
 
         // --max-input-mb 65 rejected
         let r65 = run_bin(["analyze", "tests/fixtures/01_simple_seq_vs_idx.json", "--max-input-mb", "65"])?
         assert r65.code == 2i32
-        assert std.text.contains(r65.stderr, "--max-input-mb")
+        std.r#test.assert_contains("r65.stderr", r65.stderr, "--max-input-mb")
 
         // Depth 130 (> 128)
         let d130 = "${t.path()}/d130.json"
@@ -787,7 +787,7 @@ test "int D1-D3: input size (16/64 MiB), depth (>128), and node count (>20000) l
         assert rdg.code == 0i32
         let rd = run_bin(["analyze", d130])?
         assert rd.code == 2i32
-        assert std.text.contains(rd.stderr, "depth limit exceeded")
+        std.r#test.assert_contains("rd.stderr", rd.stderr, "depth limit exceeded")
 
         // 20 001 nodes (> 20 000)
         let n20k = "${t.path()}/n20001.json"
@@ -795,7 +795,7 @@ test "int D1-D3: input size (16/64 MiB), depth (>128), and node count (>20000) l
         assert rng.code == 0i32
         let rn = run_bin(["analyze", n20k])?
         assert rn.code == 2i32
-        assert std.text.contains(rn.stderr, "node limit exceeded")
+        std.r#test.assert_contains("rn.stderr", rn.stderr, "node limit exceeded")
     }
 }
 
@@ -804,7 +804,7 @@ test "int D4-D5: plain-text EXPLAIN and psql-wrapped JSON accepted, garbage reje
         let rplain = run_bin(["analyze", "tests/fixtures/10b_plain_text_rejected.txt", "--format", "json"])?
         assert rplain.code == 0i32
         assert_valid_json(rplain.stdout)
-        assert std.text.contains(rplain.stdout, "\"input_format\":\"text\"")
+        std.r#test.assert_contains("rplain.stdout", rplain.stdout, "\"input_format\":\"text\"")
 
         let t = std.r#test.TempDir.with_prefix("pgclot-d4-bad-")?
         defer t.close_quiet()
@@ -812,7 +812,7 @@ test "int D4-D5: plain-text EXPLAIN and psql-wrapped JSON accepted, garbage reje
         std.sys.Fs.write(bad, std.bytes.of_str("just some random text\nnot a plan\n"))?
         let rbad = run_bin(["analyze", bad])?
         assert rbad.code == 2i32
-        assert std.text.contains(rbad.stderr, "invalid input")
+        std.r#test.assert_contains("rbad.stderr", rbad.stderr, "invalid input")
 
         let rwrap = run_bin(["analyze", "tests/fixtures/10_psql_wrapped_json.txt", "--format", "json"])?
         assert rwrap.code == 0i32
@@ -832,13 +832,13 @@ test "int D6: diff --ci on 11_diff_pairs corpus" {
         assert r_sp_ctrl.code == 0i32
         let r_sp_fail = run_bin(["diff", "tests/fixtures/11_diff_pairs/04_spill_regression_a.json", "tests/fixtures/11_diff_pairs/04_spill_regression_b.json", "--ci", "--fail-on-spill", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
         assert r_sp_fail.code == 1i32
-        assert std.text.contains(r_sp_fail.stderr, "fail-on-spill")
+        std.r#test.assert_contains("r_sp_fail.stderr", r_sp_fail.stderr, "fail-on-spill")
 
         let r_cr_ctrl = run_bin(["diff", "tests/fixtures/11_diff_pairs/05_warn_to_critical_a.json", "tests/fixtures/11_diff_pairs/05_warn_to_critical_b.json", "--ci", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
         assert r_cr_ctrl.code == 0i32
         let r_cr_fail = run_bin(["diff", "tests/fixtures/11_diff_pairs/05_warn_to_critical_a.json", "tests/fixtures/11_diff_pairs/05_warn_to_critical_b.json", "--ci", "--fail-on-critical", "--max-time-regression", "100000", "--max-buffer-regression", "100000"])?
         assert r_cr_fail.code == 1i32
-        assert std.text.contains(r_cr_fail.stderr, "fail-on-critical")
+        std.r#test.assert_contains("r_cr_fail.stderr", r_cr_fail.stderr, "fail-on-critical")
 
         let r_est_bad = run_bin(["diff", "tests/fixtures/02_estimate_only.json", "tests/fixtures/02_estimate_only.json", "--ci", "--fail-on-spill"])?
         assert r_est_bad.code == 2i32
@@ -1022,7 +1022,7 @@ print("OK")
             std.sys.Stdio.eprintln("PTY smoke stderr: ${r.stderr}")
         }
         assert r.code == 0i32
-        assert std.text.contains(r.stdout, "OK")
+        std.r#test.assert_contains("r.stdout", r.stdout, "OK")
     }
 }
 
@@ -1040,18 +1040,18 @@ test "int F1: shorthand [FILE], --help/--version, history save/diff, export, --o
         // pgclot [FILE] shorthand (piped stdout -> table report)
         let rshort = run_bin(["tests/fixtures/01_simple_seq_vs_idx.json"])?
         assert rshort.code == 0i32
-        assert std.text.contains(rshort.stdout, "Seq Scan")
+        std.r#test.assert_contains("rshort.stdout", rshort.stdout, "Seq Scan")
 
         // --help, --version, history --version
         let rhelp = run_bin(["--help"])?
         assert rhelp.code == 0i32
-        assert std.text.contains(rhelp.stdout, "analyze")
+        std.r#test.assert_contains("rhelp.stdout", rhelp.stdout, "analyze")
         let rver = run_bin(["--version"])?
         assert rver.code == 0i32
-        assert std.text.contains(rver.stdout, "pgclot 2.0.1")
+        std.r#test.assert_contains("rver.stdout", rver.stdout, "pgclot 2.0.1")
         let rhver = run_bin(["history", "--version"])?
         assert rhver.code == 0i32
-        assert std.text.contains(rhver.stdout, "pgclot 2.0.1")
+        std.r#test.assert_contains("rhver.stdout", rhver.stdout, "pgclot 2.0.1")
 
         // history save + history diff
         let rs1 = run_bin(["history", "save", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "--tag", "before", "--db", db.clone()])?
@@ -1061,26 +1061,26 @@ test "int F1: shorthand [FILE], --help/--version, history save/diff, export, --o
         let rhd = run_bin(["history", "diff", "#1", "#2", "--db", db.clone(), "--format", "json"])?
         assert rhd.code == 0i32
         assert_valid_json(rhd.stdout)
-        assert std.text.contains(rhd.stdout, "\"verdict\"")
+        std.r#test.assert_contains("rhd.stdout", rhd.stdout, "\"verdict\"")
 
         // export + --out
         let rexp = run_bin(["export", "#1", "--db", db, "--format", "md", "--out", out_md.clone()])?
         assert rexp.code == 0i32
         assert mode_of(out_md) == .Some(0o600u16)
         let md_text = std.sys.Fs.read_text(out_md)?
-        assert std.text.contains(md_text, "Seq Scan")
+        std.r#test.assert_contains("md_text", md_text, "Seq Scan")
 
         // diff --redact-all emits "redacted":true in JSON and HTML export
         let rdj = run_bin(["diff", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json", "--redact-all", "--format", "json"])?
         assert rdj.code == 0i32
         assert_valid_json(rdj.stdout)
-        assert std.text.contains(rdj.stdout, "\"redacted\":true")
+        std.r#test.assert_contains("rdj.stdout", rdj.stdout, "\"redacted\":true")
         assert !std.text.contains(rdj.stdout, "orders")
 
         let rdh = run_bin(["diff", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "tests/fixtures/11_diff_pairs/01_seq_to_idx_b.json", "--redact-all", "--format", "html"])?
         assert rdh.code == 0i32
         let hdata = data_section(rdh.stdout)
-        assert std.text.contains(hdata, "\"redacted\":true")
+        std.r#test.assert_contains("hdata", hdata, "\"redacted\":true")
     }
 }
 
@@ -1100,7 +1100,7 @@ test "int F2: history list ANSI sanitization and 16-char FP copy-paste into @<fp
         assert rlist.code == 0i32
         assert !std.text.contains(rlist.stdout, "\x1b")
         assert !std.text.contains(rlist.stdout, "\n#99 fake")
-        assert std.text.contains(rlist.stdout, fp)
+        std.r#test.assert_contains("rlist.stdout", rlist.stdout, fp)
 
         // Exact 16-char FP and unambiguous 12-char prefix both resolve @<fp>:<tag>
         let rfull = run_bin(["history", "show", "@${fp}:v1", "--db", db.clone(), "--format", "json"])?
@@ -1187,7 +1187,7 @@ test "int F3: E2E regressions for CRIT-1/2/3/4/5/6 against ./pgclot" {
         let rc5 = run_bin(["diff", f_c5a.clone(), f_c5b.clone(), "--format", "json"])?
         assert rc5.code == 0i32
         assert_valid_json(rc5.stdout)
-        assert std.text.contains(rc5.stdout, "\"operator_changed\"")
+        std.r#test.assert_contains("rc5.stdout", rc5.stdout, "\"operator_changed\"")
         assert !std.text.contains(rc5.stdout, "\"shape_changes\":[]")
         let rc5_ci = run_bin(["diff", f_c5a, f_c5b, "--ci", "--fail-on-shape-change"])?
         assert rc5_ci.code == 1i32
@@ -1208,7 +1208,7 @@ test "int F4: E2E regressions for HIGH-1/5/10 against ./pgclot" {
         let p_ssl = patch_with_path(bin_dir, out_dir, [("DATABASE_URL", "postgres://u@h/db?sslpassword=TOPSECRET")])
         let r_ssl = run_bin_env(["run", "--sql", "SELECT 1", "--format", "json"], p_ssl)?
         assert r_ssl.code == 2i32
-        assert std.text.contains(r_ssl.stderr, "sslpassword")
+        std.r#test.assert_contains("r_ssl.stderr", r_ssl.stderr, "sslpassword")
         assert mode_of("${out_dir}/args").is_none()
 
         // HIGH-1b: leading-whitespace DATABASE_URL still strips password from psql argv
@@ -1218,7 +1218,7 @@ test "int F4: E2E regressions for HIGH-1/5/10 against ./pgclot" {
         let args_ws = std.sys.Fs.read_text("${out_dir}/args")?
         let env_ws = std.sys.Fs.read_text("${out_dir}/env")?
         assert !std.text.contains(args_ws, "Secret")
-        assert std.text.contains(env_ws, "PW=Secret")
+        std.r#test.assert_contains("env_ws", env_ws, "PW=Secret")
 
         // HIGH-5: SELECT ... INTO and WITH ... SELECT ... INTO blocked even with --allow-dml
         let out_dir2 = "${t.path()}/out2"
@@ -1238,8 +1238,8 @@ test "int F4: E2E regressions for HIGH-1/5/10 against ./pgclot" {
         let r_ae = run_bin(["analyze", f_ae, "--format", "json"])?
         assert r_ae.code == 0i32
         assert_valid_json(r_ae.stdout)
-        assert std.text.contains(r_ae.stdout, "\"input_format\":\"json\"")
-        assert std.text.contains(r_ae.stdout, "\"Result\"")
+        std.r#test.assert_contains("r_ae.stdout", r_ae.stdout, "\"input_format\":\"json\"")
+        std.r#test.assert_contains("r_ae.stdout", r_ae.stdout, "\"Result\"")
     }
 }
 
@@ -1259,7 +1259,7 @@ test "int F5: E2E regressions for review Blockers #1-#5 against ./pgclot" {
         let rb1 = run_bin(["analyze", f_b1, "--redact-all", "--format", "json"])?
         assert rb1.code == 0i32
         assert_valid_json(rb1.stdout)
-        assert std.text.contains(rb1.stdout, "/* *** */")
+        std.r#test.assert_contains("rb1.stdout", rb1.stdout, "/* *** */")
         assert !std.text.contains(rb1.stdout, "SECRET_TOKEN")
         assert !std.text.contains(rb1.stdout, "hunter2")
 
@@ -1295,9 +1295,9 @@ Execution Time: 1.500 ms
             .Some(v) => v.as_f64() ?? 999.0,
             .None => 999.0,
         }
-        assert hit_b2 != 999u64
+        std.r#test.assert_ne("hit_b2", hit_b2, 999u64)
         assert hit_b2 == 7u64
-        assert exec_b2 != 999.0
+        std.r#test.assert_ne("exec_b2", exec_b2, 999.0)
         assert exec_b2 > 1.4 && exec_b2 < 1.6
 
         let raw_b2 = std.sys.Fs.read_text("${db}/blobs/1.plan")?
@@ -1355,7 +1355,7 @@ Execution Time: 1.234 ms
             let args = std.sys.Fs.read_text("${out_dir}/args")?
             let env = std.sys.Fs.read_text("${out_dir}/env")?
             assert !std.text.contains(args, secret)
-            assert std.text.contains(env, "PW=${secret}\n")
+            std.r#test.assert_contains("env", env, "PW=${secret}\n")
             i += 1
         }
 
@@ -1370,7 +1370,7 @@ Execution Time: 1.234 ms
             let p = patch_with_path(bin_dir, reject_out, [])
             let r = run_bin_env(["run", "--dsn", dsn.clone(), "--sql", "SELECT 1", "--format", "json"], p)?
             assert r.code == 2i32
-            assert std.text.contains(r.stderr, "sslpassword")
+            std.r#test.assert_contains("r.stderr", r.stderr, "sslpassword")
             assert !std.text.contains(r.stderr, secret)
             assert mode_of("${reject_out}/args").is_none()
             j += 1
@@ -1383,7 +1383,7 @@ Execution Time: 1.234 ms
         write_file_mode("${err_bin}/psql", err_stub, 0o755u32)?
         let p_err = patch_with_path(err_bin, out_dir, [])
         let r_err = run_bin_env(["run", "--dsn", "postgres://u@h/db", "--sql", "SELECT 1", "--format", "json"], p_err)?
-        assert r_err.code != 0i32
+        std.r#test.assert_ne("r_err.code", r_err.code, 0i32)
         assert !std.text.contains(r_err.stderr, "pa#ss")
         assert !std.text.contains(r_err.stderr, "SECRET70")
         assert !std.text.contains(r_err.stderr, "SECRET73")
@@ -1393,7 +1393,7 @@ Execution Time: 1.234 ms
         let p_b5 = patch_with_path(bin_dir, reject_out, [])
         let r_b5 = run_bin_env(["run", "--dsn", "postgres://u@h/db", "--sql", "SELECT U&'\\''\n\\! id\n-- '"], p_b5)?
         assert r_b5.code == 2i32
-        assert std.text.contains(r_b5.stderr, "invalid SQL")
+        std.r#test.assert_contains("r_b5.stderr", r_b5.stderr, "invalid SQL")
         assert mode_of("${reject_out}/args").is_none()
     }
 }
@@ -1427,6 +1427,6 @@ print("OK")
             std.sys.Stdio.eprintln("sigpipe stderr: ${r.stderr}")
         }
         assert r.code == 0i32
-        assert std.text.contains(r.stdout, "OK")
+        std.r#test.assert_contains("r.stdout", r.stdout, "OK")
     }
 }

@@ -7,7 +7,6 @@ namespace pgclot.adapters.ci_gate
 
 pub const ESTIMATE_WARNING: str = "estimate-only diff; gating on root_total_cost"
 
-@derive(Copy)
 pub struct CiGateConfig {
     pub enabled: bool,
     pub max_time_regression: Option<f64> = .None,

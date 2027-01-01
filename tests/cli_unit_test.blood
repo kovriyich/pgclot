@@ -95,7 +95,7 @@ test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP,
     let rows: Vec<pgclot.adapters.store_ops.RunSummaryRow> = [mk_row(1i64, fp, evil_label, [evil_tag], 2i64)]
 
     let plain = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
-    assert plain.contains(fp)
+    std.r#test.assert_contains("plain", plain, fp)
     assert !plain.contains("\x1b")
     assert !plain.contains("\r")
     assert !plain.contains(c1)
@@ -108,7 +108,7 @@ test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP,
         i += 1u64
     }
     assert nl == 2u64
-    assert plain.contains("okSPOOF #99 fake é")
+    std.r#test.assert_contains("plain", plain, "okSPOOF #99 fake é")
 
     let ascii_out = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
     let j = 0u64
@@ -118,8 +118,8 @@ test "render_runs_table strips ANSI/newlines/C1 controls, shows full 16-char FP,
     }
 
     let colored = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: false })
-    assert colored.contains("\x1b[1m")
-    assert colored.contains("\x1b[31m")
+    std.r#test.assert_contains("colored", colored, "\x1b[1m")
+    std.r#test.assert_contains("colored", colored, "\x1b[31m")
 }
 
 test "render_runs_table truncates long multi-byte tags by characters, not bytes (Package A)" {
@@ -128,7 +128,7 @@ test "render_runs_table truncates long multi-byte tags by characters, not bytes 
         mk_row(1i64, "946a90069b34a80b", "label", [long_tag], 0i64),
     ]
     let out = pgclot.adapters.cli_commands.render_runs_table(rows, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
-    assert out.contains("aтег-из-кириллиц...")
+    std.r#test.assert_contains("out", out, "aтег-из-кириллиц...")
     assert !out.contains("длинный")
 
     let exact = "тег-из-кириллицы-xx"
@@ -136,7 +136,7 @@ test "render_runs_table truncates long multi-byte tags by characters, not bytes 
         mk_row(2i64, "946a90069b34a80b", "label", [exact.clone()], 0i64),
     ]
     let out2 = pgclot.adapters.cli_commands.render_runs_table(rows2, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
-    assert out2.contains(exact)
+    std.r#test.assert_contains("out2", out2, exact)
 }
 
 test "detect_git_rev_from handles loose refs, detached HEAD, worktree .git files, and packed-refs (Medium #11)" {
@@ -208,7 +208,7 @@ cat tests/fixtures/01_simple_seq_vs_idx.json
             assert exit_code(pgclot.adapters.cli.run(["run", "--file", sql_file, "--format", "json", "--out", out_json.clone()])) == 0u8
         }
         let plan_json = std.sys.Fs.read_text(out_json)?
-        assert plan_json.contains("\"pg_version\":\"17.1\"")
+        std.r#test.assert_contains("plan_json", plan_json, "\"pg_version\":\"17.1\"")
     }
 }
 
@@ -231,7 +231,8 @@ test "exec_run rejects DATABASE_URL sslpassword in preflight before ALLOW_DML_WA
         provide { std.sys.Env.Overlay(p1), std.sys.Stdio.Capture } {
             assert exit_code(pgclot.adapters.cli.run(["run", "--allow-dml", "--sql", "DELETE FROM orders WHERE id = 1"])) == 2u8
             let err = std.sys.Stdio.Capture.stderr_text()?
-            assert err.contains("sslpassword") && err.contains("PGSERVICE")
+            std.r#test.assert_contains("err", err, "sslpassword")
+            std.r#test.assert_contains("err", err, "PGSERVICE")
             assert !err.contains("WARNING: --allow-dml")
             assert !err.contains("psql executable not found")
         }
@@ -244,7 +245,8 @@ test "exec_run rejects DATABASE_URL sslpassword in preflight before ALLOW_DML_WA
         provide { std.sys.Env.Overlay(p2), std.sys.Stdio.Capture } {
             assert exit_code(pgclot.adapters.cli.run(["run", "--allow-dml", "--sql", "DELETE FROM orders WHERE id = 1"])) == 2u8
             let err = std.sys.Stdio.Capture.stderr_text()?
-            assert err.contains("sslpassword") && err.contains("PGSERVICE")
+            std.r#test.assert_contains("err", err, "sslpassword")
+            std.r#test.assert_contains("err", err, "PGSERVICE")
             assert !err.contains("WARNING: --allow-dml")
         }
         assert !std.sys.Fs.exists(marker)?

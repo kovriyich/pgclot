@@ -1,14 +1,5 @@
 namespace pgclot_core_metrics_time_test
 
-priv fn approx(a: f64, b: f64) -> bool {
-    let d = a - b
-    if d < 0.0 {
-        -d < 0.000001
-    } else {
-        d < 0.000001
-    }
-}
-
 priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     std.sys.Fs.read_text("tests/fixtures/${name}")?
 }
@@ -76,16 +67,16 @@ test "parallel gather with leader participation" {
         let n = t.nodes[2]
         assert t.links[2].parallel_workers_ctx == 2u32
         assert n.effective_participants() == 3u32
-        assert approx(n.time.worker_cpu_ms, 36.0)
-        assert approx(n.time.inclusive_ms, 12.0)
+        std.r#test.assert_close("n.time.worker_cpu_ms", n.time.worker_cpu_ms, 36.0, 0.000001)
+        std.r#test.assert_close("n.time.inclusive_ms", n.time.inclusive_ms, 12.0, 0.000001)
         assert n.max_worker_ms().is_some()
-        assert approx(n.max_worker_ms() ?? 0.0, 11.7)
+        std.r#test.assert_close("n.max_worker_ms() ?? 0.0", n.max_worker_ms() ?? 0.0, 11.7, 0.000001)
         assert t.links[1].parallel_workers_ctx == 0u32
         assert t.nodes[1].effective_participants() == 1u32
-        assert approx(t.nodes[1].time.exclusive_ms, 2.0)
-        assert approx(t.nodes[4].time.inclusive_ms, 4.0)
-        assert approx(t.nodes[3].time.exclusive_ms, 1.0)
-        assert approx(t.nodes[0].time.exclusive_ms, 0.5)
+        std.r#test.assert_close("t.nodes[1].time.exclusive_ms", t.nodes[1].time.exclusive_ms, 2.0, 0.000001)
+        std.r#test.assert_close("t.nodes[4].time.inclusive_ms", t.nodes[4].time.inclusive_ms, 4.0, 0.000001)
+        std.r#test.assert_close("t.nodes[3].time.exclusive_ms", t.nodes[3].time.exclusive_ms, 1.0, 0.000001)
+        std.r#test.assert_close("t.nodes[0].time.exclusive_ms", t.nodes[0].time.exclusive_ms, 0.5, 0.000001)
     }
 }
 
@@ -119,10 +110,10 @@ test "parallel edge cases from fixture" {
         assert t.links[2].parallel_workers_ctx == 0u32
         assert t.nodes[2].effective_participants() == 1u32
         assert t.nodes[4].effective_participants() == 2u32
-        assert approx(t.nodes[4].time.inclusive_ms, 5.0)
-        assert approx(t.nodes[4].time.exclusive_ms, 3.0)
+        std.r#test.assert_close("t.nodes[4].time.inclusive_ms", t.nodes[4].time.inclusive_ms, 5.0, 0.000001)
+        std.r#test.assert_close("t.nodes[4].time.exclusive_ms", t.nodes[4].time.exclusive_ms, 3.0, 0.000001)
         assert t.nodes[5].effective_participants() == 2u32
-        assert approx(t.nodes[5].time.inclusive_ms, 2.0)
+        std.r#test.assert_close("t.nodes[5].time.inclusive_ms", t.nodes[5].time.inclusive_ms, 2.0, 0.000001)
         assert t.nodes[7].effective_participants() == 1u32
     }
 }
@@ -141,10 +132,10 @@ test "single copy fallback and initplan under gather" {
     assert c.links[1].parallel_workers_ctx == 4u32
     assert c.links[2].parallel_workers_ctx == 0u32
     assert c.nodes[2].effective_participants() == 1u32
-    assert approx(c.nodes[2].time.inclusive_ms, 250.0)
+    std.r#test.assert_close("c.nodes[2].time.inclusive_ms", c.nodes[2].time.inclusive_ms, 250.0, 0.000001)
     assert c.links[3].parallel_workers_ctx == 0u32
     assert c.nodes[3].effective_participants() == 1u32
-    assert approx(c.nodes[3].time.inclusive_ms, 125.0)
+    std.r#test.assert_close("c.nodes[3].time.inclusive_ms", c.nodes[3].time.inclusive_ms, 125.0, 0.000001)
 }
 
 test "cpu subtraction inside gather" {
@@ -152,11 +143,11 @@ test "cpu subtraction inside gather" {
         let t = fixture_tree("05_nested_loop_and_parallel_nl.json")?
         assert contains_id(t.links[5].subtracted_child_ids, 6u32)
         assert t.nodes[5].effective_participants() == 3u32
-        assert approx(t.nodes[5].time.exclusive_ms, 6.0)
+        std.r#test.assert_close("t.nodes[5].time.exclusive_ms", t.nodes[5].time.exclusive_ms, 6.0, 0.000001)
         assert t.nodes[4].effective_participants() == 3u32
-        assert approx(t.nodes[4].time.exclusive_ms, 3.0)
-        assert approx(t.nodes[3].time.exclusive_ms, 6.0)
-        assert approx(t.nodes[1].time.exclusive_ms, 5.0)
+        std.r#test.assert_close("t.nodes[4].time.exclusive_ms", t.nodes[4].time.exclusive_ms, 3.0, 0.000001)
+        std.r#test.assert_close("t.nodes[3].time.exclusive_ms", t.nodes[3].time.exclusive_ms, 6.0, 0.000001)
+        std.r#test.assert_close("t.nodes[1].time.exclusive_ms", t.nodes[1].time.exclusive_ms, 5.0, 0.000001)
     }
 }
 
@@ -170,11 +161,11 @@ test "cte initplan is subtracted once in the first cte scan" {
         assert t.links[3].cte_subtract_def_id == .Some(1u32)
         assert t.links[4].cte_subtract_def_id == .None
         assert !contains_id(t.links[0].subtracted_child_ids, 1u32)
-        assert approx(t.nodes[0].time.exclusive_ms, 887.0)
-        assert approx(t.nodes[0].time.time_pct, 88.7)
-        assert approx(t.nodes[3].time.exclusive_ms, 2.0)
-        assert approx(t.nodes[4].time.exclusive_ms, 5.0)
-        assert approx(t.nodes[1].time.exclusive_ms, 10.0)
+        std.r#test.assert_close("t.nodes[0].time.exclusive_ms", t.nodes[0].time.exclusive_ms, 887.0, 0.000001)
+        std.r#test.assert_close("t.nodes[0].time.time_pct", t.nodes[0].time.time_pct, 88.7, 0.000001)
+        std.r#test.assert_close("t.nodes[3].time.exclusive_ms", t.nodes[3].time.exclusive_ms, 2.0, 0.000001)
+        std.r#test.assert_close("t.nodes[4].time.exclusive_ms", t.nodes[4].time.exclusive_ms, 5.0, 0.000001)
+        std.r#test.assert_close("t.nodes[1].time.exclusive_ms", t.nodes[1].time.exclusive_ms, 10.0, 0.000001)
     }
 }
 
@@ -185,13 +176,13 @@ test "scalar initplan attribution branches" {
         assert !contains_id(t.links[5].subtracted_child_ids, 6u32)
         // HIGH-8: scalar InitPlan 1 ($0) is subtracted from referencing descendant #8 (orders)
         assert contains_id(t.links[8].subtracted_child_ids, 6u32)
-        assert approx(t.nodes[8].time.exclusive_ms, 6.0)
+        std.r#test.assert_close("t.nodes[8].time.exclusive_ms", t.nodes[8].time.exclusive_ms, 6.0, 0.000001)
         assert t.nodes[7].attribution == .Some(.Exact)
         assert contains_id(t.links[5].subtracted_child_ids, 7u32)
-        assert approx(t.nodes[5].time.exclusive_ms, 1.0)
+        std.r#test.assert_close("t.nodes[5].time.exclusive_ms", t.nodes[5].time.exclusive_ms, 1.0, 0.000001)
         assert t.nodes[10].attribution == .Some(.Exact)
         assert contains_id(t.links[9].subtracted_child_ids, 10u32)
-        assert approx(t.nodes[9].time.exclusive_ms, 2.5)
+        std.r#test.assert_close("t.nodes[9].time.exclusive_ms", t.nodes[9].time.exclusive_ms, 2.5, 0.000001)
         assert t.nodes[12].attribution == .Some(.Unverified)
         assert !contains_id(t.links[11].subtracted_child_ids, 12u32)
         assert t.nodes[11].time.timing_clamped
@@ -248,22 +239,22 @@ test "timing clamped threshold" {
 
 test "row skew direction and factor" {
     let a = tree_of(r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":10,"Actual Total Time":1.0,"Actual Rows":100,"Actual Loops":1}}]"#)?
-    assert approx(a.nodes[0].rows.skew_factor ?? 0.0, 10.0)
+    std.r#test.assert_close("a.nodes[0].rows.skew_factor ?? 0.0", a.nodes[0].rows.skew_factor ?? 0.0, 10.0, 0.000001)
     assert a.nodes[0].rows.skew_dir == .Some(.Under)
     let b = tree_of(r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":100,"Actual Total Time":1.0,"Actual Rows":10,"Actual Loops":1}}]"#)?
-    assert approx(b.nodes[0].rows.skew_factor ?? 0.0, 10.0)
+    std.r#test.assert_close("b.nodes[0].rows.skew_factor ?? 0.0", b.nodes[0].rows.skew_factor ?? 0.0, 10.0, 0.000001)
     assert b.nodes[0].rows.skew_dir == .Some(.Over)
     let c = tree_of(r#"[{"Plan":{"Node Type":"Seq Scan","Plan Rows":0,"Actual Total Time":1.0,"Actual Rows":5,"Actual Loops":1}}]"#)?
-    assert approx(c.nodes[0].rows.skew_factor ?? 0.0, 5.0)
+    std.r#test.assert_close("c.nodes[0].rows.skew_factor ?? 0.0", c.nodes[0].rows.skew_factor ?? 0.0, 5.0, 0.000001)
     assert c.nodes[0].rows.skew_dir == .Some(.Under)
 }
 
 test "pg18 fractional rows scale by loops" {
     provide { std.sys.Host } {
         let t = fixture_tree("09_pg17_pg18_features.json")?
-        assert approx(t.nodes[0].rows.actual_total, 51.0)
+        std.r#test.assert_close("t.nodes[0].rows.actual_total", t.nodes[0].rows.actual_total, 51.0, 0.000001)
         let r = pgclot_core.metrics.compute_metrics(parse(read_fixture("09_pg17_pg18_features.json")?)?)
-        assert approx(r.summary.root_rows_actual, 51.0)
+        std.r#test.assert_close("r.summary.root_rows_actual", r.summary.root_rows_actual, 51.0, 0.000001)
     }
 }
 
@@ -271,7 +262,7 @@ test "participants saturate instead of trapping" {
     let a = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":4294967295,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":2}]}}]"#)?
     assert a.nodes[1].effective_participants() == 2u32
-    assert approx(a.nodes[1].time.inclusive_ms, 4.0)
+    std.r#test.assert_close("a.nodes[1].time.inclusive_ms", a.nodes[1].time.inclusive_ms, 4.0, 0.000001)
     let b = tree_of(r#"[{"Plan":{"Node Type":"Gather","Workers Launched":2,"Actual Total Time":5.0,"Actual Rows":1,"Actual Loops":1,"Plans":[
         {"Node Type":"Parallel Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Actual Total Time":4.0,"Actual Rows":1,"Actual Loops":5,
          "Workers":[{"Worker Number":0,"Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":18446744073709551615},{"Worker Number":1,"Actual Total Time":1.0,"Actual Rows":1,"Actual Loops":18446744073709551615}]}]}}]"#)?
@@ -289,9 +280,9 @@ test "self-shadowing cte body resolves to the outer definition" {
     assert t.nodes[4].cte_def_node_id() == .Some(3u32)
     assert t.links[3].cte_subtract_def_id == .Some(1u32)
     assert t.links[4].cte_subtract_def_id == .Some(3u32)
-    assert approx(t.nodes[3].time.exclusive_ms, 10.0)
-    assert approx(t.nodes[4].time.exclusive_ms, 20.0)
-    assert approx(t.nodes[2].time.exclusive_ms, 10.0)
+    std.r#test.assert_close("t.nodes[3].time.exclusive_ms", t.nodes[3].time.exclusive_ms, 10.0, 0.000001)
+    std.r#test.assert_close("t.nodes[4].time.exclusive_ms", t.nodes[4].time.exclusive_ms, 20.0, 0.000001)
+    std.r#test.assert_close("t.nodes[2].time.exclusive_ms", t.nodes[2].time.exclusive_ms, 10.0, 0.000001)
     assert t.cte_initplan_ids.len() == 2u64
     let r = pgclot_core.metrics.compute_metrics(parse(js)?)
     assert r.nodes[3].buffers_exclusive().shared_hit == 10u64
@@ -306,7 +297,7 @@ test "nested initplan subtrees are not descendants" {
                 {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Filter":"(b > $0)","Actual Total Time":0.5,"Actual Rows":1,"Actual Loops":1}]}]}]}}]"#)?
     assert contains_id(t.links[0].subtracted_child_ids, 1u32)
     assert t.nodes[1].attribution == .Some(.Exact)
-    assert approx(t.nodes[0].time.exclusive_ms, 5.0)
+    std.r#test.assert_close("t.nodes[0].time.exclusive_ms", t.nodes[0].time.exclusive_ms, 5.0, 0.000001)
 }
 
 test "never executed descendants do not block initplan subtraction" {
@@ -315,7 +306,7 @@ test "never executed descendants do not block initplan subtraction" {
         {"Node Type":"Seq Scan","Parent Relationship":"Outer","Relation Name":"t","Filter":"(b > $0)","Actual Total Time":0.0,"Actual Rows":0,"Actual Loops":0}]}}]"#)?
     assert contains_id(t.links[0].subtracted_child_ids, 1u32)
     assert t.nodes[1].attribution == .Some(.Exact)
-    assert approx(t.nodes[0].time.exclusive_ms, 10.0)
+    std.r#test.assert_close("t.nodes[0].time.exclusive_ms", t.nodes[0].time.exclusive_ms, 10.0, 0.000001)
 }
 
 test "HIGH-9: cte materialization attributed to inner CTE Scan that covers buffers and time" {
@@ -329,8 +320,8 @@ test "HIGH-9: cte materialization attributed to inner CTE Scan that covers buffe
     assert t.links[2].cte_subtract_def_id == .None
     assert t.links[4].cte_subtract_def_id == .Some(1u32)
     assert !t.nodes[2].time.timing_clamped
-    assert approx(t.nodes[2].time.exclusive_ms, 2.0)
-    assert approx(t.nodes[4].time.exclusive_ms, 5.0)
+    std.r#test.assert_close("t.nodes[2].time.exclusive_ms", t.nodes[2].time.exclusive_ms, 2.0, 0.000001)
+    std.r#test.assert_close("t.nodes[4].time.exclusive_ms", t.nodes[4].time.exclusive_ms, 5.0, 0.000001)
     let r = pgclot_core.metrics.compute_metrics(parse(js)?)
     assert r.nodes[2].buffers_exclusive().shared_read == 0u64
     assert r.nodes[4].buffers_exclusive().shared_read == 0u64
@@ -346,8 +337,8 @@ test "HIGH-9: cte materialization works without BUFFERS using inclusive time" {
     let t = tree_of(js)?
     assert t.links[2].cte_subtract_def_id == .None
     assert t.links[4].cte_subtract_def_id == .Some(1u32)
-    assert approx(t.nodes[2].time.exclusive_ms, 2.0)
-    assert approx(t.nodes[4].time.exclusive_ms, 5.0)
+    std.r#test.assert_close("t.nodes[2].time.exclusive_ms", t.nodes[2].time.exclusive_ms, 2.0, 0.000001)
+    std.r#test.assert_close("t.nodes[4].time.exclusive_ms", t.nodes[4].time.exclusive_ms, 5.0, 0.000001)
 }
 
 test "Low #7: cte subplan name strips trailing parenthesized suffix" {
@@ -357,7 +348,7 @@ test "Low #7: cte subplan name strips trailing parenthesized suffix" {
     let t = tree_of(js)?
     assert t.nodes[2].cte_def_node_id() == .Some(1u32)
     assert t.links[2].cte_subtract_def_id == .Some(1u32)
-    assert approx(t.nodes[2].time.exclusive_ms, 5.0)
+    std.r#test.assert_close("t.nodes[2].time.exclusive_ms", t.nodes[2].time.exclusive_ms, 5.0, 0.000001)
 }
 
 test "P2 #2: compute_metrics_from_flat handles empty and CSR-mismatched inputs without trapping" {

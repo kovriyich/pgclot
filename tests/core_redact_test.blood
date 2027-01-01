@@ -108,8 +108,8 @@ test "redact literals covers all 12 expression fields and fails closed" {
     assert_no_secrets_in_node_literals(red.nodes[1])
     // IN lists collapsed to single placeholder preserving ::type cast
     let rd0 = root.to_raw_details()
-    assert (rd0.index_cond ?? "").contains("IN (<N>)")
-    assert (rd0.hash_cond ?? "").contains("IN ('***'::text)")
+    std.r#test.assert_contains("rd0.index_cond ?? \"\"", (rd0.index_cond ?? ""), "IN (<N>)")
+    std.r#test.assert_contains("rd0.hash_cond ?? \"\"", (rd0.hash_cond ?? ""), "IN ('***'::text)")
     // Settings strict allowlist
     for kv in red.meta.settings {
         if kv.0 == "work_mem" { assert kv.1 == "16MB" }
@@ -156,10 +156,10 @@ test "redact_raw_json_literals handles psql wrapper, errors, settings and lossle
 
         let f09 = read_fixture("09_pg17_pg18_features.json")?
         let red09 = pgclot_core.redact_raw_json_for_save(f09, pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
-        assert red09.contains("-5093509354952238597")
-        assert red09.contains("\"work_mem\": \"16MB\"")
+        std.r#test.assert_contains("red09", red09, "-5093509354952238597")
+        std.r#test.assert_contains("red09", red09, "\"work_mem\": \"16MB\"")
         assert !red09.contains("(user_id = 42)")
-        assert red09.contains("(user_id = <N>)")
+        std.r#test.assert_contains("red09", red09, "(user_id = <N>)")
 
         let red12 = pgclot_core.redact_raw_json_for_save(sample_12_fields_json(), pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
         let doc12_ok = try {
@@ -170,8 +170,8 @@ test "redact_raw_json_literals handles psql wrapper, errors, settings and lossle
         assert !red12.contains("secret@mail.com")
         assert !red12.contains("billing-acme")
         assert !red12.contains("tenant_acme")
-        assert red12.contains("\"work_mem\":\"16MB\"")
-        assert red12.contains("\"enable_seqscan\":\"off\"")
+        std.r#test.assert_contains("red12", red12, "\"work_mem\":\"16MB\"")
+        std.r#test.assert_contains("red12", red12, "\"enable_seqscan\":\"off\"")
     }
 }
 
@@ -205,8 +205,8 @@ test "redact-all single pass hides all identifiers and preserves <N> and PG type
         assert !json.contains(bad)
     }
     // <N> is intact (not corrupted into <col_k>) and PG types preserved
-    assert json.contains("<N>")
-    assert json.contains("::character varying")
+    std.r#test.assert_contains("json", json, "<N>")
+    std.r#test.assert_contains("json", json, "::character varying")
     // CTE from Subplan Name was pseudonymized
     let sp1 = if red.nodes[1].details is .Some(db) { db.view().subplan_name ?? "" } else { "" }
     assert sp1.starts_with("CTE cte_")
@@ -238,9 +238,9 @@ test "diff redact-all uses joint A union B table on join reorder" {
     assert rd.diff.redacted
     assert rd.diff.node_diffs.any { d => d.match_kind == .JoinReordered }
     let j = pgclot_core.format_diff_json(rd.diff, .None)?
-    assert j.contains("\"redacted\":true")
+    std.r#test.assert_contains("j", j, "\"redacted\":true")
     let jb = pgclot_core.format_diff_json(rd.diff, .Some(600u64))?
-    assert jb.contains("\"redacted\":true")
+    std.r#test.assert_contains("jb", jb, "\"redacted\":true")
     assert !j.contains("orders")
     assert !j.contains("users")
     assert !j.contains("payments")
@@ -260,7 +260,7 @@ test "diff redact literals-only updates diff.plan_a_nodes and plan_b_nodes" {
     let rd = pgclot_core.diff_analyses_with_plans(pa, pb, req)
     assert rd.diff.redacted
     let j = pgclot_core.format_diff_json(rd.diff, .None)?
-    assert j.contains("\"redacted\":true")
+    std.r#test.assert_contains("j", j, "\"redacted\":true")
     assert rd.diff.a.ref_name == "@before-idx"
     assert rd.diff.b.ref_name == "@after-idx"
     assert_no_secrets_in_node_literals(rd.diff.plan_a_nodes[0])
@@ -277,9 +277,9 @@ test "review fix 1: redact_raw_json_literals redacts non-listed node keys and Qu
         true
     } catch { std.json.Bad { .. } => false }
     assert ok
-    assert out.contains("\"Node Type\":\"Foreign Scan\"")
-    assert out.contains("\"Relation Name\":\"remote_users\"")
-    assert out.contains("-5093509354952238597")
+    std.r#test.assert_contains("out", out, "\"Node Type\":\"Foreign Scan\"")
+    std.r#test.assert_contains("out", out, "\"Relation Name\":\"remote_users\"")
+    std.r#test.assert_contains("out", out, "-5093509354952238597")
     let leaks: Vec<str> = [
         "qt-secret@acme.test",
         "998877",
@@ -323,7 +323,7 @@ test "review fix 3: comments and glued numeric literals are redacted" {
     let s1 = pgclot_core.redact.redact_sql_literals("/* user='bob@acme.com' */ SELECT a FROM t -- tenant=acme-777")
     assert !s1.contains("bob@acme.com")
     assert !s1.contains("acme-777")
-    assert s1.contains("/* *** */")
+    std.r#test.assert_contains("s1", s1, "/* *** */")
     let s2 = pgclot_core.redact.redact_sql_literals("x = 1_234_567 AND y = 0x7FFF AND z = 0b1010")
     assert !s2.contains("234")
     assert !s2.contains("567")
@@ -346,12 +346,12 @@ test "review fix 5: redact-all keeps distinct catalog case for Orders vs orders"
     let raw = "[{\"Plan\":{\"Node Type\":\"Hash Join\",\"Join Type\":\"Inner\",\"Startup Cost\":0.0,\"Total Cost\":10.0,\"Plan Rows\":1.0,\"Plan Width\":8,\"Actual Total Time\":1.0,\"Actual Rows\":1.0,\"Actual Loops\":1,\"Hash Cond\":\"(\\\"Orders\\\".id = orders.id)\",\"Plans\":[{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"Orders\",\"Schema\":\"public\",\"Alias\":\"Orders\",\"Filter\":\"(\\\"Orders\\\".id = 1)\",\"Startup Cost\":0.0,\"Total Cost\":5.0,\"Plan Rows\":1.0,\"Plan Width\":4,\"Actual Total Time\":0.5,\"Actual Rows\":1.0,\"Actual Loops\":1},{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"orders\",\"Schema\":\"public\",\"Alias\":\"orders\",\"Filter\":\"(orders.id = 2)\",\"Startup Cost\":0.0,\"Total Cost\":5.0,\"Plan Rows\":1.0,\"Plan Width\":4,\"Actual Total Time\":0.5,\"Actual Rows\":1.0,\"Actual Loops\":1}]},\"Execution Time\":1.0}]"
     let plan = analyze_str(raw)?
     let red = pgclot_core.redact_analysis(move plan, .All)
-    assert red.nodes[1].relation != red.nodes[2].relation
+    std.r#test.assert_ne("red.nodes[1].relation", red.nodes[1].relation, red.nodes[2].relation)
     let t_upper = red.nodes[1].relation ?? ""
     let t_lower = red.nodes[2].relation ?? ""
     let hc0 = red.nodes[0].to_raw_details().hash_cond ?? ""
-    assert hc0.contains("${t_upper}.col_")
-    assert hc0.contains("${t_lower}.col_")
+    std.r#test.assert_contains("hc0", hc0, "${t_upper}.col_")
+    std.r#test.assert_contains("hc0", hc0, "${t_lower}.col_")
     assert !((red.nodes[1].filter ?? "").contains("col_0"))
 }
 
@@ -360,12 +360,12 @@ test "review fix 6: redact-all preserves pg_catalog.text and maps IN custom enum
     let plan = analyze_str(raw)?
     let red = pgclot_core.redact_analysis(move plan, .All)
     let flt = red.nodes[0].filter ?? ""
-    assert flt.contains("::pg_catalog.text")
+    std.r#test.assert_contains("flt", flt, "::pg_catalog.text")
     assert !flt.contains("::pg_catalog.col_")
     assert !flt.contains("my_custom_enum")
     assert !flt.contains("col_0")
     assert !flt.contains("name")
-    assert flt.contains("IN ('***'::col_")
+    std.r#test.assert_contains("flt", flt, "IN ('***'::col_")
 }
 
 test "CRIT-1, CRIT-2, CRIT-4, CRIT-6: UTF-8 settings, dollar quotes, -> continuation, and $$ multiline redaction" {
@@ -373,7 +373,7 @@ test "CRIT-1, CRIT-2, CRIT-4, CRIT-6: UTF-8 settings, dollar quotes, -> continua
     let utf8_plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\nSettings: application_name = 'приложение', work_mem = '16MB'"
     let red_utf8 = pgclot_core.redact_raw_input_for_save(utf8_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
     assert !red_utf8.contains("приложение")
-    assert red_utf8.contains("'16MB'")
+    std.r#test.assert_contains("red_utf8", red_utf8, "'16MB'")
 
     // CRIT-2: UTF-8 multibyte character inside tagged and untagged dollar quotes
     let dq_tagged = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (note = $$t$$€secret€$$t$$)"
@@ -384,14 +384,14 @@ test "CRIT-1, CRIT-2, CRIT-4, CRIT-6: UTF-8 settings, dollar quotes, -> continua
     let dq_untagged = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (note = $$$$\n    Buffers: sk-live-secret-12345\n    €\n    $$$$)\n  Buffers: shared hit=5"
     let red_dq2 = pgclot_core.redact_raw_input_for_save(dq_untagged, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
     assert !red_dq2.contains("sk-live-secret-12345")
-    assert red_dq2.contains("Buffers: shared hit=5")
+    std.r#test.assert_contains("red_dq2", red_dq2, "Buffers: shared hit=5")
 
     // CRIT-4: JSON operator `-> ` continuation line must be redacted, not treated as child node
     let arrow_plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (payload\n    -> 'secret_token_field' = 'sk-live-999')\n  ->  Seq Scan on child_t  (cost=0.00..5.00 rows=1 width=4)"
     let red_arrow = pgclot_core.redact_raw_input_for_save(arrow_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
     assert !red_arrow.contains("secret_token_field")
     assert !red_arrow.contains("sk-live-999")
-    assert red_arrow.contains("->  Seq Scan on child_t")
+    std.r#test.assert_contains("red_arrow", red_arrow, "->  Seq Scan on child_t")
 }
 
 test "CRIT-3: fail-closed Root JSON key allowlist redacts Query Parameters and unknown root keys" {
@@ -401,9 +401,9 @@ test "CRIT-3: fail-closed Root JSON key allowlist redacts Query Parameters and u
     assert !out.contains("42999")
     assert !out.contains("bob@acme.test")
     assert !out.contains("secret-val")
-    assert out.contains("$1 = '***', $2 = <N>")
-    assert out.contains("-5093509354952238597")
-    assert out.contains("\"Planning Time\":0.5")
+    std.r#test.assert_contains("out", out, "$1 = '***', $2 = <N>")
+    std.r#test.assert_contains("out", out, "-5093509354952238597")
+    std.r#test.assert_contains("out", out, "\"Planning Time\":0.5")
 }
 
 test "HIGH-4 & HIGH-12: context-scoped PG type/builtin allowlists and prefixed string/glued numbers" {
@@ -420,12 +420,12 @@ test "HIGH-4 & HIGH-12: context-scoped PG type/builtin allowlists and prefixed s
     assert !flt.contains("bits =")
     assert !flt.contains("hx =")
     // Syntactically valid PG builtins, typed literals, and CAST types MUST be preserved
-    assert flt.contains("DATE '***'")
-    assert flt.contains("INTERVAL '***'")
-    assert flt.contains("age(col_")
-    assert flt.contains("CAST(col_")
-    assert flt.contains("AS character varying(<N>)")
-    assert flt.contains("current_date")
+    std.r#test.assert_contains("flt", flt, "DATE '***'")
+    std.r#test.assert_contains("flt", flt, "INTERVAL '***'")
+    std.r#test.assert_contains("flt", flt, "age(col_")
+    std.r#test.assert_contains("flt", flt, "CAST(col_")
+    std.r#test.assert_contains("flt", flt, "AS character varying(<N>)")
+    std.r#test.assert_contains("flt", flt, "current_date")
     // Prefixed B'...' / X'...' redact to '***' without stray col_k prefix
     assert !flt.contains("col_'***'")
 
@@ -436,7 +436,7 @@ test "HIGH-4 & HIGH-12: context-scoped PG type/builtin allowlists and prefixed s
 test "Medium #1 & #7: Incremental Sort groups preserved in text redact; LiteralsOnly preserves label and tags" {
     let inc = "Incremental Sort  (cost=10.0..50.0 rows=100 width=16) (actual time=1.0..12.0 rows=100 loops=1)\n  Full-sort Groups: 10  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 32kB\n  Pre-sorted Groups: 5  Sort Methods: quicksort, external merge  Average Disk: 1024kB  Peak Disk: 4096kB"
     let red_inc = pgclot_core.redact_raw_input_for_save(inc, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
-    assert red_inc.contains("Peak Disk: 4096kB")
+    std.r#test.assert_contains("red_inc", red_inc, "Peak Disk: 4096kB")
 
     let opts = pgclot_core.AnalyzeOptions.default()
     opts.meta_overrides.label = .Some("bob's run")
@@ -460,14 +460,14 @@ test "Blocker #1, #2, #3 & P2 #1: dot-chain comment redaction, non-ASCII dollar 
     assert !flt_all.contains("s2")
     assert !flt_all.contains("users")
     assert !flt_all.contains("email")
-    assert flt_all.contains("/* *** */")
+    std.r#test.assert_contains("flt_all", flt_all, "/* *** */")
 
     let plan2 = analyze_str(raw)?
     let red_lit = pgclot_core.redact_analysis(move plan2, .LiteralsOnly)
     let flt_lit = red_lit.nodes[0].filter ?? ""
     assert !flt_lit.contains("SECRET_TOKEN")
     assert !flt_lit.contains("hunter2")
-    assert flt_lit.contains("/* *** */")
+    std.r#test.assert_contains("flt_lit", flt_lit, "/* *** */")
 
     // Blocker #2: non-ASCII dollar-quote tags ($é$, $тег$) stay inside quote state across lines
     let non_ascii_dq = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (note = $$é$$\n    Buffers: secret_password_12345\n    Execution Time: 9999.0 ms\n    $$é$$ AND body = $$тег$$\n    Buffers: secret_cyrillic_98765\n    $$тег$$)\n  Buffers: shared hit=5\nExecution Time: 2.0 ms"
@@ -475,17 +475,17 @@ test "Blocker #1, #2, #3 & P2 #1: dot-chain comment redaction, non-ASCII dollar 
     assert !red_nadq.contains("secret_password_12345")
     assert !red_nadq.contains("secret_cyrillic_98765")
     assert !red_nadq.contains("9999.0")
-    assert red_nadq.contains("Buffers: shared hit=5")
-    assert red_nadq.contains("Execution Time: 2.0 ms")
+    std.r#test.assert_contains("red_nadq", red_nadq, "Buffers: shared hit=5")
+    std.r#test.assert_contains("red_nadq", red_nadq, "Execution Time: 2.0 ms")
 
     // Blocker #3: unquoted identifiers containing $ (price$usd$) must not open dollar-quote state
     let ident_dollar = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Filter: (price$$usd$$ = 'secret_val' AND col1$$eur$$ = 'other_secret')\n  ->  Seq Scan on child_t  (cost=0.00..5.00 rows=1 width=4)\n  Buffers: shared hit=7\nExecution Time: 3.0 ms"
     let red_id = pgclot_core.redact_raw_input_for_save(ident_dollar, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
     assert !red_id.contains("secret_val")
     assert !red_id.contains("other_secret")
-    assert red_id.contains("->  Seq Scan on child_t")
-    assert red_id.contains("Buffers: shared hit=7")
-    assert red_id.contains("Execution Time: 3.0 ms")
+    std.r#test.assert_contains("red_id", red_id, "->  Seq Scan on child_t")
+    std.r#test.assert_contains("red_id", red_id, "Buffers: shared hit=7")
+    std.r#test.assert_contains("red_id", red_id, "Execution Time: 3.0 ms")
 
     // P2 #1: trailing-dot scientific floats must not leak exponent digits
     let red_flt = pgclot_core.redact.redact_sql_literals("x = 123.e42 AND y = 123.E+99 AND z = 0.e-7")

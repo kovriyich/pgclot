@@ -75,9 +75,9 @@ test "single plan md renders valid GFM tables with zero ANSI" {
         let plan = analyze_fx("01_simple_seq_vs_idx.json")?
         let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions.default())
         assert !has_byte(md, 0x1Bu8)
-        assert md.contains("Execution Time")
-        assert md.contains("Top Bottlenecks")
-        assert md.contains("SEQ_SCAN_LARGE")
+        std.r#test.assert_contains("md", md, "Execution Time")
+        std.r#test.assert_contains("md", md, "Top Bottlenecks")
+        std.r#test.assert_contains("md", md, "SEQ_SCAN_LARGE")
         assert_valid_gfm_tables(md)
     }
 }
@@ -90,9 +90,9 @@ test "single plan table respects no_color and balances ANSI resets" {
             pgclot_core.format_md.FormatOptions { ascii: false, no_color: true },
         )
         assert !has_byte(plain, 0x1Bu8)
-        assert plain.contains("Limit")
-        assert plain.contains("Sort")
-        assert plain.contains("Seq Scan")
+        std.r#test.assert_contains("plain", plain, "Limit")
+        std.r#test.assert_contains("plain", plain, "Sort")
+        std.r#test.assert_contains("plain", plain, "Seq Scan")
 
         let colored = pgclot_core.format_analysis_table(
             plan,
@@ -112,7 +112,7 @@ test "ascii mode emits strictly 7-bit ASCII including estimate banners" {
         let est = analyze_fx("02_estimate_only.json")?
         let est_md = pgclot_core.format_analysis_md(est, opts)
         let est_tbl = pgclot_core.format_analysis_table(est, opts)
-        assert est_md.contains("ESTIMATE ONLY")
+        std.r#test.assert_contains("est_md", est_md, "ESTIMATE ONLY")
         assert is_ascii_allowed(est_md)
         assert is_ascii_allowed(est_tbl)
 
@@ -134,16 +134,16 @@ test "diff analyzed renders verdict, summary, shape, advice and regressions" {
         let d = pgclot_core.diff.diff_plans(a, "before", b, "after", pgclot_core.model.DiffOptions.default())
         let md = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
         assert !md.contains("ESTIMATE DIFF")
-        assert md.contains("MIXED")
-        assert md.contains("Diff Summary")
-        assert md.contains("Shape Changes")
-        assert md.contains("Advice Changes")
-        assert md.contains("TEMP_DISK_SPILL")
-        assert md.contains("[CRIT]")
+        std.r#test.assert_contains("md", md, "MIXED")
+        std.r#test.assert_contains("md", md, "Diff Summary")
+        std.r#test.assert_contains("md", md, "Shape Changes")
+        std.r#test.assert_contains("md", md, "Advice Changes")
+        std.r#test.assert_contains("md", md, "TEMP_DISK_SPILL")
+        std.r#test.assert_contains("md", md, "[CRIT]")
         assert_valid_gfm_tables(md)
         let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
         assert !has_byte(tbl, 0x1Bu8)
-        assert tbl.contains("MIXED")
+        std.r#test.assert_contains("tbl", tbl, "MIXED")
         assert !tbl.contains("ESTIMATE DIFF")
     }
 }
@@ -156,8 +156,8 @@ test "delta_pct none formats as n/a with no NaN or Infinity" {
         assert d.diff_summary.temp_written_blocks.delta_pct == .None
         let md = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
         let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-        assert md.contains("n/a")
-        assert tbl.contains("n/a")
+        std.r#test.assert_contains("md", md, "n/a")
+        std.r#test.assert_contains("tbl", tbl, "n/a")
         assert !md.contains("NaN")
         assert !md.contains("Inf")
         assert !tbl.contains("NaN")
@@ -169,23 +169,23 @@ test "estimate mode populates cost and planned rows lookups" {
     provide { std.sys.Host } {
         let e = analyze_fx("02_estimate_only.json")?
         let md = pgclot_core.format_analysis_md(e, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-        assert md.contains("Total Cost")
-        assert md.contains("Plan Rows")
-        assert md.contains("1500")
-        assert md.contains("50000")
+        std.r#test.assert_contains("md", md, "Total Cost")
+        std.r#test.assert_contains("md", md, "Plan Rows")
+        std.r#test.assert_contains("md", md, "1500")
+        std.r#test.assert_contains("md", md, "50000")
         let after = analyze_fx("01_simple_seq_vs_idx_after.json")?
         let d = pgclot_core.diff.diff_plans(e, "e1", after, "a2", pgclot_core.model.DiffOptions.default())
         let dmd = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-        assert dmd.contains("ESTIMATE DIFF")
-        assert dmd.contains("Root Rows (planned)")
-        assert dmd.contains("Delta Cost")
-        assert dmd.contains("1500")
-        assert dmd.contains("120")
-        assert dmd.contains("-1415.88")
+        std.r#test.assert_contains("dmd", dmd, "ESTIMATE DIFF")
+        std.r#test.assert_contains("dmd", dmd, "Root Rows (planned)")
+        std.r#test.assert_contains("dmd", dmd, "Delta Cost")
+        std.r#test.assert_contains("dmd", dmd, "1500")
+        std.r#test.assert_contains("dmd", dmd, "120")
+        std.r#test.assert_contains("dmd", dmd, "-1415.88")
         assert_valid_gfm_tables(dmd)
         let dtbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-        assert dtbl.contains("Node Diffs:")
-        assert dtbl.contains("-1415.88")
+        std.r#test.assert_contains("dtbl", dtbl, "Node Diffs:")
+        std.r#test.assert_contains("dtbl", dtbl, "-1415.88")
     }
 }
 
@@ -193,7 +193,7 @@ test "markdown escapes pipes and newlines in cells" {
     let raw = "[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"a | b\\nc\",\"Alias\":\"a | b\\nc\",\"Plan Rows\":1,\"Total Cost\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Shared Hit Blocks\":1},\"Execution Time\":1.0}]"
     let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
     let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-    assert md.contains("a \\| b c")
+    std.r#test.assert_contains("md", md, "a \\| b c")
     assert_valid_gfm_tables(md)
 }
 
@@ -204,7 +204,7 @@ test "review fix 7 and 8: control chars sanitized and backslashes escaped" {
     let tbl = pgclot_core.format_analysis_table(plan, pgclot_core.format_md.FormatOptions { ascii: false, no_color: true })
     assert !has_byte(md, 0x1Bu8)
     assert !has_byte(tbl, 0x1Bu8)
-    assert md.contains("x\\\\\\|y[2J z")
+    std.r#test.assert_contains("md", md, "x\\\\\\|y[2J z")
     assert_valid_gfm_tables(md)
 }
 
@@ -241,7 +241,7 @@ test "review fix 10 and 11: diff md avoids nested bullets and diff table has Nod
             assert !ln.starts_with("- + ")
         }
         let tbl = pgclot_core.format_diff_table(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-        assert tbl.contains("Node Diffs:")
+        std.r#test.assert_contains("tbl", tbl, "Node Diffs:")
     }
 }
 
@@ -251,7 +251,7 @@ test "review fix 12: no +0.00 ms and 999.996 rounds to 1000.0 ms" {
     let a = pgclot_core.analyze_input(raw_a, pgclot_core.AnalyzeOptions.default())?
     let b = pgclot_core.analyze_input(raw_b, pgclot_core.AnalyzeOptions.default())?
     let md_a = pgclot_core.format_analysis_md(a, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-    assert md_a.contains("1000.0 ms")
+    std.r#test.assert_contains("md_a", md_a, "1000.0 ms")
     assert !md_a.contains("1000.00 ms")
     let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
     let dmd = pgclot_core.format_diff_md(d, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
@@ -263,13 +263,13 @@ test "p2 fix 2: fmt_bytes promotes unit after rounding near 1 GiB and 1 MiB" {
     let raw_gib = "[{\"Plan\":{\"Node Type\":\"Sort\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Temp Written Blocks\":131071},\"Execution Time\":1.0}]"
     let p_gib = pgclot_core.analyze_input(raw_gib, pgclot_core.AnalyzeOptions.default())?
     let md_gib = pgclot_core.format_analysis_md(p_gib, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-    assert md_gib.contains("1.00 GiB")
+    std.r#test.assert_contains("md_gib", md_gib, "1.00 GiB")
     assert !md_gib.contains("1024.0 MiB")
 
     let raw_mib = "[{\"Plan\":{\"Node Type\":\"Sort\",\"Plan Rows\":1,\"Total Cost\":1.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Actual Total Time\":1.0,\"Temp Written Blocks\":128},\"Execution Time\":1.0}]"
     let p_mib = pgclot_core.analyze_input(raw_mib, pgclot_core.AnalyzeOptions.default())?
     let md_mib = pgclot_core.format_analysis_md(p_mib, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-    assert md_mib.contains("1.0 MiB")
+    std.r#test.assert_contains("md_mib", md_mib, "1.0 MiB")
 }
 
 test "p2 fix 3: diff table dynamically sizes Node A/B columns for long labels" {
@@ -313,10 +313,10 @@ test "p2 fix 4a: diff markdown covers all four verdicts" {
             let b = analyze_fx(c.1)?
             let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
             let md = pgclot_core.format_diff_md(d, opts)
-            assert md.contains(c.2)
+            std.r#test.assert_contains("md", md, c.2)
             assert_valid_gfm_tables(md)
             let tbl = pgclot_core.format_diff_table(d, opts)
-            assert tbl.contains(c.2)
+            std.r#test.assert_contains("tbl", tbl, c.2)
         }
     }
 }
@@ -349,9 +349,9 @@ test "Medium #6 and §1.3: near-integer fmt_num, backtick fingerprint, and expor
     let plan = pgclot_core.analyze_input(raw, pgclot_core.AnalyzeOptions.default())?
     plan.meta.query_fingerprint = "abc`def"
     let md = pgclot_core.format_analysis_md(plan, pgclot_core.format_md.FormatOptions { ascii: true, no_color: true })
-    assert md.contains("| Total Cost | 2 |")
-    assert md.contains("| Root Rows (actual / planned) | 2 / 2 |")
-    assert md.contains("fingerprint: ``abc`def`` (")
+    std.r#test.assert_contains("md", md, "| Total Cost | 2 |")
+    std.r#test.assert_contains("md", md, "| Root Rows (actual / planned) | 2 / 2 |")
+    std.r#test.assert_contains("md", md, "fingerprint: ``abc`def`` (")
     assert_valid_gfm_tables(md)
 
     // Exported formatting helpers

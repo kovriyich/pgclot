@@ -39,11 +39,6 @@ priv fn find(advs: Vec<pgclot_core.model.Advice>, code: str) -> pgclot_core.mode
     }
 }
 
-priv fn approx(a: f64, b: f64) -> bool {
-    let d = a - b
-    if d < 0.0 { -d < 0.000001 } else { d < 0.000001 }
-}
-
 // Plan: Append(100ms) with a target node taking `ms` and a filler scan taking the rest.
 // `extra` holds additional target fields (comma-prefixed pieces are included by the caller).
 priv fn wrap(node_type: str, ms: f64, rows: u64, loops: u64, parent_rel: str, extra: str) -> str {
@@ -79,12 +74,12 @@ test "TEMP_DISK_SPILL thresholds and metric priority" {
     let a = adv("Sort", 10.0, ",\"Sort Space Type\":\"Disk\",\"Sort Space Used\":64")?
     assert count(a, "TEMP_DISK_SPILL") == 1u64
     assert find(a, "TEMP_DISK_SPILL").severity == .Critical
-    assert approx(find(a, "TEMP_DISK_SPILL").metric_value, 65536.0)
+    std.r#test.assert_close("find(a, \"TEMP_DISK_SPILL\").metric_value", find(a, "TEMP_DISK_SPILL").metric_value, 65536.0, 0.000001)
     let b = adv("Hash", 10.0, ",\"Hash Batches\":2")?
     assert count(b, "TEMP_DISK_SPILL") == 1u64
-    assert approx(find(b, "TEMP_DISK_SPILL").metric_value, 2.0)
+    std.r#test.assert_close("find(b, \"TEMP_DISK_SPILL\").metric_value", find(b, "TEMP_DISK_SPILL").metric_value, 2.0, 0.000001)
     let c = adv("Sort", 10.0, ",\"Temp Written Blocks\":128,\"Sort Space Type\":\"Disk\",\"Sort Space Used\":64")?
-    assert approx(find(c, "TEMP_DISK_SPILL").metric_value, 128.0 * 8192.0)
+    std.r#test.assert_close("find(c, \"TEMP_DISK_SPILL\").metric_value", find(c, "TEMP_DISK_SPILL").metric_value, 128.0 * 8192.0, 0.000001)
     let d = adv("Sort", 10.0, ",\"Temp Written Blocks\":127,\"Sort Space Type\":\"Memory\",\"Hash Batches\":1")?
     assert count(d, "TEMP_DISK_SPILL") == 0u64
 }
@@ -121,7 +116,7 @@ test "NESTED_LOOP_AMPLIFICATION and CORRELATED_SUBPLAN_LOOPS" {
     s.push("{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"i\",\"Index Name\":\"ix\",\"Actual Total Time\":0.002,\"Actual Rows\":1,\"Actual Loops\":10000}]}}]")
     let r = pgclot_core.advice.evaluate_advice(analyze(s)?)
     assert find(r, "NESTED_LOOP_AMPLIFICATION").severity == .Critical
-    assert approx(find(r, "NESTED_LOOP_AMPLIFICATION").metric_value, 10000.0)
+    std.r#test.assert_close("find(r, \"NESTED_LOOP_AMPLIFICATION\").metric...", find(r, "NESTED_LOOP_AMPLIFICATION").metric_value, 10000.0, 0.000001)
     let s2: str = "[{\"Plan\":{\"Node Type\":\"Nested Loop\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
     s2.push("{\"Node Type\":\"Seq Scan\",\"Parent Relationship\":\"Outer\",\"Relation Name\":\"o\",\"Actual Total Time\":1.0,\"Actual Rows\":1,\"Actual Loops\":1},")
     s2.push("{\"Node Type\":\"Index Scan\",\"Parent Relationship\":\"Inner\",\"Relation Name\":\"i\",\"Index Name\":\"ix\",\"Actual Total Time\":0.02,\"Actual Rows\":1,\"Actual Loops\":1000}]}}]")
@@ -150,7 +145,7 @@ test "node-level warn rules: bitmap, index only, index filter, cache, io" {
     assert count(l0, "BITMAP_HEAP_LOSSY") == 0u64
     let h1 = adv("Index Only Scan", 10.0, ",\"Actual Rows\":4000,\"Heap Fetches\":1000")?
     assert count(h1, "INDEX_ONLY_HEAP_FETCHES") == 1u64
-    assert approx(find(h1, "INDEX_ONLY_HEAP_FETCHES").metric_value, 25.0)
+    std.r#test.assert_close("find(h1, \"INDEX_ONLY_HEAP_FETCHES\").metric_...", find(h1, "INDEX_ONLY_HEAP_FETCHES").metric_value, 25.0, 0.000001)
     let h0 = adv("Index Only Scan", 10.0, ",\"Actual Rows\":4001,\"Heap Fetches\":1000")?
     assert count(h0, "INDEX_ONLY_HEAP_FETCHES") == 0u64
     let f1 = adv("Index Scan", 10.0, ",\"Actual Rows\":1000,\"Rows Removed by Filter\":1000")?
@@ -174,13 +169,13 @@ test "plan-level rules: jit planning serialization" {
     let j0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":100.0,\"JIT\":{\"Functions\":2,\"Timing\":{\"Total\":4.9}}}]")?
     assert count(pgclot_core.advice.evaluate_advice(j0), "JIT_OVERHEAD") == 0u64
     let p1 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":19.9,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":20.0,\"Execution Time\":19.9}]")?
-    assert approx(find(pgclot_core.advice.evaluate_advice(p1), "HIGH_PLANNING_TIME").metric_value, 20.0)
+    std.r#test.assert_close("find(pgclot_core.advice.evaluate_advice(p1), ...", find(pgclot_core.advice.evaluate_advice(p1), "HIGH_PLANNING_TIME").metric_value, 20.0, 0.000001)
     let p0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":20.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":20.0,\"Execution Time\":20.0}]")?
     assert count(pgclot_core.advice.evaluate_advice(p0), "HIGH_PLANNING_TIME") == 0u64
     let pm = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":20.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":20.0,\"Planning\":{\"Memory Used\":4096}}]")?
     let pm_adv = pgclot_core.advice.evaluate_advice(pm)
     assert count(pm_adv, "HIGH_PLANNING_TIME") == 1u64
-    assert approx(find(pm_adv, "HIGH_PLANNING_TIME").metric_value, 4096.0)
+    std.r#test.assert_close("find(pm_adv, \"HIGH_PLANNING_TIME\").metric_v...", find(pm_adv, "HIGH_PLANNING_TIME").metric_value, 4096.0, 0.000001)
     let pm0 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":20.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":20.0,\"Planning\":{\"Memory\":{\"Used\":4095}}}]")?
     assert count(pgclot_core.advice.evaluate_advice(pm0), "HIGH_PLANNING_TIME") == 0u64
     let s1 = analyze("[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":100.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1},\"Planning Time\":1.0,\"Execution Time\":100.0,\"Serialization\":{\"Time\":30.0,\"Output Volume\":10,\"Format\":\"text\"}}]")?
@@ -196,7 +191,7 @@ test "PARALLEL_WORKERS_STARVED only on Gather" {
         assert count(a, "PARALLEL_WORKERS_STARVED") == 1u64
         assert find(a, "PARALLEL_WORKERS_STARVED").node_id == .Some(1u32)
         assert find(a, "PARALLEL_WORKERS_STARVED").severity == .Info
-        assert approx(find(a, "PARALLEL_WORKERS_STARVED").metric_value, 4.0)
+        std.r#test.assert_close("find(a, \"PARALLEL_WORKERS_STARVED\").metric_...", find(a, "PARALLEL_WORKERS_STARVED").metric_value, 4.0, 0.000001)
     }
     let s: str = "[{\"Plan\":{\"Node Type\":\"Result\",\"Actual Total Time\":10.0,\"Actual Rows\":1,\"Actual Loops\":1,\"Shared Hit Blocks\":1,\"Plans\":["
     s.push("{\"Node Type\":\"Gather\",\"Parent Relationship\":\"Member\",\"Workers Planned\":4,\"Workers Launched\":0,\"Actual Total Time\":1.0,\"Actual Rows\":0,\"Actual Loops\":0}]}}]")
@@ -211,7 +206,7 @@ test "INCOMPLETE_TELEMETRY isolates estimate-only plans" {
         assert a[0].code == "INCOMPLETE_TELEMETRY"
         assert a[0].severity == .Info
         assert a[0].node_id == .None
-        assert approx(a[0].metric_value, 0.0)
+        std.r#test.assert_close("a[0].metric_value", a[0].metric_value, 0.0, 0.000001)
     }
     let nb = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Plan Rows\":1,\"Actual Total Time\":10.0,\"Actual Rows\":1000,\"Actual Loops\":1},\"Execution Time\":10.0}]")?
     assert nb.is_analyzed
@@ -232,7 +227,7 @@ test "CTE Scan double-fire guard on fixture 06 and 08" {
         let ad = pgclot_core.advice.evaluate_advice(d)
         assert count(ad, "TEMP_DISK_SPILL") >= 2u64
         assert count(ad, "BITMAP_HEAP_LOSSY") == 1u64
-        assert approx(find(ad, "BITMAP_HEAP_LOSSY").metric_value, 450.0)
+        std.r#test.assert_close("find(ad, \"BITMAP_HEAP_LOSSY\").metric_value", find(ad, "BITMAP_HEAP_LOSSY").metric_value, 450.0, 0.000001)
     }
 }
 

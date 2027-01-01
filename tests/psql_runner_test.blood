@@ -123,18 +123,18 @@ test "no DSN: exact argv without -d, -w present, child env preserved and overlai
             let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
             assert kind_of(r) == "ok"
             if r is .Ok(o) {
-                assert o.stdout.contains("\"Node Type\"")
+                std.r#test.assert_contains("o.stdout", o.stdout, "\"Node Type\"")
                 assert o.pg_version is .None
             }
         }
         let args = read_out(out, "args")?
         assert args == "--no-psqlrc\n-X\n-w\n-A\n-t\n-q\n-v\nON_ERROR_STOP=1\n-f\n-\n"
         let env = read_out(out, "env")?
-        assert env.contains("CT=10\n")
-        assert env.contains("ENC=UTF8\n")
-        assert env.contains("HOST=h1\n")
-        assert env.contains("USER=u1\n")
-        assert env.contains("PW=\n")
+        std.r#test.assert_contains("env", env, "CT=10\n")
+        std.r#test.assert_contains("env", env, "ENC=UTF8\n")
+        std.r#test.assert_contains("env", env, "HOST=h1\n")
+        std.r#test.assert_contains("env", env, "USER=u1\n")
+        std.r#test.assert_contains("env", env, "PW=\n")
     }
 }
 
@@ -168,9 +168,9 @@ test "DATABASE_URL password moves to PGPASSWORD and never reaches argv" {
             assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))) == "ok"
         }
         let args = read_out(out, "args")?
-        assert args.contains("-d\npostgres://alice@h:5432/db\n")
+        std.r#test.assert_contains("args", args, "-d\npostgres://alice@h:5432/db\n")
         assert !args.contains("EnvSecret")
-        assert read_out(out, "env")?.contains("PW=EnvSecret\n")
+        std.r#test.assert_contains("read_out(out, \"env\")?", read_out(out, "env")?, "PW=EnvSecret\n")
     }
 }
 
@@ -187,10 +187,10 @@ test "--dsn wins over DATABASE_URL and its password is moved too" {
             assert kind_of(attempt(o)) == "ok"
         }
         let args = read_out(out, "args")?
-        assert args.contains("-d\npostgresql://cli@clihost/clidb\n")
+        std.r#test.assert_contains("args", args, "-d\npostgresql://cli@clihost/clidb\n")
         assert !args.contains("CliPw")
         assert !args.contains("envhost")
-        assert read_out(out, "env")?.contains("PW=CliPw\n")
+        std.r#test.assert_contains("read_out(out, \"env\")?", read_out(out, "env")?, "PW=CliPw\n")
     }
 }
 
@@ -206,8 +206,8 @@ test "password-less DSN keeps an inherited PGPASSWORD untouched" {
             o.dsn = .Some("postgres://u@h/db")
             assert kind_of(attempt(o)) == "ok"
         }
-        assert read_out(out, "args")?.contains("-d\npostgres://u@h/db\n")
-        assert read_out(out, "env")?.contains("PW=inherited\n")
+        std.r#test.assert_contains("read_out(out, \"args\")?", read_out(out, "args")?, "-d\npostgres://u@h/db\n")
+        std.r#test.assert_contains("read_out(out, \"env\")?", read_out(out, "env")?, "PW=inherited\n")
     }
 }
 
@@ -224,9 +224,9 @@ test "conninfo DSN: password removed from -d and unescaped into PGPASSWORD" {
             assert kind_of(attempt(o)) == "ok"
         }
         let args = read_out(out, "args")?
-        assert args.contains("-d\nhost=db user=u\n")
+        std.r#test.assert_contains("args", args, "-d\nhost=db user=u\n")
         assert !args.contains("password")
-        assert read_out(out, "env")?.contains("PW=p'1\\\n")
+        std.r#test.assert_contains("read_out(out, \"env\")?", read_out(out, "env")?, "PW=p'1\\\n")
     }
 }
 
@@ -261,7 +261,8 @@ test "strip_dsn_password handles URIs, query passwords, leading ws, plain connin
     assert r1 is .Err(.InvalidArgs { .. })
     if r1 is .Err(err) {
         let msg = pgclot.adapters.psql_runner.error_text(err)
-        assert msg.contains("PGSERVICE") && msg.contains("pg_service.conf")
+        std.r#test.assert_contains("msg", msg, "PGSERVICE")
+        std.r#test.assert_contains("msg", msg, "pg_service.conf")
     }
     let r2 = try pgclot.adapters.psql_runner.strip_dsn_password("host=db sslpassword=TOPSECRET")
     assert r2 is .Err(.InvalidArgs { .. })
@@ -313,9 +314,9 @@ test "DATABASE_URL leading-ws URI strips password and sslpassword never spawns p
             assert kind_of(attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))) == "ok"
         }
         let args = read_out(out, "args")?
-        assert args.contains("-d\npostgres://u@h/db?sslmode=require\n")
+        std.r#test.assert_contains("args", args, "-d\npostgres://u@h/db?sslmode=require\n")
         assert !args.contains("LeadEnvPw")
-        assert read_out(out, "env")?.contains("PW=LeadEnvPw\n")
+        std.r#test.assert_contains("read_out(out, \"env\")?", read_out(out, "env")?, "PW=LeadEnvPw\n")
 
         let t2 = std.r#test.TempDir.with_prefix("pgclot-psql-h1b-")?
         defer t2.close_quiet()
@@ -349,10 +350,10 @@ test "default stdin script is read-only, timed and rolled back" {
         }
         let s = read_out(out, "stdin")?
         assert s.starts_with("BEGIN TRANSACTION READ ONLY;\n")
-        assert s.contains("SET LOCAL statement_timeout = 30000;\n")
-        assert s.contains("SET LOCAL lock_timeout = 5000;\n")
-        assert s.contains("SET LOCAL standard_conforming_strings = on;\n")
-        assert s.contains("EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)\nSELECT 1 -- trailing comment\n;\nROLLBACK;\n")
+        std.r#test.assert_contains("s", s, "SET LOCAL statement_timeout = 30000;\n")
+        std.r#test.assert_contains("s", s, "SET LOCAL lock_timeout = 5000;\n")
+        std.r#test.assert_contains("s", s, "SET LOCAL standard_conforming_strings = on;\n")
+        std.r#test.assert_contains("s", s, "EXPLAIN (ANALYZE, BUFFERS, VERBOSE, FORMAT JSON)\nSELECT 1 -- trailing comment\n;\nROLLBACK;\n")
         assert s.ends_with("\n;\nROLLBACK;\n")
     }
 }
@@ -360,17 +361,20 @@ test "default stdin script is read-only, timed and rolled back" {
 test "build_explain_stdin strips trailing semicolons and honours --allow-dml" {
     let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1;")
     let s = pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1")
-    assert s.contains("SET LOCAL standard_conforming_strings = on;\n\\echo ")
+    std.r#test.assert_contains("s", s, "SET LOCAL standard_conforming_strings = on;\n\\echo ")
     assert s.ends_with("SELECT 1\n;\nROLLBACK;\n")
     o.allow_dml = true
     let d = pgclot.adapters.psql_runner.build_explain_stdin(o, "DELETE FROM orders WHERE id = 1")
     assert d.starts_with("BEGIN;\n")
     assert !d.contains("READ ONLY")
-    assert d.contains("SET LOCAL standard_conforming_strings = on;\n\\echo ")
+    std.r#test.assert_contains("d", d, "SET LOCAL standard_conforming_strings = on;\n\\echo ")
     assert d.ends_with("\n;\nROLLBACK;\n")
     let w = pgclot.adapters.psql_runner.ALLOW_DML_WARNING
-    assert w.contains("locks") && w.contains("WAL") && w.contains("nextval")
-    assert w.contains("dblink") && w.contains("pg_advisory_lock")
+    std.r#test.assert_contains("w", w, "locks")
+    std.r#test.assert_contains("w", w, "WAL")
+    std.r#test.assert_contains("w", w, "nextval")
+    std.r#test.assert_contains("w", w, "dblink")
+    std.r#test.assert_contains("w", w, "pg_advisory_lock")
 }
 
 test "'SELECT 1;' and 'SELECT 1; -- trailing' run with a clean trailing ';'" {
@@ -401,7 +405,7 @@ test "DML requires --allow-dml and then starts with BEGIN;" {
             let r = attempt(o)
             assert kind_of(r) == "SqlValidation"
             if r is .Err(e) {
-                assert pgclot.adapters.psql_runner.error_text(e).contains("--allow-dml")
+                std.r#test.assert_contains("pgclot.adapters.psql_runner.error_text(e)", pgclot.adapters.psql_runner.error_text(e), "--allow-dml")
             }
             assert !std.sys.Fs.exists("${out}/stdin")?
             o.allow_dml = true
@@ -420,9 +424,9 @@ test "DML requires --allow-dml and then starts with BEGIN;" {
 test "EXPLAIN option lists" {
     let o = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
     o.analyze = false
-    assert pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1").contains("EXPLAIN (VERBOSE, FORMAT JSON)\n")
+    std.r#test.assert_contains("pgclot.adapters.psql_runner.build_explain_std...", pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1"), "EXPLAIN (VERBOSE, FORMAT JSON)\n")
     o.verbose = false
-    assert pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1").contains("EXPLAIN (FORMAT JSON)\n")
+    std.r#test.assert_contains("pgclot.adapters.psql_runner.build_explain_std...", pgclot.adapters.psql_runner.build_explain_stdin(o, "SELECT 1"), "EXPLAIN (FORMAT JSON)\n")
     let f = pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1")
     f.settings = true
     f.wal = true
@@ -585,7 +589,7 @@ test "pg_version extracted from psql stdout marker and invalid UTF-8 rejected" {
             let r2 = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default("SELECT 1"))
             assert kind_of(r2) == "Io"
             if r2 is .Err(e) {
-                assert pgclot.adapters.psql_runner.error_text(e).contains("UTF-8")
+                std.r#test.assert_contains("pgclot.adapters.psql_runner.error_text(e)", pgclot.adapters.psql_runner.error_text(e), "UTF-8")
             }
         }
     }
@@ -602,7 +606,7 @@ test "fast psql failure with a large SQL does not surface BrokenPipe and scrubs 
             let r = attempt(pgclot.adapters.psql_runner.PsqlRunOptions.default(big_sql()))
             assert kind_of(r) == "ExecFailed"
             let e = err_stderr(r)
-            assert e.contains("***")
+            std.r#test.assert_contains("e", e, "***")
             assert !e.contains("Sup3rS3cret")
             if r is .Err(.ExecFailed { exit_code, .. }) {
                 assert exit_code is .Some(2)
@@ -644,7 +648,7 @@ test "stderr flood neither deadlocks nor leaks unbounded memory" {
             assert kind_of(r) == "ExecFailed"
             let e = err_stderr(r)
             assert e.len() <= pgclot.adapters.psql_runner.DEFAULT_MAX_STDERR_BYTES + 64
-            assert e.contains("[stderr truncated]")
+            std.r#test.assert_contains("e", e, "[stderr truncated]")
         }
     }
 }
@@ -665,7 +669,7 @@ test "SIGINT is forwarded to psql (PQcancel) and yields Cancelled" {
                 assert pgclot.adapters.psql_runner.error_exit_code(e) == 2
             }
         }
-        assert read_out(out, "marker")?.contains("GOT_SIGINT")
+        std.r#test.assert_contains("read_out(out, \"marker\")?", read_out(out, "marker")?, "GOT_SIGINT")
     }
 }
 

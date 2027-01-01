@@ -79,7 +79,7 @@ test "all 15 RU -> EN pairs map to the same action as their EN key" {
     for p in pairs {
         assert pgclot.adapters.tui.keys.normalize_ru_key(p.0) == p.1
         assert k(p.0) == k(p.1)
-        assert k(p.0) != pgclot.adapters.tui.keys.TuiAction.None
+        std.r#test.assert_ne("k(p.0)", k(p.0), pgclot.adapters.tui.keys.TuiAction.None)
     }
     // inspector scroll via capital Cyrillic О / Л and reload via к -> r
     assert k(1054u32) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
@@ -138,7 +138,7 @@ test "key release is ignored; Alt/Ctrl chords are not single keys; Shift is allo
     assert km(74u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollDown
     assert km(75u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
     // Quit and ForceQuit are different actions
-    assert k(113u32) != km(99u32, terminal.MOD_CTRL)
+    std.r#test.assert_ne("k(113u32)", k(113u32), km(99u32, terminal.MOD_CTRL))
 }
 
 test "plain Ctrl+J (terminal #12037 legacy LF 0x0A) confirms filter and selects" {
@@ -184,10 +184,10 @@ test "OSC 52 framing, mux passthrough, Apple Terminal gating and size limit" {
     assert pgclot.adapters.tui.clipboard.format_osc52("hello") == "\x1b]52;c;aGVsbG8=\x07"
     assert pgclot.adapters.tui.clipboard.OSC52_MAX_BYTES == 74_000u64
     let tmux_seq = pgclot.adapters.tui.clipboard.osc52_for("hello", terminal.Mux.Tmux)
-    assert tmux_seq.contains("aGVsbG8=")
-    assert tmux_seq.contains("tmux;")
+    std.r#test.assert_contains("tmux_seq", tmux_seq, "aGVsbG8=")
+    std.r#test.assert_contains("tmux_seq", tmux_seq, "tmux;")
     let screen_seq = pgclot.adapters.tui.clipboard.osc52_for("hello", terminal.Mux.Screen)
-    assert screen_seq.contains("aGVsbG8=")
+    std.r#test.assert_contains("screen_seq", screen_seq, "aGVsbG8=")
     assert screen_seq.starts_with("\x1bP")
     // Apple Terminal.app and explicitly unsupported terminals must not claim OSC 52 support
     let apple = terminal.caps_for_env("xterm-256color", "", .None, .Some("Apple_Terminal"), false)
@@ -207,7 +207,7 @@ test "format_copy_status avoids dangling '+ tool' when OSC 52 is skipped" {
         warning: Option.Some("selection too large for OSC 52 (75000 bytes)"),
     }
     let msg = pgclot.adapters.tui.app.format_copy_status(75_000u64, r_local)
-    assert msg.contains("via pbcopy")
+    std.r#test.assert_contains("msg", msg, "via pbcopy")
     assert !msg.contains("+ pbcopy")
     let r_both = pgclot.adapters.tui.clipboard.ClipboardResult {
         osc52_written: true,

@@ -190,8 +190,8 @@ test "tree: j/k/g/G/h/l/Space on the simple plan" {
         let _ = press(mut st, 32u32)
         assert st.tree.visible_count() == total
         let f = frame(mut st, 100u16, 30u16)
-        assert f.contains("[1] Tree")
-        assert f.contains("Limit")
+        std.r#test.assert_contains("f", f, "[1] Tree")
+        std.r#test.assert_contains("f", f, "Limit")
     }
 }
 
@@ -284,7 +284,7 @@ test "tree: metric cycles Time -> Buffers -> Rows -> Cost; estimate plans start 
         let est = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("02_estimate_only.json")?)
         assert est.tree.metric == pgclot.adapters.tui.view_tree.BarMetric.Cost
         let f = frame(mut est, 100u16, 30u16)
-        assert f.contains("ESTIMATE ONLY")
+        std.r#test.assert_contains("f", f, "ESTIMATE ONLY")
         let k = 0u64
         while k < 4u64 {
             let _ = press(mut est, 109u32)
@@ -295,7 +295,7 @@ test "tree: metric cycles Time -> Buffers -> Rows -> Cost; estimate plans start 
         let _ = press(mut est, 51u32)
         let _ = press(mut est, 109u32)
         let a = frame(mut est, 100u16, 30u16)
-        assert a.contains("Top-10")
+        std.r#test.assert_contains("a", a, "Top-10")
         assert !a.contains("NaN")
     }
 }
@@ -309,21 +309,21 @@ test "all four screens render their captions" {
         let st = pair_state("11_diff_pairs/01_seq_to_idx_a.json", "11_diff_pairs/01_seq_to_idx_b.json")?
         assert st.screen == pgclot.adapters.tui.views.Screen.Diff
         let d = frame(mut st, 120u16, 30u16)
-        assert d.contains("Verdict")
-        assert d.contains("A:")
+        std.r#test.assert_contains("d", d, "Verdict")
+        std.r#test.assert_contains("d", d, "A:")
         let _ = press(mut st, 49u32)
         let t = frame(mut st, 120u16, 30u16)
-        assert t.contains("Exec")
+        std.r#test.assert_contains("t", t, "Exec")
         let _ = press(mut st, 51u32)
         let a = frame(mut st, 120u16, 30u16)
-        assert a.contains("Advices (")
-        assert a.contains("Top-10 Bottlenecks")
+        std.r#test.assert_contains("a", a, "Advices (")
+        std.r#test.assert_contains("a", a, "Top-10 Bottlenecks")
         let e = press(mut st, 52u32)
         assert e is .LoadHistoryList
         st.apply_history(runs())
         let h = frame(mut st, 120u16, 30u16)
-        assert h.contains("History (3/3 runs)")
-        assert h.contains("fp:aaaaaaaa")
+        std.r#test.assert_contains("h", h, "History (3/3 runs)")
+        std.r#test.assert_contains("h", h, "fp:aaaaaaaa")
     }
 }
 
@@ -359,7 +359,7 @@ test "advice: Enter on a node advice focuses that node in the tree, expanding an
         assert st.tree.selected_node_id() == target
         assert st.tree.visible_count() > 1u64
         let f = frame(mut st, 120u16, 40u16)
-        assert f.contains("#${target.unwrap_or(0u32)}")
+        std.r#test.assert_contains("f", f, "#${target.unwrap_or(0u32)}")
     }
 }
 
@@ -383,7 +383,7 @@ test "advice: Enter on a plan-level advice stays on the screen with a status" {
         assert st.screen == pgclot.adapters.tui.views.Screen.Advice
         assert st.status_message == "Plan-level advice (no specific node)."
         let f = frame(mut st, 100u16, 30u16)
-        assert f.contains("Plan-level advice")
+        std.r#test.assert_contains("f", f, "Plan-level advice")
     }
 }
 
@@ -399,7 +399,7 @@ test "advice: top-10 of the 250-node plan, m re-sorts, scrolling works at 80x24"
         for n in plan.nodes {
             if n.rows.loops == 0u64 {
                 for r in st.advice.top_nodes {
-                    assert r.node_id != n.id
+                    std.r#test.assert_ne("r.node_id", r.node_id, n.id)
                 }
             }
         }
@@ -413,7 +413,7 @@ test "advice: top-10 of the 250-node plan, m re-sorts, scrolling works at 80x24"
         let _ = press(mut st, 71u32)
         let f = frame(mut st, 80u16, 24u16)
         assert st.advice.selected_index == st.advice.total_items() - 1u64
-        assert f.contains("Top-10")
+        std.r#test.assert_contains("f", f, "Top-10")
         assert st.advice.scroll_offset > 0u64 || st.advice.total_items() < 20u64
         let _ = press(mut st, 103u32)
         let _ = frame(mut st, 80u16, 24u16)
@@ -435,8 +435,8 @@ test "history: grouping, fuzzy filter, a/j/b/d produces LoadHistoryDiff" {
         assert st.history.all_runs[st.history.filtered_indices[1u64]].id == 3i64
         assert st.history.all_runs[st.history.filtered_indices[2u64]].id == 1i64
         let f = frame(mut st, 100u16, 24u16)
-        assert f.contains("fp:bbbbbbbb")
-        assert f.contains("fp:aaaaaaaa")
+        std.r#test.assert_contains("f", f, "fp:bbbbbbbb")
+        std.r#test.assert_contains("f", f, "fp:aaaaaaaa")
         // mark A on the first row, move, mark B, diff
         let _ = press(mut st, 97u32)
         assert st.history.marked_a_run_id == Option.Some(2i64)
@@ -447,8 +447,8 @@ test "history: grouping, fuzzy filter, a/j/b/d produces LoadHistoryDiff" {
         let _ = press(mut st, 98u32)
         assert st.history.marked_b_run_id == Option.Some(3i64)
         let g = frame(mut st, 100u16, 24u16)
-        assert g.contains("[A]")
-        assert g.contains("[B]")
+        std.r#test.assert_contains("g", g, "[A]")
+        std.r#test.assert_contains("g", g, "[B]")
         let e = press(mut st, 100u32)
         assert kind(e) == "diff"
         if e is .LoadHistoryDiff { id_a, id_b } {
@@ -485,7 +485,7 @@ test "history: d without both marks only shows a hint; empty history is safe" {
         let codes: Vec<u32> = [106u32, 107u32, 97u32, 98u32, 100u32, terminal.KEY_ENTER, 71u32, 103u32, 47u32, terminal.KEY_ESCAPE]
         press_all(mut es, codes)
         let f = frame(mut es, 100u16, 24u16)
-        assert f.contains("History is empty")
+        std.r#test.assert_contains("f", f, "History is empty")
         assert es.screen == pgclot.adapters.tui.views.Screen.History
     }
 }
@@ -505,13 +505,13 @@ test "history: scrolling keeps the selection on screen at 80x24 with group heade
         while k < 59u64 {
             let _ = press(mut st, 106u32)
             let f = frame(mut st, 80u16, 24u16)
-            assert f.contains("\n") 
+            std.r#test.assert_contains("f", f, "\n")
             k += 1u64
         }
         let f = frame(mut st, 80u16, 24u16)
         let sel_id = st.history.selected_run_id()
         assert sel_id.is_some()
-        assert f.contains("#${sel_id.unwrap_or(0i64)}")
+        std.r#test.assert_contains("f", f, "#${sel_id.unwrap_or(0i64)}")
     }
 }
 
@@ -531,7 +531,7 @@ test "tree filter: live, case-insensitive, keeps ancestors and does not mutate c
         assert st.tree.visible_count() >= 2u64
         assert st.tree.collapsed.len() == collapsed_before
         let f = frame(mut st, 100u16, 30u16)
-        assert f.contains("Filter: /ORDERS")
+        std.r#test.assert_contains("f", f, "Filter: /ORDERS")
         let _ = press(mut st, terminal.KEY_ENTER)
         assert !st.filter_active
         assert st.tree.filter_query == "ORDERS"
@@ -550,7 +550,7 @@ test "tree filter: zero matches is safe; Cyrillic and dot are plain text while t
         type_text(mut st, "zzz")
         assert st.tree.visible_count() == 0u64
         let f = frame(mut st, 80u16, 24u16)
-        assert f.contains("No nodes match filter '/zzz'.")
+        std.r#test.assert_contains("f", f, "No nodes match filter '/zzz'.")
         let codes: Vec<u32> = [106u32, 107u32, 71u32, 103u32, 104u32, 108u32, 32u32, terminal.KEY_ENTER]
         // while typing, `j` etc. are text and Enter confirms
         let _ = press(mut st, terminal.KEY_BACKSPACE)
@@ -577,8 +577,8 @@ test "help: ? opens, q closes without quitting, Ctrl-C always quits" {
         let _ = press(mut st, 63u32)
         assert st.help_open
         let f = frame(mut st, 100u16, 30u16)
-        assert f.contains("keyboard help")
-        assert f.contains("J / PgDn")
+        std.r#test.assert_contains("f", f, "keyboard help")
+        std.r#test.assert_contains("f", f, "J / PgDn")
         let e = press(mut st, 113u32)
         assert is_none(e)
         assert !st.help_open
@@ -638,9 +638,9 @@ test "inspector shows parallel worker tables" {
                 found = true
                 let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[i], 0u64)
                 let text = lines_text(lines)
-                assert text.contains("Parallel")
-                assert text.contains("Planned/Launched")
-                assert text.contains("W#")
+                std.r#test.assert_contains("text", text, "Parallel")
+                std.r#test.assert_contains("text", text, "Planned/Launched")
+                std.r#test.assert_contains("text", text, "W#")
             }
             i += 1u64
         }
@@ -659,10 +659,10 @@ test "history entry point: no plan or diff, every screen and c/w are safe" {
         let keys: Vec<u32> = [49u32, 106u32, 107u32, 74u32, 104u32, 47u32, terminal.KEY_ESCAPE, 50u32, 102u32, 51u32, terminal.KEY_ENTER, 109u32]
         press_all(mut st, keys)
         let f = frame(mut st, 80u16, 24u16)
-        assert f.contains("No plan loaded")
+        std.r#test.assert_contains("f", f, "No plan loaded")
         let _ = press(mut st, 49u32)
         let f1 = frame(mut st, 80u16, 24u16)
-        assert f1.contains("No plan loaded. Press 4 (History) and Enter to open a run.")
+        std.r#test.assert_contains("f1", f1, "No plan loaded. Press 4 (History) and Enter to open a run.")
         let ce = press(mut st, 99u32)
         assert is_none(ce)
         assert st.status_message.len() > 0u64
@@ -670,7 +670,7 @@ test "history entry point: no plan or diff, every screen and c/w are safe" {
         assert is_none(we)
         let _ = press(mut st, 50u32)
         let f2 = frame(mut st, 80u16, 24u16)
-        assert f2.contains("No diff loaded. Press 4 (History), mark [a] and [b], then press [d].")
+        std.r#test.assert_contains("f2", f2, "No diff loaded. Press 4 (History), mark [a] and [b], then press [d].")
         assert is_none(press(mut st, 99u32))
         assert is_none(press(mut st, 119u32))
         let _ = press(mut st, 52u32)
@@ -687,13 +687,13 @@ test "estimate diff: banner, n/a percentages, f keeps operator/join changes, zer
         let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
         let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a, move b)
         let f = frame(mut st, 120u16, 30u16)
-        assert f.contains("ESTIMATE DIFF")
+        std.r#test.assert_contains("f", f, "ESTIMATE DIFF")
         assert !f.contains("NaN")
         assert !f.contains("inf")
         let _ = press(mut st, 102u32)
         assert st.diff.filter_changed_only
         let g = frame(mut st, 120u16, 30u16)
-        assert g.contains("Changed & Regressions only")
+        std.r#test.assert_contains("g", g, "Changed & Regressions only")
         // identical plans: filtered list is empty
         let p = fixture("01_simple_seq_vs_idx.json")?
         let same = pgclot_core.diff.diff_plans(p, "A", p, "B", pgclot_core.model.DiffOptions.default())
@@ -702,7 +702,7 @@ test "estimate diff: banner, n/a percentages, f keeps operator/join changes, zer
         let _ = press(mut st2, 102u32)
         assert st2.diff.row_count() == 0u64
         let h = frame(mut st2, 100u16, 24u16)
-        assert h.contains("No changed or regressed nodes.")
+        std.r#test.assert_contains("h", h, "No changed or regressed nodes.")
         let codes: Vec<u32> = [106u32, 107u32, 71u32, 103u32, 102u32, 102u32]
         press_all(mut st2, codes)
         let _ = frame(mut st2, 40u16, 12u16)
@@ -788,8 +788,8 @@ test "History -> open run and diff results update the screens" {
         assert st.screen == pgclot.adapters.tui.views.Screen.Diff
         assert st.diff.has_diff()
         let f = frame(mut st, 120u16, 30u16)
-        assert f.contains("A: #1")
-        assert f.contains("B: #2")
+        std.r#test.assert_contains("f", f, "A: #1")
+        std.r#test.assert_contains("f", f, "B: #2")
     }
 }
 
@@ -821,8 +821,8 @@ test "inspector spill counts written temp blocks only" {
         let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[0u64], 0u64)
         let text = lines_text(lines)
         let expect = pgclot.adapters.tui.text.fmt_bytes(plan.nodes[0u64].buffers_exclusive().temp_spill_bytes())
-        assert text.contains("Spill")
-        assert text.contains(expect)
+        std.r#test.assert_contains("text", text, "Spill")
+        std.r#test.assert_contains("text", text, expect)
     }
 }
 
@@ -842,11 +842,13 @@ test "estimate diff shows cost deltas, not 0.00 ms" {
         let d = pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
         let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a, move b)
         let f = frame(mut st, 140u16, 30u16)
-        assert f.contains("Δ cost -1491.50")
+        std.r#test.assert_contains("f", f, "Δ cost -1491.50")
         assert !f.contains("0.00 ms")
         let _ = press(mut st, 51u32)
         let g = frame(mut st, 120u16, 30u16)
-        assert g.contains("Cost") && g.contains("Skew") && !g.contains("Excl ms")
+        std.r#test.assert_contains("g", g, "Cost")
+        std.r#test.assert_contains("g", g, "Skew")
+        assert !g.contains("Excl ms")
     }
 }
 
@@ -864,11 +866,11 @@ test "tree box-drawing guides and collapsed subtree count" {
         let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("06_cte_initplan_subplan.json")?)
         let f1 = frame(mut st, 120u16, 30u16)
         assert f1.contains("├─") || f1.contains("└─")
-        assert f1.contains("▎")
+        std.r#test.assert_contains("f1", f1, "▎")
         // Collapse root node #0
         let _ = press(mut st, 104u32)
         let f2 = frame(mut st, 120u16, 30u16)
-        assert f2.contains("▶ (+")
+        std.r#test.assert_contains("f2", f2, "▶ (+")
     }
 }
 
@@ -890,7 +892,7 @@ test "deep 60-level plan clamps visual depth safely at 80x24" {
         let st = pgclot.adapters.tui.views.TuiAppState.from_plan(analyze(deep)?)
         let _ = press(mut st, 71u32) // G -> bottom
         let f = frame(mut st, 80u16, 24u16)
-        assert f.contains("»+")
+        std.r#test.assert_contains("f", f, "»+")
     }
 }
 
@@ -913,16 +915,19 @@ test "tree inline active metric cycles with m" {
     provide { std.sys.Host } {
         let st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
         let f1 = frame(mut st, 120u16, 30u16)
-        assert f1.contains("[metric: time]")
+        std.r#test.assert_contains("f1", f1, "[metric: time]")
         let _ = press(mut st, 109u32) // m
         let f2 = frame(mut st, 120u16, 30u16)
-        assert f2.contains("[metric: buffers]") && f2.contains("buf")
+        std.r#test.assert_contains("f2", f2, "[metric: buffers]")
+        std.r#test.assert_contains("f2", f2, "buf")
         let _ = press(mut st, 109u32) // m
         let f3 = frame(mut st, 120u16, 30u16)
-        assert f3.contains("[metric: rows]") && f3.contains("rows")
+        std.r#test.assert_contains("f3", f3, "[metric: rows]")
+        std.r#test.assert_contains("f3", f3, "rows")
         let _ = press(mut st, 109u32) // m
         let f4 = frame(mut st, 120u16, 30u16)
-        assert f4.contains("[metric: cost]") && f4.contains("cost")
+        std.r#test.assert_contains("f4", f4, "[metric: cost]")
+        std.r#test.assert_contains("f4", f4, "cost")
     }
 }
 
@@ -930,11 +935,11 @@ test "help_lines fits 80x24 body without clipping" {
     let hl = pgclot.adapters.tui.views.help_lines()
     assert hl.len() <= 20u64
     let joined = lines_text(hl)
-    assert joined.contains("keyboard help")
-    assert joined.contains("J / PgDn")
-    assert joined.contains("Home")
-    assert joined.contains("О=J Л=K")
-    assert joined.contains("Russian Layout")
+    std.r#test.assert_contains("joined", joined, "keyboard help")
+    std.r#test.assert_contains("joined", joined, "J / PgDn")
+    std.r#test.assert_contains("joined", joined, "Home")
+    std.r#test.assert_contains("joined", joined, "О=J Л=K")
+    std.r#test.assert_contains("joined", joined, "Russian Layout")
 }
 
 test "diff Enter jumps to B node or inspects Removed node from retained plan_a" {
@@ -956,7 +961,7 @@ test "diff Enter jumps to B node or inspects Removed node from retained plan_a" 
                     saw_removed_inspect = true
                     // Inspecting Plan A focused on the removed Seq Scan node
                     let f = frame(mut st, 100u16, 24u16)
-                    assert f.contains("Seq Scan")
+                    std.r#test.assert_contains("f", f, "Seq Scan")
                 } else {
                     saw_b_jump = true
                 }
@@ -981,7 +986,7 @@ test "diff Enter refuses stale tree after apply_plan" {
         let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenDiff)
         let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.Select)
         assert st.screen == pgclot.adapters.tui.views.Screen.Diff
-        assert st.status_message.contains("another run")
+        std.r#test.assert_contains("st.status_message", st.status_message, "another run")
         // Empty Diff screen must not show the stale-tree message
         let empty_st = pgclot.adapters.tui.views.TuiAppState.from_plan(fixture("01_simple_seq_vs_idx.json")?)
         let _ = empty_st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenDiff)
@@ -998,7 +1003,8 @@ test "advice bottleneck Share bar follows active sort metric" {
         let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.ScreenAdvice)
         let _ = st.handle_action(pgclot.adapters.tui.keys.TuiAction.CycleMetric) // sort by exclusive buffers
         let g = frame(mut st, 120u16, 30u16)
-        assert g.contains("fast_buf") && g.contains("█████")
+        std.r#test.assert_contains("g", g, "fast_buf")
+        std.r#test.assert_contains("g", g, "█████")
     }
 }
 
@@ -1015,7 +1021,8 @@ test "Unicode display width, grapheme clipping/wrapping, and CSI/OSC/BiDi saniti
     assert osc == "safe"
     let bidi = pgclot.adapters.tui.text.sanitize("abc\u{202e}def")
     assert !bidi.contains("\u{202e}")
-    assert bidi.contains("abc") && bidi.contains("def")
+    std.r#test.assert_contains("bidi", bidi, "abc")
+    std.r#test.assert_contains("bidi", bidi, "def")
     // CJK (width 2), emoji (width 2), combining diacritic (width 0)
     assert pgclot.adapters.tui.text.display_width("中文") == 4u64
     assert pgclot.adapters.tui.text.display_width("🚀") == 2u64
@@ -1094,8 +1101,8 @@ test "parallel worker >= 1M rows is never silently truncated or glued to Total m
         let plan = analyze(raw)?
         let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[1u64], 0u64)
         let text = lines_text(lines)
-        assert text.contains("1.5M")
-        assert text.contains("42.50")
+        std.r#test.assert_contains("text", text, "1.5M")
+        std.r#test.assert_contains("text", text, "42.50")
         assert !text.contains("15000042.50")
     }
 }
@@ -1140,10 +1147,10 @@ test "advice detail lines stay visible when scrolling and G->g restores header" 
         let _ = press(mut st, 103u32) // g
         assert st.advice.scroll_offset == 0u64
         let top_frame = frame(mut st, 80u16, 14u16)
-        assert top_frame.contains("Advices (")
+        std.r#test.assert_contains("top_frame", top_frame, "Advices (")
         // Verify selected advice detail lines are rendered inside the viewport
         if st.advice.advices.len() > 0u64 && st.advice.advices[0u64].detail.len() > 0u64 {
-            assert top_frame.contains("│ ")
+            std.r#test.assert_contains("top_frame", top_frame, "│ ")
         }
     }
 }
@@ -1153,8 +1160,8 @@ test "history: tri-state load error retryable with r, filtered FP column, and G-
         let st = pgclot.adapters.tui.views.TuiAppState.from_history_failed("SQLITE_BUSY")
         assert st.history.load_status is .Failed { .. }
         let ef = frame(mut st, 100u16, 20u16)
-        assert ef.contains("SQLITE_BUSY")
-        assert ef.contains("[r] to retry")
+        std.r#test.assert_contains("ef", ef, "SQLITE_BUSY")
+        std.r#test.assert_contains("ef", ef, "[r] to retry")
         // Pressing r triggers reload
         assert kind(press(mut st, 114u32)) == "list"
         // Switching away and back also triggers reload while Failed
@@ -1168,8 +1175,8 @@ test "history: tri-state load error retryable with r, filtered FP column, and G-
         type_text(mut st, "orders")
         let _ = press(mut st, terminal.KEY_ENTER)
         let ff = frame(mut st, 120u16, 20u16)
-        assert ff.contains("FP")
-        assert ff.contains("aaaaaaaa")
+        std.r#test.assert_contains("ff", ff, "FP")
+        std.r#test.assert_contains("ff", ff, "aaaaaaaa")
         // Clear filter and verify G -> g shows disp[0] group header
         let _ = press(mut st, terminal.KEY_ESCAPE)
         let many: Vec<pgclot.adapters.store_ops.RunSummaryRow> = []
@@ -1185,7 +1192,7 @@ test "history: tri-state load error retryable with r, filtered FP column, and G-
         let _ = press(mut st, 103u32) // g
         assert st.history.scroll_offset == 0u64
         let gf = frame(mut st, 100u16, 16u16)
-        assert gf.contains("── fp:")
+        std.r#test.assert_contains("gf", gf, "── fp:")
     }
 }
 
@@ -1202,7 +1209,7 @@ test "diff: advice_added is C_RED, advice_resolved is C_GREEN, positive delta ro
         let st = pgclot.adapters.tui.views.TuiAppState.from_diff(move d, move a_for_state, b.clone())
         let lines = st.diff.lines(140u64, 24u64)
         let txt = lines_text(lines)
-        assert txt.contains("Δ rows +")
+        std.r#test.assert_contains("txt", txt, "Δ rows +")
         // Verify advice_added segment color is C_RED and resolved is C_GREEN (reverse diff)
         let last = lines[lines.len() - 1u64]
         let saw_red_added = false
@@ -1247,15 +1254,15 @@ test "number formatting edge cases and Inspector inclusive hit ratio / WAL / RED
         let _ = press(mut st, 74u32)
         let lines = pgclot.adapters.tui.view_tree.inspector_lines_wrapped(plan, plan.nodes[0u64], 0u64)
         let text = lines_text(lines)
-        assert text.contains("REDACTED")
-        assert text.contains("Hit ratio (incl.)")
-        assert text.contains("dirtied 3")
-        assert text.contains("written 1")
-        assert text.contains("WAL")
-        assert text.contains("rec 42")
-        assert text.contains("12.3x")
+        std.r#test.assert_contains("text", text, "REDACTED")
+        std.r#test.assert_contains("text", text, "Hit ratio (incl.)")
+        std.r#test.assert_contains("text", text, "dirtied 3")
+        std.r#test.assert_contains("text", text, "written 1")
+        std.r#test.assert_contains("text", text, "WAL")
+        std.r#test.assert_contains("text", text, "rec 42")
+        std.r#test.assert_contains("text", text, "12.3x")
         let f = frame(mut st, 120u16, 30u16)
-        assert f.contains("REDACTED")
+        std.r#test.assert_contains("f", f, "REDACTED")
     }
 }
 
@@ -1292,7 +1299,7 @@ test "TuiLaunchOptions no_color and ascii modes honor CLI flags" {
         assert !txt.contains("Δ")
         assert !txt.contains("●")
         assert !txt.contains("✓")
-        assert txt.contains("pgclot.")
+        std.r#test.assert_contains("txt", txt, "pgclot.")
     }
 }
 
@@ -1354,8 +1361,8 @@ test "P2 #7: inspecting Removed diff node restores Plan B on Advice, c/w, and Di
         st.diff.selected_idx = removed_row.unwrap_or(0u64)
         let _ = press(mut st, terminal.KEY_ENTER)
         assert st.screen == pgclot.adapters.tui.views.Screen.Tree
-        assert st.status_message.contains("Removed in B")
-        assert lines_text(st.frame_lines(120u64, 30u64)).contains("t_old")
+        std.r#test.assert_contains("st.status_message", st.status_message, "Removed in B")
+        std.r#test.assert_contains("lines_text(st.frame_lines(120u64, 30u64))", lines_text(st.frame_lines(120u64, 30u64)), "t_old")
 
         // Switch to Screen.Advice (3) -> Plan B must be restored
         let _ = press(mut st, 51u32)
@@ -1365,7 +1372,7 @@ test "P2 #7: inspecting Removed diff node restores Plan B on Advice, c/w, and Di
         let copy_eff = press(mut st, 99u32)
         assert kind(copy_eff) == "copy"
         if copy_eff is .CopyMarkdown { markdown } {
-            assert markdown.contains("t_new")
+            std.r#test.assert_contains("markdown", markdown, "t_new")
             assert !markdown.contains("t_old")
         }
         let web_eff = press(mut st, 119u32)
@@ -1395,11 +1402,11 @@ test "P2 #7: inspecting Removed diff node restores Plan B on Advice, c/w, and Di
         let _ = press(mut st, 50u32) // 2 -> Diff
         st.diff.selected_idx = removed_row.unwrap_or(0u64)
         let _ = press(mut st, terminal.KEY_ENTER)
-        assert lines_text(st.frame_lines(120u64, 30u64)).contains("t_old")
+        std.r#test.assert_contains("lines_text(st.frame_lines(120u64, 30u64))", lines_text(st.frame_lines(120u64, 30u64)), "t_old")
         let _ = press(mut st, 50u32) // 2 -> Diff
         let _ = press(mut st, 49u32) // 1 -> Tree
         let tree_txt = lines_text(st.frame_lines(120u64, 30u64))
-        assert tree_txt.contains("t_new")
+        std.r#test.assert_contains("tree_txt", tree_txt, "t_new")
         assert !tree_txt.contains("t_old")
     }
 }
@@ -1440,7 +1447,7 @@ test "P2 #8: Tree / filter refreshes viewport_rows and inspector_max without res
         let last_insp = std.text.trim(line_text(insp[insp.len() - 1u64]))
         assert last_insp.len() > 0u64
         let rendered = lines_text(st.frame_lines(100u64, 12u64))
-        assert rendered.contains(last_insp)
+        std.r#test.assert_contains("rendered", rendered, last_insp)
 
         // Clearing kept filter with Esc restores viewport_rows and clamps inspector_scroll
         let _ = press(mut st, terminal.KEY_ESCAPE)
@@ -1473,7 +1480,7 @@ test "P2 #9: DiffViewState renders REDACTED badge when DiffResult.redacted is tr
         let st = pgclot.adapters.tui.views.TuiAppState.from_plan(pa.clone())
         st.apply_diff(move rd)
         let f_red = frame(mut st, 120u16, 30u16)
-        assert f_red.contains("REDACTED")
+        std.r#test.assert_contains("f_red", f_red, "REDACTED")
 
         // Estimate diff with redaction enabled
         let ea = analyze("[{\"Plan\":{\"Node Type\":\"Seq Scan\",\"Relation Name\":\"t\",\"Alias\":\"t\",\"Plan Rows\":1,\"Total Cost\":100.0,\"Filter\":\"(x = 'secret')\"}}]")?
@@ -1487,8 +1494,8 @@ test "P2 #9: DiffViewState renders REDACTED badge when DiffResult.redacted is tr
         assert rd_est.diff.redacted
         st.apply_diff(move rd_est)
         let f_est = frame(mut st, 120u16, 30u16)
-        assert f_est.contains("REDACTED")
-        assert f_est.contains("ESTIMATE DIFF")
+        std.r#test.assert_contains("f_est", f_est, "REDACTED")
+        std.r#test.assert_contains("f_est", f_est, "ESTIMATE DIFF")
 
         // Non-redacted diff must not show REDACTED
         let rd_plain = pgclot_core.diff_analyses_with_plans(pa, pb, pgclot_core.DiffRequest {

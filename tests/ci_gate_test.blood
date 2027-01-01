@@ -307,7 +307,7 @@ test "estimate: each ANALYZE-only flag is exit 2" {
     let ev = pgclot.adapters.ci_gate.evaluate(d, a.has_buffers && b.has_buffers, c5)
     assert ev.exit_code == 2u8
     let msg = ev.error ?? ""
-    assert msg.contains("requires EXPLAIN ANALYZE; got estimate-only plan")
+    std.r#test.assert_contains("msg", msg, "requires EXPLAIN ANALYZE; got estimate-only plan")
 }
 
 test "estimate fixture 02 is estimate mode" {

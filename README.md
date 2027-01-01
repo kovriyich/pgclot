@@ -2,7 +2,7 @@
 
 # pgclot
 
-Local PostgreSQL `EXPLAIN` plan analyzer in a `~2.6 MiB` native binary with zero runtime dependencies.
+Local PostgreSQL `EXPLAIN` plan analyzer in a `~2.9 MiB` native binary with zero runtime dependencies.
 Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that cuts raw plans by 96%+ tokens for AI agents.
 
 [Install](#install) · [Work with an agent](#work-with-an-agent) · [Command line](#command-line) · [Performance](#performance) · [Build from source](#build-from-source) · [Report an issue](https://github.com/kovriyich/pgclot/issues/new/choose)
@@ -13,7 +13,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 
 </div>
 
-`pgclot` is a single native executable (`2.61 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
+`pgclot` is a single native executable (`2.88 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
 
 ## One binary, four ways to inspect plans
 
@@ -82,7 +82,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 | **Inputs** | `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN` (file, stdin `-`, or `pgclot run` via `psql`) |
 | **Outputs** | Terminal table, interactive TUI, offline HTML graph, budgeted JSON, Markdown |
 | **Local history** | Pure-Blood directory store (`index.json` + `blobs/`, `@tag`, `#id`, `latest`, `prev`, query fingerprints) |
-| **Binary size** | `2.61 MiB` (`--opt s --lto full`, zero runtime dependencies) |
+| **Binary size** | `2.88 MiB` (`--opt 3 --lto full`, zero runtime dependencies) |
 
 ## Work with an agent
 
@@ -183,16 +183,16 @@ Both `FORMAT JSON` and plain-text `EXPLAIN` are supported; `EXPLAIN (ANALYZE, BU
 
 ## Performance
 
-Measured on Apple Silicon (`macOS arm64`) with `./scripts/bench_dod.sh` (`25` iterations, startup floor `2.38 ms` CPU / `12.56 ms` wall):
+Measured on Apple Silicon (`macOS arm64`) with `./scripts/bench_dod.sh` (`25` iterations, startup floor `2.32 ms` CPU / `12.86 ms` wall):
 
 | Metric | Measured |
 |---|---|
-| Analyze 500 nodes (compute CPU p95) | `4.37 ms` (cold wall p50/p95: `14.46 / 15.91 ms`) |
-| Analyze 2,000 nodes (compute CPU p95) | `4.25 ms` (cold wall p50/p95: `15.03 / 15.86 ms`) |
-| Diff 500 nodes (compute CPU p95) | `2.71 ms` (cold wall p50/p95: `13.46 / 13.96 ms`) |
-| Peak RSS — CLI (`analyze 500`) | `4.50 MiB` |
-| Peak RSS — TUI (`open 500`) | `4.36 MiB` |
-| Release binary (`--opt s --lto full`) | `2,736,275 B` (`2.61 MiB`) |
+| Analyze 500 nodes (compute CPU p95) | `4.32 ms` (cold wall p50/p95: `15.76 / 16.80 ms`) |
+| Analyze 2,000 nodes (compute CPU p95) | `4.62 ms` (cold wall p50/p95: `16.87 / 17.81 ms`) |
+| Diff 500 nodes (compute CPU p95) | `4.46 ms` (cold wall p50/p95: `16.02 / 17.09 ms`) |
+| Peak RSS — CLI (`analyze 500`) | `4.23 MiB` |
+| Peak RSS — TUI (`open 500`) | `4.27 MiB` |
+| Release binary (`--opt 3 --lto full`) | `3,015,299 B` (`2.88 MiB`) |
 
 Reproducible token compression (`--format json --budget 300`, ~4 bytes/token):
 
@@ -217,13 +217,13 @@ Build, verify, and run tests:
 
 ```bash
 blood pkg fetch
-blood build --opt s --lto full
+blood build --opt 3 --lto full
 blood check
 ./scripts/guardrails.sh ./pgclot
 blood test
 ```
 
-Always build with `--opt s --lto full`: it keeps the release binary compact (`~2.6 MiB`) and within the `4.0 MiB` size guardrail under Blood `v0.0.30`.
+Release builds use `--opt 3 --lto full` for maximum runtime speed while staying comfortably under the `4.0 MiB` binary size guardrail (`~2.9 MiB` on Blood `v0.0.30`).
 
 ## What's in the repo
 

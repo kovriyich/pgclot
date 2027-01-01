@@ -59,8 +59,8 @@ test "quoted identifiers preserve case and reject unterminated" {
     let sql = r#"SELECT "col;name""quoted" FROM "MyTable""#
     assert run_ok(sql, false)
     let norm = pgclot_core.sql_lex.normalize_sql(sql)
-    assert norm.contains(r#""MyTable""#)
-    assert norm.contains(r#""col;name""quoted""#)
+    std.r#test.assert_contains("norm", norm, r#""MyTable""#)
+    std.r#test.assert_contains("norm", norm, r#""col;name""quoted""#)
     assert !run_ok(r#"SELECT "unclosed"#, false)
 }
 
@@ -120,7 +120,7 @@ test "bare uuid literals tokenize and normalize" {
     let ptoks = pgclot_core.sql_lex.tokenize(prefixed, .StrictSql)?
     assert count_tokens(ptoks, .UuidLit) == 0u64
     let norm = pgclot_core.sql_lex.normalize_sql(sql)
-    assert norm.contains("?")
+    std.r#test.assert_contains("norm", norm, "?")
     assert !norm.contains("550e8400")
     let pred = pgclot_core.sql_lex.extract_predicate_tokens("(id = 550e8400-e29b-41d4-a716-446655440000)")
     assert pred.contains("?")
@@ -128,7 +128,7 @@ test "bare uuid literals tokenize and normalize" {
         "SELECT * FROM t WHERE id = 550e8400-e29b-41d4-a716-446655440000",
         redact_opts(),
     )
-    assert red.contains("'***'")
+    std.r#test.assert_contains("red", red, "'***'")
     assert !red.contains("550e8400")
 }
 

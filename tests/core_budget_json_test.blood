@@ -72,16 +72,16 @@ test "guardrail 1 analysis budget 200 300 600 on heavy fixtures" {
             let j07 = pgclot_core.format_analysis_json(p07, .Some(b))?
             assert j07.len() <= lim
             assert_valid_json(j07)
-            assert j07.contains("\"schema_version\":\"1.0\"")
-            assert j07.contains("\"kind\":\"plan\"")
-            assert j07.contains("\"truncated\":true")
+            std.r#test.assert_contains("j07", j07, "\"schema_version\":\"1.0\"")
+            std.r#test.assert_contains("j07", j07, "\"kind\":\"plan\"")
+            std.r#test.assert_contains("j07", j07, "\"truncated\":true")
 
             let j08 = pgclot_core.format_analysis_json(p08, .Some(b))?
             assert j08.len() <= lim
             assert_valid_json(j08)
-            assert j08.contains("\"schema_version\":\"1.0\"")
-            assert j08.contains("\"kind\":\"plan\"")
-            assert j08.contains("\"truncated\":true")
+            std.r#test.assert_contains("j08", j08, "\"schema_version\":\"1.0\"")
+            std.r#test.assert_contains("j08", j08, "\"kind\":\"plan\"")
+            std.r#test.assert_contains("j08", j08, "\"truncated\":true")
         }
     }
 }
@@ -128,13 +128,13 @@ test "guardrail 1 dense diff budget 200 300 600 preserves null delta_pct and cri
             let j = pgclot_core.format_diff_json(d, .Some(bv))?
             assert j.len() <= lim
             assert_valid_json(j)
-            assert j.contains("\"a\":0")
-            assert j.contains("\"delta_pct\":null")
+            std.r#test.assert_contains("j", j, "\"a\":0")
+            std.r#test.assert_contains("j", j, "\"delta_pct\":null")
             assert !j.contains("NaN")
             assert !j.contains("Infinity")
             assert !j.contains("-0.0")
             if bv >= 300u64 {
-                assert j.contains("TEMP_DISK_SPILL")
+                std.r#test.assert_contains("j", j, "TEMP_DISK_SPILL")
             }
         }
     }
@@ -160,7 +160,7 @@ test "step 4 extreme stress at budget 200 stays valid and within 760 bytes" {
         let j = pgclot_core.format_analysis_json(p, .Some(200u64))?
         assert j.len() <= 760u64
         assert_valid_json(j)
-        assert j.contains("\"truncated\":true")
+        std.r#test.assert_contains("j", j, "\"truncated\":true")
 
         let a = analyze_fx("07_partitions_250_nodes.json")?
         let b = analyze_fx("08_disk_spill_and_lossy.json")?
@@ -169,7 +169,7 @@ test "step 4 extreme stress at budget 200 stays valid and within 760 bytes" {
         let dj = pgclot_core.format_diff_json(d, .Some(200u64))?
         assert dj.len() <= 760u64
         assert_valid_json(dj)
-        assert dj.contains("\"truncated\":true")
+        std.r#test.assert_contains("dj", dj, "\"truncated\":true")
     }
 }
 
@@ -179,12 +179,12 @@ test "omit-empty preserves zero ids, shared_hit_ratio 0.0 and diff_summary field
     assert plan.summary.buffers.shared_hit_ratio == .Some(0.0)
     let j = pgclot_core.format_analysis_json(plan, .Some(600u64))?
     assert_valid_json(j)
-    assert j.contains("\"schema_version\":\"1.0\"")
-    assert j.contains("\"kind\":\"plan\"")
-    assert j.contains("\"truncated\":")
-    assert j.contains("\"id\":0")
-    assert j.contains("\"node_id\":0")
-    assert j.contains("\"shared_hit_ratio\":0")
+    std.r#test.assert_contains("j", j, "\"schema_version\":\"1.0\"")
+    std.r#test.assert_contains("j", j, "\"kind\":\"plan\"")
+    std.r#test.assert_contains("j", j, "\"truncated\":")
+    std.r#test.assert_contains("j", j, "\"id\":0")
+    std.r#test.assert_contains("j", j, "\"node_id\":0")
+    std.r#test.assert_contains("j", j, "\"shared_hit_ratio\":0")
 }
 
 test "utf8-safe json-aware truncation handles cyrillic and control bytes" {
@@ -209,22 +209,22 @@ test "full json mode includes spec fields and omits internal fields" {
         let p09 = analyze_fx("09_pg17_pg18_features.json")?
         let j = pgclot_core.format_analysis_json(p09, .None)?
         assert_valid_json(j)
-        assert j.contains("\"settings\":{\"effective_cache_size\":\"4GB\",\"work_mem\":\"16MB\"}")
-        assert j.contains("\"io_timing_inclusive_ms\"")
-        assert j.contains("\"io_timing_exclusive_ms\"")
-        assert j.contains("\"io_wall_ms\"")
-        assert j.contains("\"attribution\"")
-        assert j.contains("\"query_identifier\":\"-5093509354952238597\"")
+        std.r#test.assert_contains("j", j, "\"settings\":{\"effective_cache_size\":\"4GB\",\"work_mem\":\"16MB\"}")
+        std.r#test.assert_contains("j", j, "\"io_timing_inclusive_ms\"")
+        std.r#test.assert_contains("j", j, "\"io_timing_exclusive_ms\"")
+        std.r#test.assert_contains("j", j, "\"io_wall_ms\"")
+        std.r#test.assert_contains("j", j, "\"attribution\"")
+        std.r#test.assert_contains("j", j, "\"query_identifier\":\"-5093509354952238597\"")
         assert !j.contains("\"has_io_timing\"")
         assert !j.contains("\"cte_def_node_id\"")
 
         let d = pgclot_core.diff.diff_plans(p09, "a", p09, "b", pgclot_core.model.DiffOptions.default())
         let dj = pgclot_core.format_diff_json(d, .None)?
         assert_valid_json(dj)
-        assert dj.contains("\"plan_a_nodes\"")
-        assert dj.contains("\"plan_b_nodes\"")
-        assert dj.contains("\"ref\":\"a\"")
-        assert dj.contains("\"ref\":\"b\"")
+        std.r#test.assert_contains("dj", dj, "\"plan_a_nodes\"")
+        std.r#test.assert_contains("dj", dj, "\"plan_b_nodes\"")
+        std.r#test.assert_contains("dj", dj, "\"ref\":\"a\"")
+        std.r#test.assert_contains("dj", dj, "\"ref\":\"b\"")
     }
 }
 
@@ -245,7 +245,7 @@ test "review fix 13: binary search scales on 4000-node plan" {
     let j = pgclot_core.format_analysis_json(plan, .Some(50000u64))?
     assert j.len() <= pgclot_core.budget_json.budget_byte_limit(50000u64)
     assert_valid_json(j)
-    assert j.contains("\"nodes\":[")
+    std.r#test.assert_contains("j", j, "\"nodes\":[")
 }
 
 test "review fix 14: budget diff plan_a_nodes and plan_b_nodes are compact omit-empty" {
@@ -255,8 +255,8 @@ test "review fix 14: budget diff plan_a_nodes and plan_b_nodes are compact omit-
         let d = pgclot_core.diff.diff_plans(a, "a", b, "b", pgclot_core.model.DiffOptions.default())
         let j = pgclot_core.format_diff_json(d, .Some(5000u64))?
         assert_valid_json(j)
-        assert j.contains("\"plan_a_nodes\":[")
-        assert j.contains("\"plan_b_nodes\":[")
+        std.r#test.assert_contains("j", j, "\"plan_a_nodes\":[")
+        std.r#test.assert_contains("j", j, "\"plan_b_nodes\":[")
         assert !j.contains("\"sort_method\":null")
         assert !j.contains("\"temp_read\":0")
     }
@@ -286,9 +286,9 @@ test "review fix 16: emergency tier 2 keeps both execution_ms and delta_pct null
         let j = pgclot_core.format_diff_json(d, .Some(200u64))?
         assert j.len() <= 760u64
         assert_valid_json(j)
-        assert j.contains("\"execution_ms\":")
-        assert j.contains("\"temp_written_blocks\":")
-        assert j.contains("\"delta_pct\":null")
+        std.r#test.assert_contains("j", j, "\"execution_ms\":")
+        std.r#test.assert_contains("j", j, "\"temp_written_blocks\":")
+        std.r#test.assert_contains("j", j, "\"delta_pct\":null")
     }
 }
 
@@ -304,8 +304,8 @@ test "HIGH-13 and HIGH-14: full mode preserves truncated/omitted_nodes, diff emi
     pt.omitted_nodes = 17u32
     let jt = pgclot_core.format_analysis_json(pt, .None)?
     assert_valid_json(jt)
-    assert jt.contains("\"truncated\":true")
-    assert jt.contains("\"omitted_nodes\":17")
+    std.r#test.assert_contains("jt", jt, "\"truncated\":true")
+    std.r#test.assert_contains("jt", jt, "\"omitted_nodes\":17")
 
     // Full mode preserves truncated / omitted_nodes and redacted on DiffResult
     let d = pgclot_core.diff_analyses(
@@ -322,16 +322,16 @@ test "HIGH-13 and HIGH-14: full mode preserves truncated/omitted_nodes, diff emi
     d.omitted_nodes = 9u32
     let dfull = pgclot_core.format_diff_json(d, .None)?
     assert_valid_json(dfull)
-    assert dfull.contains("\"redacted\":true")
-    assert dfull.contains("\"truncated\":true")
-    assert dfull.contains("\"omitted_nodes\":9")
+    std.r#test.assert_contains("dfull", dfull, "\"redacted\":true")
+    std.r#test.assert_contains("dfull", dfull, "\"truncated\":true")
+    std.r#test.assert_contains("dfull", dfull, "\"omitted_nodes\":9")
 
     // Estimate budget mode emits redacted and delta_total_cost sorted by abs(delta_total_cost)
     let dbud = pgclot_core.format_diff_json(d, .Some(600u64))?
     assert_valid_json(dbud)
     assert dbud.len() <= pgclot_core.budget_json.budget_byte_limit(600u64)
-    assert dbud.contains("\"redacted\":true")
-    assert dbud.contains("\"delta_total_cost\":")
+    std.r#test.assert_contains("dbud", dbud, "\"redacted\":true")
+    std.r#test.assert_contains("dbud", dbud, "\"delta_total_cost\":")
     // big_t (+398) / Append (+400) must appear before small_t (+2)
     let pos_big = std.text.find(dbud, "398") ?? 999999u64
     let pos_small = std.text.find(dbud, "small_t") ?? 999999u64
@@ -356,7 +356,7 @@ test "HIGH-13: binary search budget fallback handles large advice and shape_chan
     let j = pgclot_core.format_analysis_json(p, .Some(800u64))?
     assert_valid_json(j)
     assert j.len() <= pgclot_core.budget_json.budget_byte_limit(800u64)
-    assert j.contains("\"truncated\":true")
+    std.r#test.assert_contains("j", j, "\"truncated\":true")
 
     let d = pgclot_core.diff.diff_plans(p, "a", p, "b", pgclot_core.model.DiffOptions.default())
     let shapes: Vec<str> = []
@@ -369,5 +369,5 @@ test "HIGH-13: binary search budget fallback handles large advice and shape_chan
     let dj = pgclot_core.format_diff_json(d, .Some(800u64))?
     assert_valid_json(dj)
     assert dj.len() <= pgclot_core.budget_json.budget_byte_limit(800u64)
-    assert dj.contains("\"truncated\":true")
+    std.r#test.assert_contains("dj", dj, "\"truncated\":true")
 }

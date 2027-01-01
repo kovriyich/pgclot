@@ -13,11 +13,6 @@ priv fn fixture(name: str) -> pgclot_core.model.AnalysisResult needs { std.sys.F
     analyze(read_fixture(name)?)?
 }
 
-priv fn approx(a: f64, b: f64) -> bool {
-    let d = a - b
-    if d < 0.0 { -d < 0.0001 } else { d < 0.0001 }
-}
-
 priv fn dp(a: pgclot_core.model.AnalysisResult, b: pgclot_core.model.AnalysisResult) -> pgclot_core.model.DiffResult {
     pgclot_core.diff.diff_plans(a, "A", b, "B", pgclot_core.model.DiffOptions.default())
 }
@@ -49,7 +44,7 @@ test "delta_pct follows RFC 8259 null rule" {
     let n = pgclot_core.model.MetricDelta.compute(0.0, 512.0)
     assert n.delta_pct == .None
     let r = pgclot_core.model.MetricDelta.compute(482.5, 14.82)
-    assert approx(r.delta_pct ?? 0.0, -96.9285)
+    std.r#test.assert_close("r.delta_pct ?? 0.0", r.delta_pct ?? 0.0, -96.9285, 0.0001)
     let d = dp(sp(0.0, 0u64, true)?, sp(0.0, 512u64, true)?)
     assert d.diff_summary.total_buffers.delta_pct == .None
 }
@@ -180,7 +175,7 @@ test "estimate neutral still reports shape changes" {
 test "summary has eight metrics and advice arrays are sorted" {
     provide { std.sys.Host } {
         let d = dp(fixture("11_diff_pairs/04_spill_regression_a.json")?, fixture("11_diff_pairs/04_spill_regression_b.json")?)
-        assert approx(d.diff_summary.execution_ms.a, 80.0)
+        std.r#test.assert_close("d.diff_summary.execution_ms.a", d.diff_summary.execution_ms.a, 80.0, 0.0001)
         assert d.diff_summary.temp_written_blocks.a == 0.0
         assert d.diff_summary.temp_written_blocks.b == 512.0
         assert d.diff_summary.temp_written_blocks.delta_pct == .None

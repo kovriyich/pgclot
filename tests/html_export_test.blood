@@ -54,7 +54,7 @@ test "VIEWER_HTML is byte-for-byte identical to assets/viewer.html" {
         let disk = std.sys.Fs.read_text("assets/viewer.html")?
         assert pgclot.adapters.html_export.VIEWER_HTML == disk
         assert disk.len() <= 98304u64
-        assert std.text.contains(disk, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
+        std.r#test.assert_contains("disk", disk, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
         assert !std.text.contains(disk, "https://")
         assert !std.text.contains(disk, "http://")
         assert !std.text.contains(disk, "innerHTML")
@@ -96,15 +96,15 @@ test "open_plan_in_browser embeds an XSS-safe AnalysisResult" {
             assert !std.text.contains(data, "&")
             assert !std.text.contains(data, s2028)
             assert !std.text.contains(data, s2029)
-            assert std.text.contains(data, "\\u003c")
-            assert std.text.contains(data, "\\u003e")
-            assert std.text.contains(data, "\\u0026")
-            assert std.text.contains(data, "\\u2028")
-            assert std.text.contains(data, "\\u2029")
-            assert std.text.contains(data, "заказ — € 🚀")
-            assert std.text.contains(data, "a\\\\b\\\"c")
-            assert std.text.contains(data, "line1\\nline2")
-            assert std.text.contains(data, "\\u0001")
+            std.r#test.assert_contains("data", data, "\\u003c")
+            std.r#test.assert_contains("data", data, "\\u003e")
+            std.r#test.assert_contains("data", data, "\\u0026")
+            std.r#test.assert_contains("data", data, "\\u2028")
+            std.r#test.assert_contains("data", data, "\\u2029")
+            std.r#test.assert_contains("data", data, "заказ — € 🚀")
+            std.r#test.assert_contains("data", data, "a\\\\b\\\"c")
+            std.r#test.assert_contains("data", data, "line1\\nline2")
+            std.r#test.assert_contains("data", data, "\\u0001")
             let ctrl = std.text.from_scalar(1u32)
             let nl = std.text.from_scalar(10u32)
             assert !std.text.contains(data, ctrl)
@@ -131,9 +131,9 @@ test "open_plan_in_browser on fixture 01 injects the plan and drops the placehol
             let html = std.sys.Fs.read_text(p)?
             assert !std.text.contains(html, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
             assert !std.text.contains(html, "__PGCLOT_DATA__</script>")
-            assert std.text.contains(html, "<canvas")
-            assert std.text.contains(html, "\"schema_version\":\"1.0\"")
-            assert std.text.contains(html, "\"kind\":\"plan\"")
+            std.r#test.assert_contains("html", html, "<canvas")
+            std.r#test.assert_contains("html", html, "\"schema_version\":\"1.0\"")
+            std.r#test.assert_contains("html", html, "\"kind\":\"plan\"")
             assert !std.text.contains(html, "http://")
             assert !std.text.contains(html, "https://")
         }
@@ -155,12 +155,12 @@ test "open_diff_in_browser embeds both node lists" {
             let p = pgclot.adapters.html_export.open_diff_in_browser(d)?
             let html = std.sys.Fs.read_text(p)?
             assert !std.text.contains(html, pgclot.adapters.html_export.DATA_PLACEHOLDER_TAG)
-            assert std.text.contains(html, "\"kind\":\"diff\"")
-            assert std.text.contains(html, "plan_a_nodes")
-            assert std.text.contains(html, "plan_b_nodes")
-            assert std.text.contains(html, "diff_summary")
-            assert std.text.contains(html, "advice_added")
-            assert std.text.contains(html, "advice_resolved")
+            std.r#test.assert_contains("html", html, "\"kind\":\"diff\"")
+            std.r#test.assert_contains("html", html, "plan_a_nodes")
+            std.r#test.assert_contains("html", html, "plan_b_nodes")
+            std.r#test.assert_contains("html", html, "diff_summary")
+            std.r#test.assert_contains("html", html, "advice_added")
+            std.r#test.assert_contains("html", html, "advice_resolved")
             assert !std.text.contains(html, "http://")
             assert !std.text.contains(html, "https://")
             assert_valid_json(data_section(html))?
@@ -192,7 +192,7 @@ test "streaming export writes a private unique file and honors TMPDIR" {
             std.sys.Env.Test.set("PATH", dir)
             let p1 = pgclot.adapters.html_export.open_plan_in_browser(plan)?
             let p2 = pgclot.adapters.html_export.open_plan_in_browser(plan)?
-            assert p1 != p2
+            std.r#test.assert_ne("p1", p1, p2)
             assert std.text.starts_with(p1, "${dir}/pgclot-")
             assert std.text.ends_with(p1, ".html")
             assert is_private_readable(p1)?
@@ -271,7 +271,7 @@ test "open_plan_in_browser keeps the temp path when the opener fails" {
                 e => fail e,
             }
             let path = got ?? ""
-            assert path != ""
+            std.r#test.assert_ne("path", path, "")
             assert std.text.starts_with(path, "${dir}/pgclot-")
             assert std.text.starts_with(std.sys.Fs.read_text(path)?, "<!DOCTYPE html>")
         }
@@ -297,7 +297,7 @@ test "open_plan_in_browser reports OpenerNotFound with the temp path" {
                 e => fail e,
             }
             let path = got ?? ""
-            assert path != ""
+            std.r#test.assert_ne("path", path, "")
             assert std.text.starts_with(std.sys.Fs.read_text(path)?, "<!DOCTYPE html>")
         }
     }

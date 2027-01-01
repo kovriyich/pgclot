@@ -1,14 +1,5 @@
 namespace pgclot_core_model_test
 
-priv fn approx(a: f64, b: f64) -> bool {
-    let d = a - b
-    if d < 0.0 {
-        -d < 0.000001
-    } else {
-        d < 0.000001
-    }
-}
-
 test "model constants match the v1.0 contract" {
     assert pgclot_core.model.SCHEMA_VERSION == "1.0"
     assert pgclot_core.model.BLCKSZ == 8192u64
@@ -38,22 +29,18 @@ test "metric delta computes RFC 8259 safe percentages" {
     assert zero_neg.delta_pct == .None
 
     let up = pgclot_core.model.MetricDelta.compute(100.0, 125.0)
-    assert approx(up.delta, 25.0)
-    assert match up.delta_pct {
-        .Some(v) => approx(v, 25.0),
-        .None => false,
-    }
+    std.r#test.assert_close("up.delta", up.delta, 25.0, 0.000001)
+    let .Some(up_pct) = up.delta_pct else { assert false; return }
+    std.r#test.assert_close("up.delta_pct", up_pct, 25.0, 0.000001)
 
     let down = pgclot_core.model.MetricDelta.compute(100.0, 0.0)
-    assert approx(down.delta, -100.0)
-    assert match down.delta_pct {
-        .Some(v) => approx(v, -100.0),
-        .None => false,
-    }
+    std.r#test.assert_close("down.delta", down.delta, -100.0, 0.000001)
+    let .Some(down_pct) = down.delta_pct else { assert false; return }
+    std.r#test.assert_close("down.delta_pct", down_pct, -100.0, 0.000001)
 
     // HIGH-11: negative baseline and non-finite inputs never flip sign or emit NaN/Inf
     let neg_base = pgclot_core.model.MetricDelta.compute(-10.0, 20.0)
-    assert approx(neg_base.delta, 30.0)
+    std.r#test.assert_close("neg_base.delta", neg_base.delta, 30.0, 0.000001)
     assert neg_base.delta_pct == .None
 
     let nan_val = 0.0 / 0.0
@@ -113,7 +100,7 @@ test "buffers IO and serialization helpers" {
         temp_write: 0.75,
         io_legacy_combined: true,
     }
-    assert approx(io1.total_ms(), 8.0)
+    std.r#test.assert_close("io1.total_ms()", io1.total_ms(), 8.0, 0.000001)
     assert io1.has_any()
     assert io1.io_legacy_combined
 
@@ -191,12 +178,12 @@ test "core error variants exit code and display contract" {
 
     let e9 = pgclot_core.model.CoreError.IncompatibleFlags { message: "--save --redact-all" }
     assert e9.exit_code() == 2
-    assert e9.display().contains("--save --redact-all")
+    std.r#test.assert_contains("e9.display()", e9.display(), "--save --redact-all")
 
     let e10 = pgclot_core.model.CoreError.InvalidInput { message: "not an EXPLAIN plan" }
     assert e10.exit_code() == 2
-    assert e10.display().contains("invalid input")
-    assert e10.display().contains("not an EXPLAIN plan")
+    std.r#test.assert_contains("e10.display()", e10.display(), "invalid input")
+    std.r#test.assert_contains("e10.display()", e10.display(), "not an EXPLAIN plan")
 }
 
 test "buffer arithmetic saturates on crafted large values" {

@@ -535,7 +535,7 @@ priv fn try_match_typed_literal_prefix(
 }
 
 // ---------------------------------------------------------------------------
-// IdentifierMap resolution helpers (O(1) hash Map lookups, zero clones on hit)
+// IdentifierMap resolution helpers (O(log n) BTreeMap lookups, zero clones on hit)
 // ---------------------------------------------------------------------------
 
 priv fn push_resolved_prefix(mut out: std.bytes.Bytes, m: IdentifierMap, key: str) {

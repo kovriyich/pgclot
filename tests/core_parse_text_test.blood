@@ -1,10 +1,5 @@
 namespace pgclot_core_parse_text_test
 
-priv fn approx(a: f64, b: f64) -> bool {
-    let d = a - b
-    if d < 0.0 { -d < 0.01 } else { d < 0.01 }
-}
-
 priv fn analyze(input: str) -> pgclot_core.model.AnalysisResult fails { pgclot_core.model.CoreError } {
     pgclot_core.analyze_input(input, pgclot_core.AnalyzeOptions.default())?
 }
@@ -98,8 +93,8 @@ test "parse_text: JSON vs text semantic parity and zero-churn cross-format diff"
     assert pt.input_format == "text"
     assert pj.nodes.len() == pt.nodes.len()
     assert pj.meta.query_fingerprint == pt.meta.query_fingerprint
-    assert approx(pj.summary.execution_ms, pt.summary.execution_ms)
-    assert approx(pj.summary.planning_ms, pt.summary.planning_ms)
+    std.r#test.assert_close("pj.summary.execution_ms", pj.summary.execution_ms, pt.summary.execution_ms, 0.01)
+    std.r#test.assert_close("pj.summary.planning_ms", pj.summary.planning_ms, pt.summary.planning_ms, 0.01)
     assert pj.summary.buffers.shared_hit == pt.summary.buffers.shared_hit
     assert pj.summary.buffers.shared_read == pt.summary.buffers.shared_read
     assert pt.nodes[3u64].to_raw_details().scan_direction == .Some("Backward")
@@ -175,15 +170,15 @@ test "parse_text: PG 14-18 I/O Timings, WAL, JIT Deform, Serialization, Settings
     assert p.has_buffers
     assert p.has_io_timing
     assert p.meta.query_identifier == .Some("-1234567890")
-    assert approx(p.summary.planning_memory_used_kb, 100.0)
-    assert approx(p.summary.planning_memory_allocated_kb, 256.0)
+    std.r#test.assert_close("p.summary.planning_memory_used_kb", p.summary.planning_memory_used_kb, 100.0, 0.01)
+    std.r#test.assert_close("p.summary.planning_memory_allocated_kb", p.summary.planning_memory_allocated_kb, 256.0, 0.01)
     assert p.summary.serialization.format == "binary"
     assert p.summary.serialization.output_volume_kb == 12u64
     assert p.nodes[0u64].wal().records == 45u64
     assert p.nodes[0u64].wal().fpi == 3u64
     assert p.nodes[0u64].wal().bytes == 18432u64
     assert p.nodes[0u64].io_timing_inclusive().io_legacy_combined
-    assert approx(p.nodes[0u64].io_timing_inclusive().temp_read, 1.0)
+    std.r#test.assert_close("p.nodes[0u64].io_timing_inclusive().temp_read", p.nodes[0u64].io_timing_inclusive().temp_read, 1.0, 0.01)
     assert p.meta.settings.len() == 2u64
     assert p.meta.settings[0u64].0 == "search_path"
     assert p.meta.settings[0u64].1 == "public, extensions"
@@ -191,8 +186,8 @@ test "parse_text: PG 14-18 I/O Timings, WAL, JIT Deform, Serialization, Settings
     assert p.meta.settings[1u64].1 == "16MB"
     if p.jit is .Some(j) {
         assert j.functions == 7u64
-        assert approx(j.timing_deform_ms, 0.5)
-        assert approx(j.timing_total_ms, 7.0)
+        std.r#test.assert_close("j.timing_deform_ms", j.timing_deform_ms, 0.5, 0.01)
+        std.r#test.assert_close("j.timing_total_ms", j.timing_total_ms, 7.0, 0.01)
     } else {
         assert false
     }
@@ -235,7 +230,7 @@ test "parse_text: fail-closed text redaction and reloadability" {
     assert !redacted.contains("alice@secret.test")
     assert !redacted.contains("sk-live-123")
     assert !redacted.contains("tenant_private")
-    assert redacted.contains("'16MB'")
+    std.r#test.assert_contains("redacted", redacted, "'16MB'")
 
     // Must re-parse cleanly (load_run parity)
     let reloaded = analyze(redacted)?
@@ -326,7 +321,7 @@ test "parse_text review fixes: redact bypass, multiline quotes, worker sort, str
     let plus_plan = "Seq Scan on orders  (cost=0.00..10.00 rows=5 width=8)\n  Filter: (a +\n    b = 1)"
     let pp = analyze(plus_plan)?
     let f = pp.nodes[0u64].filter ?? ""
-    assert f.contains("+")
+    std.r#test.assert_contains("f", f, "+")
 }
 
 test "parse_text review round 2: inner joins, SetOp/Custom Scan heads, quoted idents and comments in redact" {
@@ -357,22 +352,22 @@ test "parse_text review round 2: inner joins, SetOp/Custom Scan heads, quoted id
     let dq_plan = "Seq Scan on a  (cost=0.00..20.00 rows=100 width=16) (actual time=0.1..5.0 rows=100 loops=1)\n  Filter: (\"user's_note\" = 'secret_val'::text)\n  Buffers: shared hit=30 read=5\nPlanning Time: 0.500 ms\nExecution Time: 11.000 ms"
     let red_dq = pgclot_core.redact_raw_input_for_save(dq_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
     assert !red_dq.contains("secret_val")
-    assert red_dq.contains("Buffers: shared hit=30 read=5")
-    assert red_dq.contains("Planning Time: 0.500 ms")
-    assert red_dq.contains("Execution Time: 11.000 ms")
+    std.r#test.assert_contains("red_dq", red_dq, "Buffers: shared hit=30 read=5")
+    std.r#test.assert_contains("red_dq", red_dq, "Planning Time: 0.500 ms")
+    std.r#test.assert_contains("red_dq", red_dq, "Execution Time: 11.000 ms")
     let reloaded_dq = analyze(red_dq)?
     assert reloaded_dq.summary.buffers.shared_hit == 30u64
     assert reloaded_dq.summary.buffers.shared_read == 5u64
-    assert approx(reloaded_dq.summary.execution_ms, 11.0)
-    assert approx(reloaded_dq.summary.planning_ms, 0.5)
+    std.r#test.assert_close("reloaded_dq.summary.execution_ms", reloaded_dq.summary.execution_ms, 11.0, 0.01)
+    std.r#test.assert_close("reloaded_dq.summary.planning_ms", reloaded_dq.summary.planning_ms, 0.5, 0.01)
 
     let cmt_plan = "Seq Scan on a  (cost=0.00..20.00 rows=100 width=16) (actual time=0.1..5.0 rows=100 loops=1)\n  Remote SQL: SELECT id FROM remote_tbl -- don't fail\n  Buffers: shared hit=12 read=3\nExecution Time: 9.000 ms"
     let red_cmt = pgclot_core.redact_raw_input_for_save(cmt_plan, "text", pgclot_core.model.DEFAULT_MAX_INPUT_BYTES)?
-    assert red_cmt.contains("Buffers: shared hit=12 read=3")
-    assert red_cmt.contains("Execution Time: 9.000 ms")
+    std.r#test.assert_contains("red_cmt", red_cmt, "Buffers: shared hit=12 read=3")
+    std.r#test.assert_contains("red_cmt", red_cmt, "Execution Time: 9.000 ms")
     let reloaded_cmt = analyze(red_cmt)?
     assert reloaded_cmt.summary.buffers.shared_hit == 12u64
-    assert approx(reloaded_cmt.summary.execution_ms, 9.0)
+    std.r#test.assert_close("reloaded_cmt.summary.execution_ms", reloaded_cmt.summary.execution_ms, 9.0, 0.01)
 }
 
 test "CRIT-1: non-ASCII UTF-8 quoted idents, settings, and CSV lines never trap" {
@@ -388,10 +383,10 @@ test "CRIT-4 & HIGH-10: JSON operator -> and indented footers do not corrupt pla
     let plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4) (actual time=0.01..1.00 rows=1 loops=1)\n  Filter: (payload\n    -> 'secret_token_field' = 'sk-live-999'\n    AND note = 'Execution Time: 9999.0 ms\nSettings: work_mem = ''1GB'''\n    AND Execution Time: 8888.0 ms)\nExecution Time: 2.000 ms"
     let p = analyze(plan)?
     assert p.nodes.len() == 1u64
-    assert approx(p.summary.execution_ms, 2.0)
+    std.r#test.assert_close("p.summary.execution_ms", p.summary.execution_ms, 2.0, 0.01)
     assert p.meta.settings.len() == 0u64
     let flt = p.nodes[0u64].filter ?? ""
-    assert flt.contains("secret_token_field")
+    std.r#test.assert_contains("flt", flt, "secret_token_field")
 
     // Redacting the analyzed plan hides the secret under both --redact and --redact-all
     let red_lit = pgclot_core.redact_analysis(p.clone(), .LiteralsOnly)
@@ -463,7 +458,7 @@ test "Blocker #2, #3 & P2 #3: non-ASCII dollar tags, $-idents, comma split, soft
     let p_nadq = analyze(nadq)?
     assert p_nadq.nodes.len() == 1u64
     assert p_nadq.summary.buffers.shared_hit == 5u64
-    assert approx(p_nadq.summary.execution_ms, 2.5)
+    std.r#test.assert_close("p_nadq.summary.execution_ms", p_nadq.summary.execution_ms, 2.5, 0.01)
 
     // Blocker #3: unquoted identifier with $ (price$usd$) must not swallow child nodes or Execution Time
     let dollar_ident = "Hash Join  (cost=0.00..20.00 rows=10 width=8) (actual time=0.1..4.0 rows=10 loops=1)\n  Join Filter: (price$$usd$$ > 100 AND col1$$eur$$ < 200)\n  ->  Seq Scan on orders  (cost=0.00..10.00 rows=10 width=8) (actual time=0.05..2.0 rows=10 loops=1)\nExecution Time: 4.500 ms"
@@ -471,7 +466,7 @@ test "Blocker #2, #3 & P2 #3: non-ASCII dollar tags, $-idents, comma split, soft
     assert p_di.nodes.len() == 2u64
     assert p_di.nodes[1u64].node_type == "Seq Scan"
     assert p_di.nodes[1u64].relation == .Some("orders")
-    assert approx(p_di.summary.execution_ms, 4.5)
+    std.r#test.assert_close("p_di.summary.execution_ms", p_di.summary.execution_ms, 4.5, 0.01)
 
     // P2 #3a: split_top_level_commas respects [...], E'...' escapes, $$...$$, $tag$...$tag$, non-ASCII tags, and $-idents
     let comma_plan = "Seq Scan on t  (cost=0.00..10.00 rows=1 width=4)\n  Output: ARRAY[1, 2], arr[1, 2], E'a\\', b', $$$$c, d$$$$, $$tag$$e, f$$tag$$, $$é$$g, h$$é$$, price$$usd$$, plain_col"
@@ -493,8 +488,8 @@ test "Blocker #2, #3 & P2 #3: non-ASCII dollar tags, $-idents, comma split, soft
     assert p_wrap.nodes.len() == 1u64
     assert p_wrap.nodes[0u64].relation == .Some("orders")
     assert p_wrap.nodes[0u64].rows.loops == 1u64
-    assert approx(p_wrap.nodes[0u64].rows.actual_per_loop, 50.0)
-    assert approx(p_wrap.nodes[0u64].time.total_per_loop_ms, 2.5)
+    std.r#test.assert_close("p_wrap.nodes[0u64].rows.actual_per_loop", p_wrap.nodes[0u64].rows.actual_per_loop, 50.0, 0.01)
+    std.r#test.assert_close("p_wrap.nodes[0u64].time.total_per_loop_ms", p_wrap.nodes[0u64].time.total_per_loop_ms, 2.5, 0.01)
 
     // P2 #3c: parallel Incremental Sort worker disk spill triggers TEMP_DISK_SPILL and takes max peak Disk KB
     let par_inc = "Gather Merge  (cost=100.0..500.0 rows=1000 width=16) (actual time=1.0..15.0 rows=1000 loops=1)\n  Workers Planned: 2\n  Workers Launched: 2\n  ->  Incremental Sort  (cost=10.0..200.0 rows=1000 width=16) (actual time=1.0..12.0 rows=1000 loops=3)\n        Sort Key: a, b\n        Full-sort Groups: 10  Sort Method: quicksort  Average Memory: 25kB  Peak Memory: 32kB\n        Worker 0:  Pre-sorted Groups: 5  Sort Methods: quicksort, external merge  Average Disk: 1024kB  Peak Disk: 4096kB\n        Worker 1:  Pre-sorted Groups: 8  Sort Methods: quicksort, external merge  Average Disk: 2048kB  Peak Disk: 8192kB\nExecution Time: 16.000 ms"

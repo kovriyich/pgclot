@@ -205,10 +205,6 @@ priv fn lower_ascii(s: str) -> str {
     b.into_str_lossy()
 }
 
-priv fn cmp_str_asc(a: str, b: str) -> Ordering {
-    if a < b { .Less } else if a > b { .Greater } else { .Equal }
-}
-
 priv fn cmp_run_key_desc(a_ts: i64, a_id: i64, b_ts: i64, b_id: i64) -> Ordering {
     if a_ts > b_ts {
         .Less
@@ -314,7 +310,7 @@ priv fn resolve_fp_prefix_in_index(
     if matches.len() == 1u64 {
         return .Some(matches[0u64].clone())
     }
-    matches.sort_by(cmp_str_asc)
+    matches.sort()
     let preview: Vec<str> = []
     let shown = if matches.len() < 5u64 { matches.len() } else { 5u64 }
     let i = 0u64
@@ -484,7 +480,7 @@ priv fn tags_of_run_in_index(idx: pgclot.adapters.store.Index, run_id: i64) -> V
             out.push(t.tag.clone())
         }
     }
-    out.sort_by(cmp_str_asc)
+    out.sort()
     out
 }
 
@@ -779,7 +775,7 @@ pub fn list_runs(
             k = 0u64
             while k < emit_n {
                 if row_tags[k].len() > 1u64 {
-                    row_tags[k].sort_by(cmp_str_asc)
+                    row_tags[k].sort()
                 }
                 k += 1u64
             }

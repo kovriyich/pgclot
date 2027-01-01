@@ -22,7 +22,7 @@ pgclot targets Blood `v0.0.30` (`python3` and `node` are also needed to run `scr
 
 ```bash
 blood pkg fetch
-blood build --opt s --lto full
+blood build --opt 3 --lto full
 blood check
 ./scripts/guardrails.sh ./pgclot
 blood test

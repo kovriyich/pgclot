@@ -227,7 +227,7 @@ test "end-to-end guardrail 1 and error guards" {
                 assert dj.len() <= lim
                 assert_valid_json(dj)
                 if pair.0.contains("04_spill_regression") || pair.0.contains("07_zero_baseline") {
-                    assert dj.contains("\"delta_pct\":null")
+                    std.r#test.assert_contains("dj", dj, "\"delta_pct\":null")
                 }
             }
         }

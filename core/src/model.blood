@@ -147,7 +147,7 @@ pub fn NodeDiffStatus.as_str(s: NodeDiffStatus) -> str {
     }
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Buffers {
     pub shared_hit: u64,
     pub shared_read: u64,
@@ -224,7 +224,6 @@ pub fn Buffers.total_read_bytes(b: Buffers) -> u64 {
     sat_mul(sat_add(blocks, b.temp_read), BLCKSZ)
 }
 
-@derive(Copy)
 pub struct SummaryBuffers {
     pub shared_hit: u64,
     pub shared_read: u64,
