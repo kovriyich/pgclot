@@ -128,7 +128,7 @@ Download the tarball for your platform (`macos-arm64`, `linux-x86_64`, or `linux
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt   # Linux: sha256sum -c SHA256SUMS.txt
-tar -xzf pgclot-v2.0.0-macos-arm64.tar.gz
+tar -xzf pgclot-v2.0.1-macos-arm64.tar.gz
 ```
 
 Linux pre-built binaries require glibc 2.34+ (Ubuntu 22.04+, Debian 12+, Fedora 35+, RHEL 9+); `linux-x86_64` also requires an `x86-64-v3` (AVX2) CPU. On older Linux distributions, build from source below.

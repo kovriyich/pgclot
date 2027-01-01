@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-TAG="v2.0.0"
+TAG="v2.0.1"
 TARGET=""
 OUT_DIR="dist"
 SKIP_BUILD=0
