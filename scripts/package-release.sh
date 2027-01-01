@@ -90,12 +90,12 @@ BLOOD_BIN="${BLOOD_BIN:-}"
 if [ -z "$BLOOD_BIN" ]; then
     if command -v blood >/dev/null 2>&1; then
         BLOOD_BIN="$(command -v blood)"
-    elif [ -x "$HOME/.blood/toolchains/v0.0.26/blood" ]; then
-        BLOOD_BIN="$HOME/.blood/toolchains/v0.0.26/blood"
+    elif [ -x "$HOME/.blood/toolchains/v0.0.30/blood" ]; then
+        BLOOD_BIN="$HOME/.blood/toolchains/v0.0.30/blood"
     elif [ -x "$HOME/.blood/bin/blood" ]; then
         BLOOD_BIN="$HOME/.blood/bin/blood"
     else
-        echo "package-release: blood toolchain v0.0.26 not found (set BLOOD_BIN or add blood to PATH)" >&2
+        echo "package-release: blood toolchain v0.0.30 not found (set BLOOD_BIN or add blood to PATH)" >&2
         exit 1
     fi
 fi
@@ -104,9 +104,9 @@ export BLOOD_BIN
 if [ "$SKIP_BUILD" -eq 0 ]; then
     BLOOD_VER="$("$BLOOD_BIN" --version 2>&1 || true)"
     case "$BLOOD_VER" in
-        *0.0.26*) ;;
+        *0.0.30*) ;;
         *)
-            echo "package-release: expected blood v0.0.26, got: $BLOOD_VER" >&2
+            echo "package-release: expected blood v0.0.30, got: $BLOOD_VER" >&2
             exit 1
             ;;
     esac

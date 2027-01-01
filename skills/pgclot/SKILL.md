@@ -21,7 +21,7 @@ If `pgclot` is missing:
 |---|---|
 | macOS Apple Silicon | `brew install kovriyich/tap/pgclot` (or download `pgclot-<tag>-macos-arm64.tar.gz` + `SHA256SUMS.txt` from `https://github.com/kovriyich/pgclot/releases`, verify with `shasum -a 256 -c SHA256SUMS.txt`, and run `xattr -cr /path/to/pgclot` if Gatekeeper blocks it) |
 | Linux (`x86_64` / `arm64`, glibc 2.34+) | `brew install kovriyich/tap/pgclot` (or download `pgclot-<tag>-linux-x86_64.tar.gz` / `pgclot-<tag>-linux-arm64.tar.gz` + `SHA256SUMS.txt` from `https://github.com/kovriyich/pgclot/releases` and verify with `sha256sum -c SHA256SUMS.txt`) |
-| Build from source | Install Blood `0.0.26`: `curl -fsSL https://blood-lang.org/install.sh \| sh -s -- --version 0.0.26`, add `$HOME/.blood/bin` to `PATH`, clone `https://github.com/kovriyich/pgclot`, then run `blood pkg fetch && blood build --opt s --lto full` |
+| Build from source | Install Blood `0.0.30`: `curl -fsSL https://blood-lang.org/install.sh \| sh -s -- --version 0.0.30`, add `$HOME/.blood/bin` to `PATH`, clone `https://github.com/kovriyich/pgclot`, then run `blood pkg fetch && blood build --opt s --lto full` |
 
 ## Hard Rules
 

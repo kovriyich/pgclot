@@ -204,14 +204,14 @@ Reproducible token compression (`--format json --budget 300`, ~4 bytes/token):
 
 ## Build from source
 
-Install Blood `v0.0.26`:
+Install Blood `v0.0.30`:
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.26
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-Prerequisites: macOS 15+ Apple Silicon with Xcode Command Line Tools, or Linux with glibc 2.27+ and Clang 16+ (`python3` and `node` are also required if you want to run `./scripts/guardrails.sh`).
+Prerequisites: macOS 15+ Apple Silicon with Xcode 16.3+ / Apple Clang 17+, Linux `x86_64` with glibc 2.27+ and Clang 16+, or Linux `arm64` with glibc 2.27+ and Clang 18+ (`python3` and `node` are also required if you want to run `./scripts/guardrails.sh`).
 
 Build, verify, and run tests:
 
@@ -223,7 +223,7 @@ blood check
 blood test
 ```
 
-Always build with `--opt s --lto full`: it keeps the release binary compact (`~2.6 MiB`) and avoids a known codegen/size issue in Blood `v0.0.26` under `--opt 3`/`--release`.
+Always build with `--opt s --lto full`: it keeps the release binary compact (`~2.6 MiB`) and within the `4.0 MiB` size guardrail under Blood `v0.0.30`.
 
 ## What's in the repo
 

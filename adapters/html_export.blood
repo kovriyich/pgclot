@@ -1,7 +1,7 @@
 namespace pgclot.adapters.html_export
 
 // Standalone HTML export (`--format html`) and browser opening (`--web`).
-// `VIEWER_HTML` is a byte-for-byte copy of `assets/viewer.html` (Blood v0.0.26 has no
+// `VIEWER_HTML` is a byte-for-byte copy of `assets/viewer.html` (Blood v0.0.30 has no
 // compile-time file embedding); tests/html_export_test.blood keeps both files in sync.
 pub const VIEWER_HTML: str = r##"<!DOCTYPE html>
 <html lang="en" data-theme="dark">

@@ -85,6 +85,12 @@ priv fn is_ctrl_c_code(code: u32) -> bool {
     code == 99u32 || code == 67u32 || code == 1089u32 || code == 1057u32
 }
 
+// Blood v0.0.27+ `terminal` (#12037) decodes legacy LF (`0x0A`) as `('j', MOD_CTRL)`.
+// Accept plain Ctrl+J alongside `KEY_ENTER` / raw `0x0A` so LF-sending terminals still confirm/select.
+priv fn is_enter_key(code: u32, only_ctrl: bool) -> bool {
+    code == terminal.KEY_ENTER || code == 10u32 || (only_ctrl && code == 106u32)
+}
+
 /// Maps one key press to a semantic action. `kind` is `terminal.KEY_*`.
 pub fn map_key(code: u32, mods: u8, kind: u8, filter_active: bool) -> TuiAction {
     if kind == terminal.KEY_RELEASE {
@@ -98,7 +104,7 @@ pub fn map_key(code: u32, mods: u8, kind: u8, filter_active: bool) -> TuiAction 
     }
     if filter_active {
         if code == terminal.KEY_ESCAPE { return TuiAction.CancelOrClear }
-        if code == terminal.KEY_ENTER || code == 10u32 { return TuiAction.FilterConfirm }
+        if is_enter_key(code, only_ctrl) { return TuiAction.FilterConfirm }
         if code == terminal.KEY_BACKSPACE || code == 8u32 { return TuiAction.FilterBackspace }
         if blocked { return TuiAction.None }
         if is_printable(code) { return TuiAction.FilterInput(code) }
@@ -106,7 +112,7 @@ pub fn map_key(code: u32, mods: u8, kind: u8, filter_active: bool) -> TuiAction 
     }
     // special keys (identical in both layouts)
     if code == terminal.KEY_ESCAPE { return TuiAction.CancelOrClear }
-    if code == terminal.KEY_ENTER || code == 10u32 { return TuiAction.Select }
+    if is_enter_key(code, only_ctrl) { return TuiAction.Select }
     if blocked { return TuiAction.None }
     if code == terminal.KEY_DOWN { return TuiAction.MoveDown }
     if code == terminal.KEY_UP { return TuiAction.MoveUp }

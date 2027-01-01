@@ -1,6 +1,6 @@
 namespace pgclot.adapters.tui.app
 
-// Host runner for the TUI: single-binary `pgclot` with Blood v0.0.26 workarounds:
+// Host runner for the TUI: single-binary `pgclot` with Blood v0.0.30 workarounds:
 //   * #10414 - mouse is OFF by default in BOTH `tui.RunConfig` and `terminal.HostOptions`.
 //   * #2929  - stdin may be a consumed pipe, so input comes from `/dev/tty` through
 //              `terminal.host_open_fds` and a custom event-driven loop (no `tui.run`, no `dup2`).

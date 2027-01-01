@@ -2,7 +2,7 @@ namespace pgclot.adapters.cli
 
 // Argument parsing and routing for the seven `pgclot` commands.
 //
-// Blood v0.0.26 exposes the top-level `cli` module (there is no `std.cli`). Every command is a
+// Blood v0.0.30 exposes the top-level `cli` module (there is no `std.cli`). Every command is a
 // `@derive(cli.Command)` struct; root-level routing (`pgclot [FILE]`, `-h`, `-V`, unknown
 // commands) is done explicitly so `pgclot unknown-cmd` is a clean `exit 2`. Options whose
 // "explicitly passed" state matters (`--max-*-regression`) are `Option<f64>`: `None` means the

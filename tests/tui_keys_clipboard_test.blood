@@ -131,7 +131,7 @@ test "key release is ignored; Alt/Ctrl chords are not single keys; Shift is allo
     assert pgclot.adapters.tui.keys.map_key(106u32, 0u8, terminal.KEY_RELEASE, false) == pgclot.adapters.tui.keys.TuiAction.None
     assert pgclot.adapters.tui.keys.map_key(32u32, 0u8, terminal.KEY_RELEASE, false) == pgclot.adapters.tui.keys.TuiAction.None
     assert km(113u32, terminal.MOD_ALT) == pgclot.adapters.tui.keys.TuiAction.None
-    assert km(106u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(107u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.None
     assert km(71u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.JumpBottom
     assert km(1055u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.JumpBottom
     assert km(63u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.ToggleHelp
@@ -139,6 +139,16 @@ test "key release is ignored; Alt/Ctrl chords are not single keys; Shift is allo
     assert km(75u32, terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.InspectorScrollUp
     // Quit and ForceQuit are different actions
     assert k(113u32) != km(99u32, terminal.MOD_CTRL)
+}
+
+test "plain Ctrl+J (terminal #12037 legacy LF 0x0A) confirms filter and selects" {
+    assert km(106u32, terminal.MOD_CTRL) == pgclot.adapters.tui.keys.TuiAction.Select
+    assert pgclot.adapters.tui.keys.map_key(106u32, terminal.MOD_CTRL, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.FilterConfirm
+    assert km(106u32, terminal.MOD_CTRL | terminal.MOD_SHIFT) == pgclot.adapters.tui.keys.TuiAction.None
+    assert km(106u32, terminal.MOD_CTRL | terminal.MOD_ALT) == pgclot.adapters.tui.keys.TuiAction.None
+    assert pgclot.adapters.tui.keys.map_key(106u32, terminal.MOD_CTRL | terminal.MOD_SHIFT, terminal.KEY_PRESS, true) == pgclot.adapters.tui.keys.TuiAction.None
+    assert k(10u32) == pgclot.adapters.tui.keys.TuiAction.Select
+    assert kf(10u32) == pgclot.adapters.tui.keys.TuiAction.FilterConfirm
 }
 
 test "filter mode: no normalisation, only control keys are intercepted" {

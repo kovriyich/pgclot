@@ -220,8 +220,8 @@ BLOOD_BIN="${BLOOD_BIN:-}"
 if [ -z "$BLOOD_BIN" ]; then
     if command -v blood >/dev/null 2>&1; then
         BLOOD_BIN="$(command -v blood)"
-    elif [ -x "$HOME/.blood/toolchains/v0.0.26/blood" ]; then
-        BLOOD_BIN="$HOME/.blood/toolchains/v0.0.26/blood"
+    elif [ -x "$HOME/.blood/toolchains/v0.0.30/blood" ]; then
+        BLOOD_BIN="$HOME/.blood/toolchains/v0.0.30/blood"
     else
         echo "guardrails: blood toolchain not found (set BLOOD_BIN or add blood to PATH)" >&2
         exit 1

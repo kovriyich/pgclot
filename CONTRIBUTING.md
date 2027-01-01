@@ -18,7 +18,7 @@ pgclot analyze plan.json --redact-all --format json
 
 ## Build and test locally
 
-pgclot targets Blood `v0.0.26` (`python3` and `node` are also needed to run `scripts/guardrails.sh`). See [Build from source](README.md#build-from-source) for toolchain installation, then run:
+pgclot targets Blood `v0.0.30` (`python3` and `node` are also needed to run `scripts/guardrails.sh`). See [Build from source](README.md#build-from-source) for toolchain installation, then run:
 
 ```bash
 blood pkg fetch
