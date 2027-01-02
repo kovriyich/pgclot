@@ -10,25 +10,25 @@
 class Pgclot < Formula
   desc "Local PostgreSQL EXPLAIN plan analyzer for CLI, TUI, HTML, and AI agents"
   homepage "https://github.com/kovriyich/pgclot"
-  version "2.0.2"
+  version "2.1.0"
   license "MIT"
 
   on_macos do
     depends_on arch: :arm64
 
-    url "https://github.com/kovriyich/pgclot/releases/download/v2.0.2/pgclot-v2.0.2-macos-arm64.tar.gz"
-    sha256 "6e5a1147ec637e7c005275f13caa8e246d5c4802ed1828280277f541c8eee606"
+    url "https://github.com/kovriyich/pgclot/releases/download/v2.1.0/pgclot-v2.1.0-macos-arm64.tar.gz"
+    sha256 "3e5caab83bacf679cf6822940ee9a4e4d79457e78bd80e1b991e600702f8fc2a"
   end
 
   on_linux do
     on_intel do
-      url "https://github.com/kovriyich/pgclot/releases/download/v2.0.2/pgclot-v2.0.2-linux-x86_64.tar.gz"
-      sha256 "93e0c6d05bcb00f81a6120d393d6f5ffe10e141f58ad1fe9c172005cc9ce2dc6"
+      url "https://github.com/kovriyich/pgclot/releases/download/v2.1.0/pgclot-v2.1.0-linux-x86_64.tar.gz"
+      sha256 "869763453b9fe5a1b79c15d2ee7e8f6bd5cf10e48ddce4718db4c20530443704"
     end
 
     on_arm do
-      url "https://github.com/kovriyich/pgclot/releases/download/v2.0.2/pgclot-v2.0.2-linux-arm64.tar.gz"
-      sha256 "6fd04a9b8297d42b9336eccb6544c501679cc2aafd38253c0b2b26ea8f41f203"
+      url "https://github.com/kovriyich/pgclot/releases/download/v2.1.0/pgclot-v2.1.0-linux-arm64.tar.gz"
+      sha256 "d1d30df3a0a3f5b92fb804603293ca52d535e292c88eae7aae9c914b02e011cf"
     end
   end
 

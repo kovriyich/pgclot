@@ -1048,10 +1048,10 @@ test "int F1: shorthand [FILE], --help/--version, history save/diff, export, --o
         std.r#test.assert_contains("rhelp.stdout", rhelp.stdout, "analyze")
         let rver = run_bin(["--version"])?
         assert rver.code == 0i32
-        std.r#test.assert_contains("rver.stdout", rver.stdout, "pgclot 2.0.2")
+        std.r#test.assert_contains("rver.stdout", rver.stdout, "pgclot 2.1.0")
         let rhver = run_bin(["history", "--version"])?
         assert rhver.code == 0i32
-        std.r#test.assert_contains("rhver.stdout", rhver.stdout, "pgclot 2.0.2")
+        std.r#test.assert_contains("rhver.stdout", rhver.stdout, "pgclot 2.1.0")
 
         // history save + history diff
         let rs1 = run_bin(["history", "save", "tests/fixtures/11_diff_pairs/01_seq_to_idx_a.json", "--tag", "before", "--db", db.clone()])?

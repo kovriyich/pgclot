@@ -13,7 +13,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 
 </div>
 
-`pgclot` is a single native executable (`2.88 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
+`pgclot` is a single native executable (`2.86 MiB`, zero runtime dependencies, millisecond startup) for diagnosing PostgreSQL 14–18 query plans without uploading production queries to a third-party website. It parses both `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN`, handles parallel workers, `loops`, disk spills, and plan diffs deterministically, and keeps history in a local directory (`index.json` + `blobs/`). Roughly 90% of the repository is written in [Blood](https://github.com/anomalyco/blood) (~28k production lines, ~40k with tests).
 
 ## One binary, four ways to inspect plans
 
@@ -82,7 +82,7 @@ Terminal reports, interactive TUI, offline HTML graphs, and budgeted JSON that c
 | **Inputs** | `EXPLAIN (FORMAT JSON)` and plain-text `EXPLAIN` (file, stdin `-`, or `pgclot run` via `psql`) |
 | **Outputs** | Terminal table, interactive TUI, offline HTML graph, budgeted JSON, Markdown |
 | **Local history** | Pure-Blood directory store (`index.json` + `blobs/`, `@tag`, `#id`, `latest`, `prev`, query fingerprints) |
-| **Binary size** | `2.88 MiB` (`--opt 3 --lto full`, zero runtime dependencies) |
+| **Binary size** | `2.86 MiB` (`--opt 3 --lto full`, zero runtime dependencies) |
 
 ## Work with an agent
 
@@ -128,7 +128,7 @@ Download the tarball for your platform (`macos-arm64`, `linux-x86_64`, or `linux
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt   # Linux: sha256sum -c SHA256SUMS.txt
-tar -xzf pgclot-v2.0.2-macos-arm64.tar.gz
+tar -xzf pgclot-v2.1.0-macos-arm64.tar.gz
 ```
 
 Linux pre-built binaries require glibc 2.34+ (Ubuntu 22.04+, Debian 12+, Fedora 35+, RHEL 9+); `linux-x86_64` also requires an `x86-64-v3` (AVX2) CPU. On older Linux distributions, build from source below.
@@ -192,7 +192,7 @@ Measured on Apple Silicon (`macOS arm64`) with `./scripts/bench_dod.sh` (`25` it
 | Diff 500 nodes (compute CPU p95) | `4.46 ms` (cold wall p50/p95: `16.02 / 17.09 ms`) |
 | Peak RSS — CLI (`analyze 500`) | `4.23 MiB` |
 | Peak RSS — TUI (`open 500`) | `4.27 MiB` |
-| Release binary (`--opt 3 --lto full`) | `3,015,299 B` (`2.88 MiB`) |
+| Release binary (`--opt 3 --lto full`) | `2,998,787 B` (`2.86 MiB`) |
 
 Reproducible token compression (`--format json --budget 300`, ~4 bytes/token):
 

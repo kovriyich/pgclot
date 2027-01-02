@@ -46,7 +46,7 @@ pub struct DiffRequest {
     pub redact: pgclot_core.redact.RedactMode,
 }
 
-pub fn core_version() -> str { "2.0.2" }
+pub fn core_version() -> str { "2.1.0" }
 
 priv fn is_direct_text_fast_start(raw_input: str) -> bool {
     let b: [u8] = raw_input

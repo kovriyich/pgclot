@@ -91,7 +91,7 @@ priv fn sha256_one_block(msg: [u8]) -> [u8; 32] {
 }
 
 test "core_version is stable" {
-    assert pgclot_core.core_version() == "2.0.2"
+    assert pgclot_core.core_version() == "2.1.0"
 }
 
 test "std.json parses valid plan and rejects invalid input without panic" {
